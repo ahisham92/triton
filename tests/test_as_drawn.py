@@ -2,13 +2,17 @@
 
 import pytest
 from pydantic import ValidationError
+from test_beams import beam_rows, uniform
 from test_curtailment import LOADS
 from test_design import pile_sheets
 
+from triton.design.beams import design_beam
+from triton.design.drawn_beams import check_beam
 from triton.design.piles import design_pile
-from triton.drawn_from import pile_from
-from triton.drawn_inputs import DrawnPile
-from triton.project import DesignSettings, PileInput
+from triton.drawn_from import beam_from, pile_from
+from triton.drawn_inputs import DrawnBeam, DrawnPile
+from triton.project import BeamInput, DesignSettings, PileInput
+from triton.validation import import_sheets
 
 SETTINGS = DesignSettings()
 
@@ -102,3 +106,81 @@ def test_the_entry_itself_is_checked():
         DrawnPile(bars=[{"top": -5, "bottom": -2}], links=[{}])
     with pytest.raises(ValidationError):
         DrawnPile(bars=[], links=[{}])
+
+
+# --- Beams ------------------------------------------------------------------------------------------
+
+BEAM = BeamInput(kind="front_beam", width=2000, depth=1600)
+
+
+def beam_args(m=400.0, m_across=150.0):
+    raw = {
+        "Front Beam-PT-B-Apron": beam_rows(uniform(m22=m, q23=30.0, m11=m_across)),
+        "Front Beam-QP": beam_rows(uniform(m22=0.7 * m, m11=0.6 * m_across)),
+    }
+    sheets = import_sheets(raw).elements()["Front Beam"]
+    return "Front Beam", BEAM, SETTINGS, sheets, [], {}, None
+
+
+def zone(**kw):
+    base = {
+        "top": [{"count": 14, "diameter": 25}],
+        "bottom": [{"count": 14, "diameter": 32}, {"layer": 2, "count": 7, "diameter": 20}],
+        "side": {"count": 7, "diameter": 25},
+        "links": {"diameter": 16, "legs": 4, "spacing": 150},
+        "across_top": {"diameter": 25, "spacing": 150},
+        "across_bottom": {"diameter": 25, "spacing": 150},
+    }
+    return {**base, **kw}
+
+
+def test_tritons_own_beam_entered_as_a_drawing_gives_the_same_checks():
+    own = design_beam(*beam_args())
+    again = check_beam(beam_from(own), *beam_args())
+    assert again["bending"]["utilisation"] == pytest.approx(own["bending"]["utilisation"], abs=2e-3)
+    for face, c in own["cracks"].items():
+        assert again["cracks"][face]["wk"] == pytest.approx(c["wk"], abs=2e-3)
+    assert again["shear"]["utilisation"] == pytest.approx(own["shear"]["utilisation"], abs=2e-3)
+    assert again["transverse"]["utilisation"] == pytest.approx(own["transverse"]["utilisation"], abs=2e-3)
+    assert again["steel"]["total_kg"] == pytest.approx(own["steel"]["total_kg"], rel=1e-3)
+    assert own["passed"] and again["passed"], again["drawn"]["findings"]
+
+
+def test_a_beams_layers_keep_their_own_bars_at_their_own_depth():
+    bottom = [{"count": 13, "diameter": 32}, {"layer": 2, "count": 6, "diameter": 20}]
+    d = check_beam(DrawnBeam(zones=[zone(bottom=bottom)]), *beam_args())
+    assert d["cage"]["bottom"]["count"] == 19
+    assert d["cage"]["label"].split(" · ")[1] == "Bottom 13Ø32 + 6Ø20"
+    low = sorted({(v, phi) for _, v, phi in d["cage"]["bars"] if v < -600})
+    first = -(800 - 50 - 16 - 16)
+    assert low == [(first, 32), (first + 16 + 32 + 10, 20)]
+    assert d["shear"]["link"]["label"] == "Ø16 links, 4 legs @ 150 mm"
+
+
+def test_a_beam_that_fails_says_where_and_by_how_much():
+    weak = zone(
+        bottom=[{"count": 6, "diameter": 16}],
+        side={"count": 0, "diameter": 16},
+        links={"diameter": 8, "legs": 2, "spacing": 700},
+        across_bottom=None,
+    )
+    d = check_beam(DrawnBeam(zones=[weak]), *beam_args(m=700.0))
+    assert not d["passed"]
+    (f,) = fails(d, "Minimum steel, bottom")
+    assert f["has"] == pytest.approx(6 * 201.06, abs=1) and 0 < f["by_pct"] < 100
+    (f,) = fails(d, "Link spacing")
+    assert f["has"] == 700 and f["limit"] == 600
+    assert fails(d, "Bending with axial force") and fails(d, "Restraint cracking")
+    assert "links' own leg" in fails(d, "Minimum steel across the beam, bottom")[0]["where"]
+
+
+def test_each_length_of_a_beam_is_checked_with_its_own_bars():
+    good = zone()
+    light = {**good, "start": 6.0, "end": 11.0, "bottom": [{"count": 14, "diameter": 12}]}
+    d = check_beam(DrawnBeam(zones=[{**good, "end": 6.0}, light]), *beam_args())
+    a, b = d["lengths"]
+    assert a["utilisation"] < b["utilisation"] == d["utilisation"]
+    assert d["cage"]["bottom"]["phi"] == 12  # the length that governs is shown
+    (gap,) = fails(d, "Bars")
+    assert gap["where"] == "11.0 to 12.0 m"
+    assert all("6.0 to 11.0 m" in f["where"] for f in fails(d, "Bending with axial force"))

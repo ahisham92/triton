@@ -140,7 +140,7 @@ class DrawnBeamZone(_Model):
     top: list[DrawnLayer] = Field(default_factory=list, title="Top bars", min_length=1)
     bottom: list[DrawnLayer] = Field(default_factory=list, title="Bottom bars", min_length=1)
     side: DrawnSide = Field(default_factory=DrawnSide, title="Side bars")
-    links: DrawnBeamLinks | None = Field(None, title="Links", description="None: no links are drawn.")
+    links: DrawnBeamLinks = Field(default_factory=DrawnBeamLinks, title="Links")
     across_top: DrawnMesh | None = Field(
         None,
         title="Bars across the beam, top",

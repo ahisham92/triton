@@ -45,6 +45,7 @@ from .approach import design_approach
 from .beams import design_beam
 from .combi import design_combi_wall, zone_share
 from .construction_joints import add_weights, beam_lines, beam_top, for_beam, for_pile, for_slab
+from .drawn_beams import check_beam
 from .dwall_design import design_diaphragm_wall
 from .governing import steel_sets, uls_frame
 from .peaks import treat_peaks
@@ -606,7 +607,8 @@ def _design(
         tick(name)
         for part, own, geo, key in runs(name):
             placed, lengths = with_joints(element, part)
-            b = design_beam(
+            shown = in_use(section.drawn, key, name)
+            args = (
                 name,
                 placed,
                 with_main_bars(settings, element),
@@ -614,12 +616,17 @@ def _design(
                 geo,
                 section.elements,
                 axes.get(name),
-                section.beam_cages.get(key),
-                signs.get(name),
-                joint_lengths=lengths,
-                ledge=(approach_design or {}).get("ledge") if element.kind == "rear_beam" else None,
-                standard=standard,
             )
+            more = {
+                "sign": signs.get(name),
+                "joint_lengths": lengths,
+                "ledge": (approach_design or {}).get("ledge") if element.kind == "rear_beam" else None,
+                "standard": standard,
+            }
+            if shown is not None:
+                b = check_beam(shown, *args, **more)
+            else:
+                b = design_beam(*args, section.beam_cages.get(key), **more)
             b["notes"][:0] = [n for n in (_multiplier_note(section, own), _zone_note(section)) if n]
             if lengths and element.restraint_factor is None:
                 b["notes"].append(joint_note(element, placed.joint_spacing))
