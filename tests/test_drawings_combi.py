@@ -423,7 +423,11 @@ def test_infill_bars_short_of_their_anchorage_are_flagged_on_both_views():
     p = _hosted(infill(top_level_set=True), "Front Beam", "beam", 3.5, 1.9, short=0.979)
     p["head_level_m"] = 1.9
     d = from_cages(cages(p), DrawingSettings())
-    line = "34ø32 979 short; hooks, couplers or a deeper beam to be checked"
+    # No reach given with the connection: the shortfall alone, and the fixes that keep the cage.
+    line = (
+        "34ø32 979 short. To anchor them: L bars turned out under the top bars, anchor heads on the bar ends,"
+        " a beam 979 deeper"
+    )
     king = elevation(d)
     assert "CHECK: INFILL BARS SHORT OF ANCHORAGE" in texts(king) and line in " ".join(king["caption"])
     v = next(x for x in d["views"] if x["name"] == "Combi Wall infill - elevation")

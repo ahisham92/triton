@@ -10,8 +10,10 @@ Geometry
 * A Plaxis plate sits at the element's mid-depth, unless the clash settings say it is its top, or give
   an element its own top level. Slabs are ``thickness`` deep, beams ``depth``.
 * The pile bars come up through the soffit and run on for the anchorage the pile design gave them
-  (``head_anchorage_factor`` × Ø above the pile's top level). Into a beam they run straight and stop
-  under its top bars, as the office details the combi wall into the front beam (drawing SC-401); the
+  (``head_anchorage_factor`` × Ø above the pile's top level; with no top level set and the design run
+  up into the element, above its soffit, where the pile meets it). Into a beam they run straight and stop
+  under its top bars (the bars of its top face and the transverse bars under them, not its side bars),
+  as the office details the combi wall into the front beam (drawing SC-401); the
   anchorage they lack there is reported (the clash settings can turn them into L bars instead). Into a
   slab, where they would run past the top bars, they turn horizontal, outwards, just under the top bars:
   an L bar. The legs are checked against the punching links.
@@ -408,15 +410,22 @@ def _slab_top_zone(d: dict, x: float, y: float) -> float:
 
 
 def _beam_groups(d: dict) -> dict[str, Any]:
-    """A beam's bottom and top bars (within two bars and 60 mm of the outermost)."""
+    """A beam's bottom and top bars: by the face the design gives each bar (the bar file's ``face``), as the
+    drawings group them, so a side bar near the top or bottom is in neither (it stands at the beam's side,
+    not over a pile's cage); a bar file without faces: within two bars and 60 mm of the outermost."""
     bars = d.get("bars") or []
     if not bars:
         return {}
     lo, hi = min(b["z_mm"] for b in bars), max(b["z_mm"] for b in bars)
     band = 2 * max(b["diameter_mm"] for b in bars) + 60
+    top = [b for b in bars if b.get("face") == "top"]
+    bottom = [b for b in bars if b.get("face") == "bottom"]
+    if not (top and bottom and all(b.get("face") in ("top", "bottom", "side") for b in bars)):
+        top = [b for b in bars if b["z_mm"] >= hi - band]
+        bottom = [b for b in bars if b["z_mm"] <= lo + band]
     return {
-        "bottom": [b for b in bars if b["z_mm"] <= lo + band],
-        "top": [b for b in bars if b["z_mm"] >= hi - band],
+        "bottom": bottom,
+        "top": top,
         "lo": lo,
         "hi": hi,
         "lo_phi": max(b["diameter_mm"] for b in bars if b["z_mm"] == lo),
@@ -675,6 +684,9 @@ def heads(
                 )
                 continue
             x, y = _part_xy(host.data, x, y)  # with the bars round it, in the element's own axes
+            anchored, shift = anchored_rows(p, rows, host)
+            if shift and level is not None:
+                level = level - shift  # no top level set: the pile meets the element at its soffit
             h = Head(
                 p["element"],
                 p["part"],
@@ -689,12 +701,12 @@ def heads(
                         "radius_mm": r["radius_mm"],
                         "bar_top_m": r["bar_top_m"],
                     }
-                    for r in rows
+                    for r in anchored
                 ],
                 host,
                 host.soffit,
             )
-            legs_reach = max(r["bar_top_m"] or 0 for r in rows) - host.soffit
+            legs_reach = max(r["bar_top_m"] or 0 for r in anchored) - host.soffit
             reach = r_out + max(0.3, legs_reach if host.kind == "slab" else 0.3)
             if host.kind == "slab":
                 h.top_zone = _slab_top_zone(host.data, x, y)
@@ -834,8 +846,12 @@ def pile_connections(rule: ClashSettings, drawing: dict, results: dict) -> dict[
                 continue
             xy = _part_xy(host.data, pos["x"], pos["y"])
             zone = _slab_top_zone(host.data, *xy) if host.kind == "slab" else _beam_top_zone(host.data)
-            floor = max(host.soffit + _bottom_zone(host, *xy) / 1e3, -math.inf if level is None else level)
-            ends = bar_ends(rule, host, zone, rows, floor)
+            anchored, shift = anchored_rows(p, rows, host)
+            base = None if start is None else start - shift  # where the pile meets the element
+            floor = max(
+                host.soffit + _bottom_zone(host, *xy) / 1e3, -math.inf if level is None else level - shift
+            )
+            ends = bar_ends(rule, host, zone, anchored, floor)
             conns.append(
                 {
                     "host": host.element,
@@ -847,21 +863,43 @@ def pile_connections(rule: ClashSettings, drawing: dict, results: dict) -> dict[
                         {
                             "count": r["count"],
                             "diameter_mm": r["diameter_mm"],
-                            "anchor_top_m": r.get("bar_top_m"),
+                            "anchor_top_m": a.get("bar_top_m"),
                             "bar_top_m": e["end_m"],
-                            "up_m": None if start is None else round(e["end_m"] - start, 3),
+                            "up_m": None if base is None else round(e["end_m"] - base, 3),
                             "leg_m": e["leg_m"],
                             "short_m": e["short_m"],
+                            # Of the bar length the design counted, what is not there.
+                            "cut_m": round(shift + e["short_m"], 3),
                             "bar_length_m": None
                             if r.get("bar_length_m") is None
-                            else round(r["bar_length_m"] - e["short_m"], 2),
+                            else round(r["bar_length_m"] - shift - e["short_m"], 2),
                         }
-                        for r, e in zip(rows, ends, strict=True)
+                        for r, a, e in zip(rows, anchored, ends, strict=True)
                     ],
                 }
             )
         out[(p["element"], p["part"])] = conns
     return out
+
+
+def anchored_rows(p: dict, rows: list[dict], host: Host) -> tuple[list[dict], float]:
+    """The top run's ``rows`` of pile ``p`` (the bar file's) with their anchorage counted from where the
+    pile meets ``host``, and how far (m) that is under the pile's top. A pile with no top level set is
+    designed up to its highest result, which can lie inside the element over it (a combi wall's king pile
+    runs up to the deck's top in the model): it meets the element at its soffit (the drawing stops it
+    there), so the anchorage its design gave the bars above its top is counted from the soffit. A top
+    level set, or a top under the soffit: the rows as they are, 0."""
+    runs = p.get("runs") or []
+    level = p.get("head_level_m")
+    top = level if level is not None else (runs[0].get("top_m") if runs else None)
+    if p.get("head_level_set") is not False or top is None or top <= host.soffit + 1e-6:
+        return rows, 0.0
+    shift = round(top - host.soffit, 3)
+    lower = [
+        {**r, "bar_top_m": None if r.get("bar_top_m") is None else round(r["bar_top_m"] - shift, 3)}
+        for r in rows
+    ]
+    return lower, shift
 
 
 def connection_groups(conns: list) -> list[dict]:
@@ -932,15 +970,10 @@ def apply_connections(results: dict, rule: ClashSettings) -> dict:
         steel = p.get("steel") or {}
         if steel.get("longitudinal_kg") is None:
             continue
-        per = [
-            sum(
-                r["count"] * math.pi * r["diameter_mm"] ** 2 / 4e6 * STEEL_DENSITY * r["short_m"]
-                for r in x["rows"]
-            )
-            for x in c
-            if x is not None
-        ]
-        change = -sum(per) / len(c) + 0.0  # no -0.0
+        # What is not there of the bars the design counted (a connection kept before ``cut_m``: its shortfall).
+        cut = [(r, r.get("cut_m", r["short_m"])) for x in c if x is not None for r in x["rows"]]
+        kg = sum(r["count"] * math.pi * r["diameter_mm"] ** 2 / 4e6 * STEEL_DENSITY * m for r, m in cut)
+        change = -kg / len(c) + 0.0  # no -0.0
         old = steel.get("connection_kg") or 0.0
         steel["longitudinal_kg"] = round(steel["longitudinal_kg"] - old + change, 1)
         if steel.get("total_kg") is not None:
