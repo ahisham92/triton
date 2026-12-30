@@ -88,6 +88,25 @@ def test_packing_honours_stack_and_never_shrinks():
     assert all(sh["size"] == "A1" and (sh["width_mm"], sh["height_mm"]) == (841.0, 594.0) for sh in out)
 
 
+def test_sections_stacked_after_an_elevation_make_a_column_beside_it():
+    data = drawings_of(
+        block("elevation", 100, 400, 50, "piles"),  # tall and narrow
+        *[block(f"section {c}", 100, 60, 25, "piles", stack=True) for c in "ABCD"],
+        block("beam elevation", 500, 60, 50, "beams"),  # wide: its section goes under it
+        block("beam section", 100, 80, 25, "beams", stack=True),
+    )
+    for size in ("A1", "A0"):  # on A0 the sections would fit under the elevation too
+        out = sheets.compose(data, INFO, DrawingSettings(sheet_size=size))
+        check_layout(data, out)
+        at = {p["name"]: p["box"] for sh in out for p in sh["views"]}
+        assert at["section A"][0] > at["elevation"][2] and at["section A"][3] == at["elevation"][3]
+        for upper, lower in zip("ABC", "BCD", strict=True):
+            assert at[f"section {lower}"][0] == at[f"section {upper}"][0]
+            assert at[f"section {lower}"][3] < at[f"section {upper}"][1]
+        assert at["beam section"][0] == at["beam elevation"][0]
+        assert at["beam section"][3] < at["beam elevation"][1]
+
+
 def test_a_view_too_big_gets_a0_then_a_longer_sheet():
     data = drawings_of(
         block("small", 100, 100, 20, "beams"),

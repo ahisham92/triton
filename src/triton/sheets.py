@@ -8,7 +8,8 @@ sheets in paper mm (1 unit = 1 mm on the printed sheet; origin at the sheet's bo
   on sheets of its own, in the office's sheet number order (layout 1xx, slab 2xx, piles 4xx, beams 5xx);
 * each view keeps its scale (never shrunk): its items divided by the scale, without the frame and base
   point it carries for CAD (``role``), with its title and caption. Views go left to right in shelves; a
-  view with ``stack`` goes under the one before it, in the same column;
+  view with ``stack`` goes under the one before it, in the same column (beside it when that one is a
+  tall narrow elevation: a pile's sections make a column beside its elevation);
 * a sheet is A1 landscape (or the size picked on the Project tab); a view too big for it gets an A0
   sheet, and one too big for that a longer sheet;
 * every sheet has a frame and a right-hand title column: notes, the section's tidal levels, the project,
@@ -34,6 +35,7 @@ PAD = 10.0  # the views keep this clear of the frame and the title column
 GAP = 20.0  # between views
 FONT = 1.2  # Helvetica's size for a text of height h (its capitals ~0.86 h, as CAD text reads)
 DROP = ("frame", "bp")  # items for CAD only: the frame round a view and its base point
+TALL = 2.5  # a view this many times taller than wide (an elevation) has the views stacked after it beside it
 
 # Sheet groups beyond the ones the drawings name (drawings.GROUPS), and the sheet number blocks.
 GROUP_TITLES = {
@@ -291,7 +293,11 @@ class _Sheet:
         return False
 
     def add(self, i: int, w: float, h: float, stack: bool) -> bool:
-        """The view on this sheet where it goes next, if it fits there."""
+        """The view on this sheet where it goes next, if it fits there. Nothing is stacked under a tall
+        narrow view (an elevation): the views stacked after it make a column beside it, as a pile's
+        sections sit beside its elevation."""
+        if stack and self.members and self.members[-1][2] >= TALL * self.members[-1][1]:
+            stack = False
         if not self.placed:
             if not _fits(w, h, (self.width, self.height)):
                 return False
