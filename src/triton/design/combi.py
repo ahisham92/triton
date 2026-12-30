@@ -223,7 +223,13 @@ def design_combi_wall(
     else:
         zones = tube_zones(wall)
         steel = check_tube(
-            zones, loads, method=wall.tube_check, gamma_m0=pf.gamma_m0, gamma_m1=pf.gamma_m1, column=column
+            zones,
+            loads,
+            method=wall.tube_check,
+            gamma_m0=pf.gamma_m0,
+            gamma_m1=pf.gamma_m1,
+            column=column,
+            forces=wall.tube_forces,
         )
     steel["governing_sets"] = steel_sets(loads, "beam")
 

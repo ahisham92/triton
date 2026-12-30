@@ -844,6 +844,15 @@ class CombiWallInput(_Model):
         description="Office sheets: elastic, class 4 effective properties wherever d/t > 90ε², filled or "
         "not. EN 1993: plastic where filled (EN 1993-5 5.5.4(9)), shell buckling to EN 1993-1-6 where empty.",
     )
+    tube_forces: Literal["largest_together", "with_moment"] = Field(
+        "largest_together",
+        title="Tube forces per zone",
+        description="Largest together: each zone is checked for its largest N, V and M at once, even "
+        "where they come from different results (safer). Each result: the zone's largest moment with the "
+        "N and V acting with it, as the office pipe sheet (Section 1: N 6,466 kN with M 3,930, while the "
+        "zone's largest compression, 9,433, is used only for column buckling). Every result is also "
+        "checked with its own N, V and M either way.",
+    )
     corrosion_zones: list[CorrosionZone] = Field(
         default_factory=_office_tube_zones,
         title="Corrosion by zone",
@@ -1020,8 +1029,19 @@ class SheetPileInput(_Model):
         description="Top down, front and back loss of each zone down to its bottom level; the design "
         "takes front + back off every plate. The values are the office's sample run.",
     )
-    shear: Literal["Q_13", "Q_23"] = Field(
-        "Q_13", title="Shear", description="Q_13: the shear of the vertical bending (M_11)."
+    shear: Literal["Q_13", "Q_23", "slope"] = Field(
+        "Q_13",
+        title="Shear",
+        description="Q_13: Plaxis's shear of the vertical bending (M_11). Slope of the moment: the shear "
+        "the bending needs, V = dM/dz down each line of nodes (equilibrium). Plaxis plate shears can be "
+        "several times the moment slope at a fixed head, near the toe or at a bend in the wall.",
+    )
+    vertical_axis: Literal["1", "2"] = Field(
+        "1",
+        title="Vertical local axis",
+        description="Which Plaxis local axis of the wall's plates is vertical. 1: M_11, N_1 and Q_13 are the "
+        "sheet pile's bending, axial force and shear. 2: M_22, N_2 and Q_23 are. The upload check reads the "
+        "axes from the results (Workbook tab); check them in the Plaxis model when unsure.",
     )
     ignore: list[SheetPileIgnore] = Field(
         default_factory=list,

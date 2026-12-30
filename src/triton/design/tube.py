@@ -55,6 +55,12 @@ GAMMA_M0 = 1.0
 GAMMA_M1 = 1.1  # EN 1993-1-6 8.5.2 recommends at least 1.1
 KE = 0.6  # EN 1994-1-1 6.7.3.3(3)
 CMY = 0.9
+# What the secondary sheet piles pass to the king piles is in the Plaxis results when they are plates
+# in the king pile line (Section 01a: plates at the king piles' X); Triton adds nothing for them.
+SECONDARIES = (
+    "Triton adds nothing for the secondary sheet piles: what they pass to the king piles is in the Plaxis "
+    "king pile results when the model has them as plates in the king pile line."
+)
 CURVES = {"a": 0.21, "b": 0.34, "c": 0.49}
 Q_FABRICATION = {"A": 40.0, "B": 25.0, "C": 16.0}  # EN 1993-1-6 Table D.1
 
@@ -360,9 +366,17 @@ def column_buckling(
 
 
 def _office(
-    zones: Zones, loads: pd.DataFrame, column: dict[str, Any], gamma_m0: float, gamma_m1: float
+    zones: Zones,
+    loads: pd.DataFrame,
+    column: dict[str, Any],
+    gamma_m0: float,
+    gamma_m1: float,
+    forces_from: str = "largest_together",
 ) -> tuple[dict, dict, np.ndarray, np.ndarray, dict | None]:
-    """The office sheet per zone, from each zone's largest forces, and its checks at every result."""
+    """The office sheet per zone and its checks at every result. The sheet's forces per zone: its
+    largest N, V and M together ("largest_together"), or the result with the largest moment, with its
+    own N and V ("with_moment", as the office pipe sheet); the composite column takes the zone's largest
+    compression either way."""
     top, toe = column["top"], column["toe"]
     segs = segments(zones, top, toe, column["filled_from"])
     zi = zone_index(zones, loads["Z"].to_numpy(float))
@@ -377,15 +391,12 @@ def _office(
     for j in range(len(segs)):
         k = seg_of == j
         pick = lambda a, k=k: float(a[k].max()) if k.any() else 0.0  # noqa: E731
-        forces.append(
-            {
-                "N": max(pick(-n), 0.0),
-                "N_t": max(pick(n), 0.0),
-                "V": pick(v),
-                "M": pick(m),
-                "N_total": max(pick(-nt), 0.0),
-            }
-        )
+        if forces_from == "with_moment" and k.any():
+            at = np.flatnonzero(k)[int(np.argmax(m[k]))]
+            own = {"N": max(-n[at], 0.0), "N_t": max(n[at], 0.0), "V": float(v[at]), "M": float(m[at])}
+        else:
+            own = {"N": max(pick(-n), 0.0), "N_t": max(pick(n), 0.0), "V": pick(v), "M": pick(m)}
+        forces.append({**own, "N_total": max(pick(-nt), 0.0)})
         combos.append(str(loads["combination"].to_numpy()[k][np.argmax(m[k])]) if k.any() else "")
     firm = column.get("firm")
     length = max(top - (toe if firm is None else max(firm, toe)), 0.1)
@@ -441,7 +452,13 @@ def _office(
         governs = {
             "u": c["u"],
             "zone": c["seg"].name,
-            "check": f"{c['check']} (zone envelope, as the office sheet)",
+            "check": f"{c['check']} ("
+            + (
+                "zone's largest moment with its own N and V, as the office sheet"
+                if forces_from == "with_moment"
+                else "zone's largest N, V and M together"
+            )
+            + ")",
             "N": c["N"],
             "M": c["M"],
             "V": c["V"],
@@ -473,8 +490,10 @@ def check_tube(
     gamma_m0: float = GAMMA_M0,
     gamma_m1: float = GAMMA_M1,
     column: dict[str, Any] | None = None,
+    forces: str = "largest_together",
 ) -> dict[str, Any]:
-    """Section checks per corrosion zone, and column buckling when ``column`` gives its inputs."""
+    """Section checks per corrosion zone, and column buckling when ``column`` gives its inputs.
+    ``forces``: the office sheet's forces per zone, "largest_together" or "with_moment" (see _office)."""
     if isinstance(zones, Tube):
         zones = [(math.inf, -math.inf, zones)]
     notes = []
@@ -526,7 +545,7 @@ def check_tube(
     sheet = None
     governs = None
     if column is not None and method == "office":
-        sheet, col, u_more, why, governs = _office(zones, loads, column, gamma_m0, gamma_m1)
+        sheet, col, u_more, why, governs = _office(zones, loads, column, gamma_m0, gamma_m1, forces)
         checks = np.where(u_more > u, why, checks)
         u = np.maximum(u, u_more)
     elif column is not None:
@@ -564,15 +583,16 @@ def check_tube(
         for p in prof.itertuples()
     ]
     notes.append(
-        "Shell buckling in shear is checked below the infill (EN 1993-1-6 D.1.4, office check); the "
-        "forces from the secondary sheet piles are not included yet."
+        "Shell buckling in shear is checked below the infill (EN 1993-1-6 D.1.4, office check). "
+        + SECONDARIES
         if method == "office"
-        else "Shell buckling under shear and the forces from the secondary sheet piles are not included yet."
+        else "Shell buckling under shear is not included yet. " + SECONDARIES
     )
     first = zones[0][2]
     u_max = float(u[i])
     if governs is not None and governs["u"] >= u_max - 1e-9:
-        # The sheet's zone forces are the zone's largest N, V and M together: at least any one result.
+        # The sheet: the zone forces checked as one (largest together, or the largest moment with its
+        # own N and V and the zone's largest compression for buckling).
         u_max = governs["u"]
         governing.update(
             zone=governs["zone"],

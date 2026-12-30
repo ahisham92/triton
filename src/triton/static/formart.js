@@ -279,7 +279,7 @@ export const ELEMENT_PAGES = {
   combi_wall: [
     { title: "Tube", keys: ["tube_diameter", "tube_thickness", "steel", "tube_fy", "corrosion_loss", "corrosion_zones", "fabrication_class", "count"], intro: "The steel king pile and the steel lost to corrosion.", art: combiArt },
     { title: "Concrete infill", keys: ["concrete", "concrete_bottom_level", "cover", "link_diameter", "bar_count", "top_level_to_ignore", "target_utilisation", "main_bars"], intro: "The reinforced concrete inside the tube, down to its bottom level." },
-    { title: "Checks", keys: ["tube_share", "tube_check", "buckling_length_factor", "firm_soil_level", "column_ei", "buckling_curve"], intro: "How the actions are shared and how the tube is checked for buckling." },
+    { title: "Checks", keys: ["tube_share", "tube_check", "tube_forces", "buckling_length_factor", "firm_soil_level", "column_ei", "buckling_curve"], intro: "How the actions are shared and how the tube is checked for buckling." },
   ],
   diaphragm_wall: [
     { title: "Size and concrete", keys: ["thickness", "panel_width", "concrete", "cover", "top_level", "count"], intro: "The wall panel, its concrete and cover. Empty values use the project's.", art: dwallArt },
@@ -289,7 +289,7 @@ export const ELEMENT_PAGES = {
   sheet_pile_wall: [
     { title: "Section and steel", keys: ["section_name", "steel", "class_from", "use_wel_only", "flange_width", "web_angle", "welded_interlocks"], intro: "The sheet pile section and how its class is found.", art: spwArt },
     { title: "Levels and buckling", keys: ["top_level", "firm_soil_level", "buckling_length", "eccentricity", "differential_head", "gamma_m0", "gamma_m1"], intro: "Where the wall is checked from, and its buckling length." },
-    { title: "Corrosion and actions", keys: ["corrosion_zones", "shear", "ignore"], intro: "Steel lost in each zone, and which Plaxis actions are used." },
+    { title: "Corrosion and actions", keys: ["corrosion_zones", "vertical_axis", "shear", "ignore"], intro: "Steel lost in each zone, and which Plaxis actions are used." },
   ],
 };
 

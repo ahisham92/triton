@@ -244,3 +244,50 @@ def test_shear_beyond_vpl_is_not_astronomical():
     )
     assert r0["bending_shear"][0] == pytest.approx(751.6 / r0["Vpl"][0], rel=1e-6)
     assert np.all(np.nan_to_num(np.vstack([r[c] for c in CHECKS])) <= 99)
+
+
+def test_both_results_with_and_without_plaxis_n():
+    # Plaxis N is the designer's choice: the result always carries the wall without it too.
+    d = design_spw("SPW", SheetPileInput(buckling_length=12.0), 355.0, _sheets(n=-900.0))
+    wn = d["without_n"]
+    assert wn["governing"]["N"] == 0 and wn["uf"] < d["uf"]
+    left_out = SheetPileInput(
+        buckling_length=12.0, ignore=[{"combination": "All combinations", "ignore_n": True}]
+    )
+    assert design_spw("SPW", left_out, 355.0, _sheets(n=-900.0))["without_n"] is None  # N already left out
+
+
+def test_local_2_vertical_reads_the_2_direction_actions():
+    def swapped(sheets):
+        out = {}
+        for c, s in sheets.items():
+            f = s.frame.rename(
+                columns={"M_11": "M_22", "M_22": "M_11", "N_1": "N_2", "Q_13": "Q_23", "Q_23": "Q_13"}
+            )
+            out[c] = SheetData(s.name, None, f.assign(N_1=0.0))
+        return out
+
+    a = design_spw("SPW", SheetPileInput(buckling_length=12.0), 355.0, _sheets(n=-900.0))
+    b = design_spw(
+        "SPW",
+        SheetPileInput(buckling_length=12.0, vertical_axis="2"),
+        355.0,
+        swapped(_sheets(n=-900.0)),
+        vertical="2",
+    )
+    assert b["uf"] == pytest.approx(a["uf"]) and b["settings"]["vertical_axis"] == "2"
+    assert any("Local 2" in n for n in b["notes"])
+
+
+def test_shear_from_the_moment_slope():
+    from triton.design.spw_design import moment_slope
+
+    z = np.linspace(0.0, -10.0, 11)
+    f = pd.DataFrame({"combination": "A", "X": 0.0, "Y": 0.0, "Z": z, "M_11": 30.0 * z})
+    assert moment_slope(f) == pytest.approx(np.full(11, 30.0))
+    # Plaxis's plate shear ten times the slope: with the slope the shear is what the bending needs.
+    sheets = _sheets(v=900.0)
+    q = design_spw("SPW", SheetPileInput(buckling_length=12.0), 355.0, sheets)
+    s = design_spw("SPW", SheetPileInput(buckling_length=12.0, shear="slope"), 355.0, sheets)
+    assert q["designed"]["governing"]["V"] >= 900
+    assert s["designed"]["governing"]["V"] < 30 and s["uf"] < q["uf"]
