@@ -1,7 +1,11 @@
-// A light 3D view of a section: piles and king piles as lines coloured by utilisation, plates as
-// panels, orbit / pan / zoom on a 2D canvas (orthographic, no library).
+// The 3D view of a section: piles and king piles coloured by utilisation, plates as panels, orbit / pan /
+// zoom (orthographic, no library). gl3d.js draws the solids; the labels, pins, arrows and marks are
+// written over them here. Without WebGL 2 the solids are drawn flat, furthest first, on the same canvas.
 
+import { painter, rgba } from "./gl3d.js";
 import { span } from "./heat3d.js";
+
+const WALL_TYPES = ["sheet_pile_wall", "diaphragm_wall"];
 
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 
@@ -296,6 +300,18 @@ function actionsLegendHtml(a, range) {
     Hover, or tap on a phone, to read a value.</p></div>`;
 }
 
+// A plate whose Plaxis local axis points against the global one: said over the values, with the actions it
+// turns the sign of and whether the one shown is one of them.
+function reversedHtml(scene) {
+  const [r1, r2] = [1, 2].map((k) => (scene.arrows || []).some((a) => a.reversed && a.label.startsWith(`${k} `)));
+  if (!r1 && !r2) return "";
+  const names = (r1 && r2 ? "Q13 and Q23" : `M12, N12 and ${r1 ? "Q13" : "Q23"}`);
+  const which = [r1 && "1", r2 && "2"].filter(Boolean).join(" and ");
+  const to = (scene.arrows || []).filter((a) => a.reversed).map((a) => a.short.split("= ")[1]).join(" and ");
+  return `<div class="v3d-note"><b>Local axis ${which} of ${esc(scene.selected)} points to ${esc(to)} in this Plaxis model.</b>
+    The picture shows Plaxis's own values. Read along +X and +Y, ${names} change sign; M11, M22, N1 and N2 do not. The design already allows for it.</div>`;
+}
+
 // A box as six shaded faces, drawn among the lines (fenders, bollards, blocks).
 function solid(items, box, color, tip) {
   const [x0, x1] = box.X;
@@ -372,7 +388,7 @@ export function deformedLegendHtml(d) {
   const extra = [...(d.notes || []), ...(d.missing?.length ? [`No results for ${d.combination}: ${d.missing.join(", ")}.`] : [])];
   return `<div class="heat-legend"><span>Displacement, ${d.combination.replace(/</g, "&lt;")} (estimate)</span>
     <div class="bar" style="background:linear-gradient(90deg, ${stops})"></div>
-    <div class="ticks"><span>0</span><span style="left:45%">${fmt1(d.max_mm / 2)}</span><span style="left:90%">${max} mm</span></div>
+    <div class="ticks"><span>0</span><span style="left:50%">${fmt1(d.max_mm / 2)}</span><span style="left:100%;white-space:nowrap">${max} mm</span></div>
     <p>The whole structure moved by the Design tab's estimate (curvature M / EI integrated twice down each pile and wall,
     held as set there: ${d.settings?.toe === "tied" ? "tied at the deck" : d.settings?.toe === "firm_soil" ? "held at the toe and the firm soil level" : "fixed at the toe"}),
     ${d.settings?.baseline ? `the movement after ${d.settings.baseline.replace(/</g, "&lt;")},` : "the total movement,"} enlarged by the scale shown.
@@ -381,11 +397,22 @@ export function deformedLegendHtml(d) {
     in the estimate. Not a Plaxis displacement result. Faint: the structure as built.</p>${extra.map((t) => `<p class="grey">${t.replace(/</g, "&lt;")}</p>`).join("")}</div>`;
 }
 
+// Yaw from the sea side: the berth's frame says where the sea is (X+ when it is not known). The plan
+// always has Plaxis X down the screen.
 const PRESETS = {
-  "3D": { yaw: 0.7, pitch: 0.42 },
+  "3D": { yaw: 0.7, pitch: 0.42, sea: true },
   Plan: { yaw: 0, pitch: Math.PI / 2 - 1e-4 },
-  "From the sea": { yaw: 0, pitch: 0.12 },
-  "Along the quay": { yaw: Math.PI / 2, pitch: 0.12 },
+  "From the sea": { yaw: 0, pitch: 0.12, sea: true },
+  "Along the quay": { yaw: Math.PI / 2, pitch: 0.12, sea: true },
+};
+const ICON = (d) => `<svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
+const extent = (pts) => {
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for (const p of pts) for (let k = 0; k < 3; k++) {
+    if (p[k] < lo[k]) lo[k] = p[k];
+    if (p[k] > hi[k]) hi[k] = p[k];
+  }
+  return pts.length ? { lo, hi } : { lo: [0, 0, 0], hi: [1, 1, 1] };
 };
 
 // Why a slab square shows the squares round it (triton/design/slabs.py GAP_WHY).
@@ -393,6 +420,47 @@ export const GAP_WHY = {
   pile: "Over a pile head: the results inside the pile are FE peaks in the connection and are left out, so this square shows the worst of the squares round it (the pile faces, where the bars are designed)",
   "no node": "No Plaxis node falls in this square (the Plaxis mesh is coarser than the 1 m grid here), so it shows the worst of the squares round it",
 };
+
+const square = (x, y, z, h) => [[x - h, y - h, z], [x + h, y - h, z], [x + h, y + h, z], [x - h, y + h, z]];
+
+const areaOf = (pts) => Math.abs(pts.reduce((s, p, i) => { const q = pts[(i + 1) % pts.length]; return s + p[0] * q[1] - q[0] * p[1]; }, 0)) / 2;
+
+// A convex panel cut to a convex outline (both anticlockwise in plan).
+function clipTo(pts, poly) {
+  let out = pts;
+  poly.forEach(([x0, y0], i) => {
+    const [x1, y1] = poly[(i + 1) % poly.length];
+    const side = (p) => (x1 - x0) * (p[1] - y0) - (y1 - y0) * (p[0] - x0);
+    const next = [];
+    out.forEach((p, k) => {
+      const q = out[(k + 1) % out.length];
+      const a = side(p), b = side(q);
+      if (a >= 0) next.push(p);
+      if (a * b < 0) next.push(p.map((v, j) => v + ((q[j] - v) * a) / (a - b)));
+    });
+    out = next;
+  });
+  return out;
+}
+
+// How far a plan point is from a corner berth's quay face (inland +), from the straight nearest to it.
+function faceOffset(face, fr, p) {
+  const land = fr.across === "X" ? [fr.inland, 0] : [0, fr.inland];
+  let best = [Infinity, 0];
+  for (let i = 1; i < face.length; i++) {
+    const [a, b] = [face[i - 1], face[i]];
+    const L = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1e-9;
+    const t = [(b[0] - a[0]) / L, (b[1] - a[1]) / L];
+    let n = [-t[1], t[0]];
+    if (n[0] * land[0] + n[1] * land[1] < 0) n = [-n[0], -n[1]];
+    const s = (p[0] - a[0]) * t[0] + (p[1] - a[1]) * t[1];
+    const d = (p[0] - a[0]) * n[0] + (p[1] - a[1]) * n[1];
+    const past = Math.max(i > 1 ? -s : 0, 0) + Math.max(i < face.length - 1 ? s - L : 0, 0);
+    const gap = Math.hypot(past, d);
+    if (gap < best[0]) best = [gap, d];
+  }
+  return best[1];
+}
 
 export class View3D {
   constructor(host, { height = 460, compact = false, legend = true, onSite = null, deformed = null, modes = null, actions = null, governing = null } = {}) {
@@ -413,8 +481,7 @@ export class View3D {
     host.classList.add("view3d");
     host.innerHTML = `<div class="v3d-bar">${Object.keys(PRESETS)
       .map((k) => `<button class="quiet" data-preset="${k}">${k}</button>`)
-      .join("")}<button class="quiet" data-fit>Fit view</button>
-      <label class="toggle"><input type="checkbox" data-labels ${this.labels ? "checked" : ""}> Labels</label>
+      .join("")}
       <span class="v3d-mode"><select data-mode aria-label="Colour by"><option value="util">Utilisation</option>
       <option value="tension">Tension zones</option><option value="crack">Crack width (QP)</option>
       <option value="cost">Cost</option><option value="rebar">Reinforcement ratio</option>
@@ -425,10 +492,11 @@ export class View3D {
       <select data-combo aria-label="Combination" hidden></select>
       <select data-dir aria-label="Slab bar direction" hidden><option value="x">Slabs: reinforcement in X direction (M11)</option>
       <option value="y">Slabs: reinforcement in Y direction (M22)</option></select></span></div>
-      <div class="v3d-bar v3d-site" hidden><label class="toggle"><input type="checkbox" data-show="extrude"> Extrude elements</label>
+      <div class="v3d-bar v3d-site"><label class="toggle"><input type="checkbox" data-labels ${this.labels ? "checked" : ""}> Labels</label>
+      <label class="toggle"><input type="checkbox" data-show="extrude"> Extrude elements</label>
       <label class="toggle">Soil <select data-soil aria-label="Soil">
       <option value="hidden">Hidden</option><option value="half">50%</option><option value="full">Full</option></select></label>
-      <label class="toggle"><input type="checkbox" data-show="water"> Water</label><span class="v3d-waters" data-waters></span>
+      <label class="toggle"><input type="checkbox" data-show="water"> Water</label><details class="v3d-levels" hidden><summary>Levels</summary><span class="v3d-waters" data-waters></span></details>
       <label class="toggle"><input type="checkbox" data-show="furniture"> Fenders and bollards</label>
       <label class="toggle"><input type="checkbox" data-show="crane"> STS crane</label>
       <label class="toggle" data-exrow>Existing <select data-existing aria-label="Existing structure">
@@ -437,16 +505,28 @@ export class View3D {
       <select data-scale aria-label="Displacement scale" hidden><option value="auto">Scale: auto</option>
       ${[1, 10, 50, 100, 200, 500, 1000, 2000].map((k) => `<option value="${k}">× ${k}</option>`).join("")}</select>
       <button class="quiet" data-anim hidden>Animate</button><span class="status" data-defstat></span></span></div>
-      <canvas style="height:${height}px"></canvas><div class="v3d-tip" hidden></div><div class="v3d-legend"></div>`;
+      <div class="v3d-stage" style="--v3d-h:${height}px"><canvas></canvas>
+      <div class="v3d-tools"><button type="button" data-zoom="1.35" title="Zoom in" aria-label="Zoom in">${ICON("M10 4v12M4 10h12")}</button>
+      <button type="button" data-zoom="0.74" title="Zoom out" aria-label="Zoom out">${ICON("M4 10h12")}</button>
+      <button type="button" data-fit title="Fit view" aria-label="Fit view">${ICON("M3 7V3h4M13 3h4v4M17 13v4h-4M7 17H3v-4M7.5 7.5h5v5h-5z")}</button>
+      <button type="button" data-cut title="Cut through the quay" aria-label="Cut through the quay" aria-pressed="false" ${painter() ? "" : "hidden"}>${ICON("M3 14l7 3 7-3M3 6l7-3 7 3-7 3zM3 6v8M17 6v8M10 9v8")}</button>
+      <button type="button" data-save title="Save the picture" aria-label="Save the picture">${ICON("M10 3v9M6 9l4 4 4-4M4 17h12")}</button>
+      <button type="button" data-full title="Full screen" aria-label="Full screen" aria-pressed="false">${ICON("M12 3h5v5M17 3l-6 6M8 17H3v-5M3 17l6-6")}</button></div>
+      <div class="v3d-cut" hidden><select data-cutway aria-label="Cut direction"><option value="along">Section across the quay</option>
+      <option value="across">Section along the quay</option></select>
+      <input type="range" min="0" max="1000" value="500" data-cutat aria-label="Where the cut is"><button type="button" class="quiet" data-cutflip>Other side</button><output data-cutout></output></div>
+      <div class="v3d-tip" hidden></div></div><div class="v3d-legend"></div>`;
     this.canvas = host.querySelector("canvas");
     this.tip = host.querySelector(".v3d-tip");
     this.cam = { ...PRESETS["3D"], scale: 1, panX: 0, panY: 0 };
     this.items = [];
-    host.querySelectorAll("[data-preset]").forEach((b) => (b.onclick = () => {
-      Object.assign(this.cam, PRESETS[b.dataset.preset]);
-      this.fit(this.fitExtra || []);
-    }));
-    host.querySelector("[data-fit]").onclick = () => this.fit(this.fitExtra || []);
+    this.preset = "3D";
+    host.querySelectorAll("[data-preset]").forEach((b) => (b.onclick = () => this._go(b.dataset.preset)));
+    host.querySelectorAll("[data-zoom]").forEach((b) => (b.onclick = () => this._glide(() => this._zoom(Number(b.dataset.zoom), this.w / 2, this.h / 2))));
+    host.querySelector("[data-full]").onclick = () => this._full(!host.classList.contains("full"));
+    host.querySelector("[data-save]").onclick = () => this._savePicture();
+    this._wireCut();
+    host.querySelector("[data-fit]").onclick = () => this._glide(() => this.fit(this.fitExtra || []));
     host.querySelector("[data-labels]").onchange = (e) => {
       this.labels = e.target.checked;
       this.draw();
@@ -481,13 +561,180 @@ export class View3D {
     };
     host.querySelector("[data-anim]").onclick = () => this._animate(!this.anim);
     this._wire();
-    new ResizeObserver(() => this.draw()).observe(this.canvas);
+    new ResizeObserver(() => {
+      // The same view in a box of another size (full screen, the phone turned): kept in proportion.
+      const was = [this.w, this.h];
+      this._size();
+      if (this.scene && was[0] && (was[0] !== this.w || was[1] !== this.h)) {
+        const [a, b] = this.span || [1, 1];
+        const f = Math.min(this.w / a, this.h / b) / Math.min(was[0] / a, was[1] / b);
+        this.cam.scale *= f;
+        this.cam.panX *= f;
+        this.cam.panY *= f;
+      }
+      this.draw();
+    }).observe(this.canvas);
+    this.redraw = () => (this.canvas.isConnected ? this.draw() : painter()?.again.delete(this.redraw));
+    painter()?.again.add(this.redraw);
+  }
+
+  // Where the eye is for the sea side: the angle in plan from the structure out to sea.
+  _seaYaw() {
+    const fr = this.scene?.site?.frame;
+    if (!fr) return 0;
+    return fr.across === "X" ? (fr.inland > 0 ? Math.PI : 0) : fr.inland > 0 ? -Math.PI / 2 : Math.PI / 2;
+  }
+
+  _face(name) {
+    const p = PRESETS[name];
+    this.preset = name;
+    this.cam.yaw = p.yaw + (p.sea ? this._seaYaw() : 0);
+    this.cam.pitch = p.pitch;
+  }
+
+  _go(name) {
+    this._glide(() => {
+      this._face(name);
+      this.fit(this.fitExtra || []);
+    });
+  }
+
+  // Moves the camera there over a third of a second, so the eye keeps its place.
+  _glide(change) {
+    const from = { ...this.cam };
+    this.quietDraw = true;
+    change();
+    this.quietDraw = false;
+    const to = { ...this.cam };
+    this.gliding = null;
+    if (!painter() || matchMedia("(prefers-reduced-motion: reduce)").matches) return this.draw();
+    const turn = Math.atan2(Math.sin(to.yaw - from.yaw), Math.cos(to.yaw - from.yaw));
+    const start = performance.now();
+    const me = (this.gliding = {});
+    const step = () => {
+      if (this.gliding !== me) return;
+      const t = Math.min(1, (performance.now() - start) / 320);
+      const e = 1 - (1 - t) ** 3;
+      for (const k of ["pitch", "panX", "panY"]) this.cam[k] = from[k] + (to[k] - from[k]) * e;
+      this.cam.scale = from.scale * (to.scale / from.scale) ** e;
+      this.cam.yaw = from.yaw + turn * e;
+      if (t >= 1) {
+        Object.assign(this.cam, to);
+        this.gliding = null;
+      }
+      this.draw();
+      if (t < 1) requestAnimationFrame(step);
+    };
+    step();
+  }
+
+  // One drawing a frame however many times the pointer moved.
+  _soon() {
+    if (this.waiting) return;
+    this.waiting = requestAnimationFrame(() => {
+      this.waiting = 0;
+      this.draw();
+    });
+  }
+
+  _zoom(f, x, y) {
+    const to = Math.max(0.05, Math.min(2000, this.cam.scale * f));
+    f = to / this.cam.scale;
+    this.cam.scale = to;
+    this.cam.panX -= (x - this.w / 2 - this.cam.panX) * (f - 1);
+    this.cam.panY -= (y - this.h / 2 - this.cam.panY) * (f - 1);
+  }
+
+  // The view over the whole window (a phone's browser has no full screen for a part of a page).
+  _full(on) {
+    this.host.classList.toggle("full", on);
+    document.documentElement.classList.toggle("v3d-full", on);
+    const b = this.host.querySelector("[data-full]");
+    b.setAttribute("aria-pressed", on);
+    b.title = b.ariaLabel = on ? "Close full screen" : "Full screen";
+    if (on && !this.onKey) {
+      this.onKey = (e) => {
+        if (!this.canvas.isConnected) this._unkey();
+        else if (e.key === "Escape") this._full(false);
+      };
+      // Another tab opened from under it: the page scrolls again.
+      window.addEventListener("hashchange", (this.onLeave = () => this._full(false)));
+      window.addEventListener("keydown", this.onKey);
+    } else if (!on) this._unkey();
+  }
+
+  _unkey() {
+    document.documentElement.classList.remove("v3d-full");
+    window.removeEventListener("keydown", this.onKey);
+    window.removeEventListener("hashchange", this.onLeave);
+    this.onKey = null;
+  }
+
+  _savePicture() {
+    this.pixelRatio = Math.max(2, window.devicePixelRatio || 1);
+    this.draw();
+    this.canvas.toBlob((blob) => {
+      this.pixelRatio = null;
+      this.draw();
+      if (!blob) return;
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `Triton 3D ${this.scene?.selected || "section"} ${this.preset || "view"}.png`.replace(/[^\w. ()-]+/g, "-");
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    });
+  }
+
+  // A cut through the structure, moved with a slider: what stands before it is taken away.
+  _wireCut() {
+    const q = (x) => this.host.querySelector(x);
+    this.cut = null;
+    const read = () => {
+      this.cut = { way: q("[data-cutway]").value, t: Number(q("[data-cutat]").value) / 1000, flip: this.cut?.flip || false };
+      this.draw();
+    };
+    q("[data-cut]").onclick = () => {
+      const on = !this.cut;
+      q(".v3d-cut").hidden = !on;
+      q("[data-cut]").setAttribute("aria-pressed", on);
+      if (on) read();
+      else {
+        this.cut = null;
+        this.draw();
+      }
+    };
+    q("[data-cutway]").onchange = read;
+    q("[data-cutat]").oninput = read;
+    q("[data-cutflip]").onclick = () => {
+      this.cut.flip = !this.cut.flip;
+      this.draw();
+    };
+  }
+
+  // The cut as a plane, [x, y, z, w]: what is kept has dot(xyz, p) >= w. The side towards the eye goes.
+  cutPlane() {
+    if (!this.cut || !this.bounds) return null;
+    const { lo, hi } = this.bounds;
+    const fr = this.scene?.site?.frame;
+    const along = fr ? (fr.along === "X" ? 0 : 1) : hi[1] - lo[1] >= hi[0] - lo[0] ? 1 : 0;
+    const k = this.cut.way === "along" ? along : 1 - along;
+    const at = lo[k] + (hi[k] - lo[k]) * this.cut.t;
+    const eye = this._basis().toward[k] > 0 ? -1 : 1;
+    const side = this.cut.flip ? -eye : eye;
+    const out = this.host.querySelector("[data-cutout]");
+    const text = `${"XY"[k]} ${at.toFixed(1)} m`;
+    if (out.textContent !== text) out.textContent = text;
+    const n = [0, 0, 0];
+    n[k] = side;
+    return [...n, side * at];
   }
 
   // Site switches: drawn at once, and kept on the section (never a design input).
   _site(change) {
     Object.assign(this.siteView, change);
-    if ("water" in change) this.host.querySelector("[data-waters]").hidden = !change.water;
+    if ("water" in change) this.host.querySelector(".v3d-levels").hidden = !change.water || !((this.scene?.site?.water || []).length > 1);
     this.onSite?.(change);
     this._build();
     this.draw();
@@ -496,9 +743,8 @@ export class View3D {
   _siteControls() {
     const site = this.scene?.site;
     const bar = this.host.querySelector(".v3d-site");
-    bar.hidden = !site?.soil && !this.loadDeformed;
     if (!site?.soil) {
-      bar.querySelectorAll("label").forEach((l) => (l.hidden = true));
+      bar.querySelectorAll("label").forEach((l) => (l.hidden = !l.querySelector("[data-labels]")));
       return;
     }
     this.host.querySelector("[data-soil]").value = this.siteView.soil;
@@ -512,7 +758,7 @@ export class View3D {
       ? list.map((w, i) => `<label class="toggle"><input type="checkbox" data-water="${i}" ${hidden.has(w.name) ? "" : "checked"}>
         ${w.name.replace(/</g, "&lt;")} (${w.level} m)</label>`).join("")
       : "";
-    waters.hidden = !this.siteView.water;
+    this.host.querySelector(".v3d-levels").hidden = !this.siteView.water || list.length < 2;
     waters.querySelectorAll("[data-water]").forEach((b) => (b.onchange = () => {
       const off = list.filter((w, i) => !waters.querySelector(`[data-water="${i}"]`).checked).map((w) => w.name);
       this._site({ water_hidden: off });
@@ -604,6 +850,8 @@ export class View3D {
     }
     this._controls();
     this._build();
+    if (!this.placed) this._face(this.preset);
+    this.placed = true;
     this.fit();
   }
 
@@ -621,6 +869,11 @@ export class View3D {
     if (!this.scene || !site) return;
     this.siteView = { ...(site.site || {}) };
     this.update({ ...this.scene, site });
+    // Now the sea's side is known: turned to it unless the user has already turned the view.
+    if (this.preset && PRESETS[this.preset].sea && this._seaYaw()) {
+      this._face(this.preset);
+      this.fit();
+    }
     this._siteControls();
   }
 
@@ -689,7 +942,7 @@ export class View3D {
       this._loadActions();
     }
     this.host.querySelector(".v3d-legend").innerHTML = acting
-      ? actionsLegendHtml(this.act, this.actRange)
+      ? reversedHtml(this.scene) + actionsLegendHtml(this.act, this.actRange)
       : govern
       ? legendHtml() + governingListHtml(this.gov, this.govPick)
       : zoning
@@ -724,8 +977,47 @@ export class View3D {
     this.onMode?.(this.view);
   }
 
+  // A plate's 1 m squares with the ones the results leave out inside it: a row no Plaxis node falls in, and
+  // the squares the line halving a corner cuts. Each shows the worse of the squares beside it.
+  _whole(e, rows) {
+    if (!rows?.length || !rows[0][4] || !e.box) return rows || [];
+    const kept = (this.wholes ||= new WeakMap()).get(rows);
+    if (kept) return kept;
+    const size = rows[0][4], [x0, y0] = rows[0];
+    const at = new Map(rows.map((r) => [`${Math.round((r[0] - x0) / size)},${Math.round((r[1] - y0) / size)}`, r]));
+    const get = (i, j) => at.get(`${i},${j}`);
+    const add = new Map();
+    const poly = e.outline;
+    const inside = (x, y) => !poly || poly.every(([ax, ay], i) => {
+      const [bx, by] = poly[(i + 1) % poly.length];
+      return (bx - ax) * (y - ay) - (by - ay) * (x - ax) >= 0;
+    });
+    for (const key of at.keys()) {
+      const [i, j] = key.split(",").map(Number);
+      for (const [di, dj] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const [a, b] = [i + di, j + dj], to = `${a},${b}`;
+        if (at.has(to) || add.has(to)) continue;
+        const x = x0 + a * size, y = y0 + b * size;
+        const across = get(a + di, b + dj) || get(a + 2 * di, b + 2 * dj);
+        if (!(inside(x, y) ? across : poly && areaOf(clipTo(square(x, y, 0, size / 2), poly)) > 0.12 * size * size)) continue;
+        const near = [[1, 0], [-1, 0], [0, 1], [0, -1]].map(([p, q]) => get(a + p, b + q)).filter((r) => r && r[3] != null);
+        if (near.length < (inside(x, y) ? 1 : 2)) continue; // a lone neighbour is the model's outer end
+        const worst = near.reduce((p, q) => (q[3] > p[3] ? q : p));
+        add.set(to, Object.assign([...worst], { 0: +x.toFixed(3), 1: +y.toFixed(3), 5: "no node" }));
+      }
+    }
+    const out = add.size ? [...rows, ...add.values()] : rows;
+    this.wholes.set(rows, out);
+    return out;
+  }
+
   // Bands of an element as [x, y, z, value, size?] and how to paint a value.
   _source(e) {
+    const src = this._bands(e);
+    return e.type === "slab" && !["strips", "stations"].includes(this.view) ? { ...src, bands: this._whole(e, src.bands) } : src;
+  }
+
+  _bands(e) {
     const k = e.key || e.element;
     const ramp = (u) => {
       const r = this.range;
@@ -753,7 +1045,7 @@ export class View3D {
       if (!sd) return { bands: [], color: heat, words: null };
       const strips = this.view === "strips";
       const cat = (c) => (strips ? { column: 0, field: 1, between: 2, corner: 3 }[c.strip.kind] : c.st < 0 ? null : c.st);
-      const bands = (this.scene.bands?.[k] || []).map((r) => {
+      const bands = this._whole(e, this.scene.bands?.[k]).map((r) => {
         const c = stripCell(sd, r[0], r[1]);
         return [r[0], r[1], r[2], cat(c), r[4], r[5], c, c.strip.kind === "corner" ? null : cellPieces(sd, r[0], r[1], r[4], strips, cat)];
       });
@@ -798,7 +1090,10 @@ export class View3D {
       const src = this._source(e);
       const first = items.length;
       if (e.lines) {
-        const b = src.bands;
+        // A king pile whose nodes sit a centimetre apart in the model is one pile, not two in one place.
+        const near = (x, y) => e.lines.find((l) => Math.hypot(l[0] - x, l[1] - y) < 0.05) || [x, y];
+        const twins = e.lines.some((l) => near(l[0], l[1]) !== l);
+        const b = twins ? src.bands.map((r) => { const l = near(r[0], r[1]); return Object.assign([...r], { 0: l[0], 1: l[1] }); }) : src.bands;
         const byPos = new Map();
         for (const row of b) {
           const [x, y, z, u] = row;
@@ -808,7 +1103,10 @@ export class View3D {
           byPos.get(k).push([z, u, row]);
         }
         const width = e.type === "combi_wall" ? 6 : 4;
-        e.lines.forEach(([x, y, top, bottom], i) => {
+        const lines = twins
+          ? e.lines.filter((l) => near(l[0], l[1]) === l).map((l) => { const all = e.lines.filter((q) => near(q[0], q[1]) === l); return [l[0], l[1], Math.max(...all.map((q) => q[2])), Math.min(...all.map((q) => q[3]))]; })
+          : e.lines;
+        lines.forEach(([x, y, top, bottom], i) => {
           const segs = (byPos.get(`${x.toFixed(2)},${y.toFixed(2)}`) || []).sort((a, c) => c[0] - a[0]);
           if (!segs.length) {
             items.push({ kind: "line", a: [x, y, top], b: [x, y, bottom], color: e.tint || `rgb(${GREY})`, width: e.thin ? 1.5 : width, faded, element: e.element, tip: e.tip, thin: e.thin });
@@ -830,6 +1128,8 @@ export class View3D {
           }
           if (i === 0 && !e.nolabel) items.push({ kind: "label", at: [x, y, top], text: e.element, faded, element: e.element });
         });
+      } else if (e.box && WALL_TYPES.includes(e.type) && (e.plan || (painter() && sizes?.[e.element]?.t && e.type === "sheet_pile_wall"))) {
+        this._wall(items, e, src, sizes?.[e.element]?.t || 0, faded);
       } else if (e.box) {
         const { X, Y, Z } = e.box;
         const flat = ["X", "Y", "Z"].find((a) => e.box[a][1] - e.box[a][0] < 0.05) || "Z";
@@ -914,9 +1214,9 @@ export class View3D {
     // A deck's own view, whatever it shows: where the piles are under it, so the picture can be read.
     const decks = this.scene.elements.filter((e) => e.element === selected && e.type === "slab" && e.box && this.scene.focus === selected);
     if (decks.length) {
-      const z = Math.max(...decks.map((e) => e.box.Z[1])) + 0.02;
+      const z = Math.max(...decks.map((e) => (acting ? null : this.tops[e.key || e.element]) ?? e.box.Z[1])) + 0.02;
       for (const p of this.scene.elements)
-        if (p.type === "pile" && p.lines) for (const [x, y] of p.lines) items.push({ kind: "ring", at: [x, y, z], element: p.element, tip: `${p.element} at X ${x}, Y ${y}` });
+        if (p.type === "pile" && p.lines) for (const [x, y] of p.lines) items.push({ kind: "ring", at: [x, y, z], r: (this.scene.site?.sizes?.[p.element]?.round || 1) / 2, element: p.element, tip: `${p.element} at X ${x}, Y ${y}` });
     }
     if (this.view === "crack") {
       for (const e of elements) {
@@ -938,7 +1238,7 @@ export class View3D {
     if (acting) this._actionItems(items);
     if (govern) {
       for (const it of items) if (it.kind === "label") it.force = true; // each part's name
-      for (const p of this.gov?.points || []) {
+      for (const p of (this.view === "governing" && this.gov?.points) || []) {
         if (this.govPick && !govGroups(p).includes(this.govPick)) continue;
         items.push({ kind: "pin", at: p.at, n: p.n, level: p.utilisation > 1 ? "clash" : p.utilisation >= 0.95 ? "warn" : "gov", element: selected,
           tip: `${p.n}. ${selected}${p.part ? ` · ${p.part}` : ""} at X ${p.at[0]}, Y ${p.at[1]}, z ${p.at[2]} m\n` +
@@ -970,8 +1270,7 @@ export class View3D {
       if (it.kind === "quad") pts.push(...it.pts);
     }
     if (!pts.length) for (const it of items) if (it.kind === "line" && !it.site) pts.push(it.a, it.b);
-    const lo = [0, 1, 2].map((k) => Math.min(...pts.map((p) => p[k])));
-    const hi = [0, 1, 2].map((k) => Math.max(...pts.map((p) => p[k])));
+    const { lo, hi } = extent(pts);
     this.center = lo.map((l, k) => (l + hi[k]) / 2);
     this.bounds = { lo, hi };
     this.size = Math.max(...hi.map((h, k) => h - lo[k]), 1);
@@ -1187,6 +1486,87 @@ export class View3D {
       items.push({ kind: "label", at: m.sum.map((c) => c / m.n), text: r, force: true, element: this.scene.selected });
   }
 
+  // A wall drawn along its line in plan: a corner berth's wall turns with the quay (e.plan, from the
+  // server), and a sheet pile wall shows its folds when it is drawn with its real depth.
+  _wall(items, e, src, t, faded) {
+    const { X, Y, Z } = e.box;
+    const run = e.plan || (X[1] - X[0] >= Y[1] - Y[0]
+      ? [[X[0], (Y[0] + Y[1]) / 2], [X[1], (Y[0] + Y[1]) / 2]]
+      : [[(X[0] + X[1]) / 2, Y[0]], [(X[0] + X[1]) / 2, Y[1]]]);
+    const sheet = e.type === "sheet_pile_wall";
+    // Faces in plan: [x0, y0, x1, y1, shade], for the drawing only (a pair of piles about 1.3 m wide).
+    const faces = [];
+    for (let i = 1; i < run.length; i++) {
+      const [p, q] = [run[i - 1], run[i]];
+      const L = Math.hypot(q[0] - p[0], q[1] - p[1]);
+      if (L < 1e-6) continue;
+      const u = [(q[0] - p[0]) / L, (q[1] - p[1]) / L], n = [-u[1], u[0]];
+      const at = (s, d) => [p[0] + s * u[0] + d * n[0], p[1] + s * u[1] + d * n[1]];
+      const h = t / 2;
+      if (sheet && t && painter()) {
+        const w = L / Math.max(1, Math.round(L / 1.3));
+        for (let s = 0; s < L - 1e-6; s += w) {
+          const c = [[0, 0], [0.12, h], [0.38, h], [0.62, -h], [0.88, -h], [1, 0]].map(([f, d]) => at(s + f * w, d));
+          [0.86, 1, 0.8, 0.94, 0.86].forEach((k, j) => faces.push([...c[j], ...c[j + 1], k]));
+        }
+      } else for (const d of t ? [-h, h] : [0]) faces.push([...at(0, d), ...at(L, d), 1]);
+    }
+    const lv = src.bands.filter((r) => r[3] != null).sort((p, q) => q[2] - p[2]);
+    const bands = lv.map((row, k) => ({
+      up: k ? (row[2] + lv[k - 1][2]) / 2 : Math.min(row[2] + 0.25, Z[1]),
+      down: k < lv.length - 1 ? (row[2] + lv[k + 1][2]) / 2 : Math.max(row[2] - 0.25, Z[0]),
+      color: src.color(row[3]),
+      tip: `${e.element} at z ${row[2].toFixed(1)} m: ${src.words ? src.words(row[3], row) : `utilisation ${row[3] > 10 ? "> 10, unsafe by far" : row[3].toFixed(2)}`}`,
+    }));
+    const bare = { color: e.tint || (sheet ? "#8a939e" : "#c6cacf"), tip: e.tip };
+    if (!bands.length) bands.push({ up: Z[1], down: Z[0], ...bare });
+    else {
+      if (bands[0].up < Z[1] - 0.01) bands.unshift({ up: Z[1], down: bands[0].up, ...bare });
+      const end = bands[bands.length - 1];
+      if (end.down > Z[0] + 0.01) bands.push({ up: end.down, down: Z[0], ...bare });
+    }
+    for (const b of bands) {
+      const c = rgba(b.color);
+      for (const [x0, y0, x1, y1, k] of faces)
+        items.push({ kind: "quad", pts: [[x0, y0, b.down], [x1, y1, b.down], [x1, y1, b.up], [x0, y0, b.up]], stroke: false, faded, element: e.element,
+          fill: `rgb(${[0, 1, 2].map((i) => Math.round(c[i] * k)).join(",")})`, tip: b.tip });
+    }
+    const m = run[Math.floor((run.length - 1) / 2)], m2 = run[Math.floor((run.length - 1) / 2) + 1];
+    items.push({ kind: "label", at: [(m[0] + m2[0]) / 2, (m[1] + m2[1]) / 2, Z[1]], text: e.key || e.element, faded, element: e.element });
+  }
+
+  // A corner berth's part with its real plan shape: the deck ends where the model does, and the parts
+  // meet on the line halving the corner. The colours are cut to it too.
+  _prism(items, own, e, c, sz, faded) {
+    let poly = e.outline;
+    if (sz.w) {
+      // A beam as wide as it is, whatever its nodes span.
+      const k = c.X[1] - c.X[0] <= c.Y[1] - c.Y[0] ? 0 : 1;
+      const mid = (e.box["XY"[k]][0] + e.box["XY"[k]][1]) / 2, f = sz.w / Math.max(e.box["XY"[k]][1] - e.box["XY"[k]][0], 0.1);
+      poly = poly.map((p) => (k ? [p[0], mid + (p[1] - mid) * f] : [mid + (p[0] - mid) * f, p[1]]));
+    }
+    const [lo, hi] = c.Z;
+    const base = rgba(e.tint || "#c6cacf");
+    const fill = (k) => `rgb(${[0, 1, 2].map((i) => Math.round(base[i] * k)).join(",")})`;
+    const common = { kind: "quad", stroke: false, capped: true, faded, element: e.element, tip: e.tip };
+    items.push({ ...common, pts: poly.map(([x, y]) => [x, y, hi]), fill: fill(1) });
+    items.push({ ...common, pts: [...poly].reverse().map(([x, y]) => [x, y, lo]), fill: fill(0.55) });
+    poly.forEach(([x0, y0], i) => {
+      const [x1, y1] = poly[(i + 1) % poly.length];
+      const L = Math.hypot(x1 - x0, y1 - y0) || 1;
+      items.push({ ...common, pts: [[x0, y0, lo], [x1, y1, lo], [x1, y1, hi], [x0, y0, hi]], fill: fill(0.7 + (0.12 * Math.abs(y1 - y0)) / L) });
+    });
+    for (const it of own) {
+      if (it.kind === "label") {
+        const m = [0, 1].map((k) => poly.reduce((s, p) => s + p[k], 0) / poly.length);
+        items.push({ ...it, at: [...m, hi] });
+      } else if (it.kind === "quad" && !it.under) {
+        const pts = clipTo(it.pts, poly);
+        if (pts.length > 2) items.push({ ...it, pts: pts.map((p) => [p[0], p[1], hi + 0.004]) });
+      }
+    }
+  }
+
   // A plate element drawn with its real thickness (site3d.sizes): its colour bands move onto the
   // top face (walls: both faces), each drawn with the tile it lies on.
   _extrude(items, first, e, sz, faded) {
@@ -1209,6 +1589,7 @@ export class View3D {
       c[flat] = [mid - t / 2, mid + t / 2];
     }
     const steel = e.type === "sheet_pile_wall";
+    if (e.outline && flat === "Z" && painter()) return this._prism(items, own, e, c, sz, faded);
     const { tiles, faces } = extruded(c, e.tint || (steel ? "#8a939e" : "#c6cacf"), { faded, element: e.element, tip: e.tip });
     items.push(...tiles);
     const lift = 0.004;
@@ -1294,7 +1675,8 @@ export class View3D {
         const [z0, x0, y0] = pts[i - 1];
         const [z1, x1, y1] = pts[i];
         items.push({ kind: "line", a: [mb.x, mb.y, z0], b: [mb.x, mb.y, z1], da: [m(x0), m(y0), 0], db: [m(x1), m(y1), 0],
-          color: col(Math.hypot(x1, y1)), width: mb.kind === "combi_wall" ? 5 : mb.kind === "sheet_pile_wall" || mb.kind === "diaphragm_wall" ? 1.5 : 3.5, deformed: true,
+          color: col(Math.hypot(x1, y1)), width: mb.kind === "combi_wall" ? 5 : mb.kind === "sheet_pile_wall" || mb.kind === "diaphragm_wall" ? 1.5 : 3.5, deformed: true, cap: "butt",
+          size: this.siteView?.extrude !== false ? this.scene.site?.sizes?.[mb.element]?.round : 0,
           tip: `${mb.element} at X ${mb.x}, Y ${mb.y}, z ${z1.toFixed(1)} m: ${f1(x1)} mm in X, ${f1(y1)} mm in Y (${head}; ${d.combination}, estimate)` });
       }
     }
@@ -1374,7 +1756,8 @@ export class View3D {
       const top = `rgba(181,150,105,${alpha})`;
       const side = `rgba(146,116,78,${alpha})`;
       for (let b of S.soil) {
-        const [c0, c1, c2, c3] = b.corners; // c0, c1 on the sea side; c2, c3 inland
+        for (const run of b.runs || [{ corners: b.corners, open: [true, true] }]) {
+        const [c0, c1, c2, c3] = run.corners; // c0, c1 on the sea side; c2, c3 inland
         const wall = b.part === "sea" ? [c2, c3] : [c0, c1];
         const dz = (c, z) => (move && wall.includes(c) ? move(z) : still);
         const face = (p, q, z0, z1) =>
@@ -1382,8 +1765,8 @@ export class View3D {
         if (b.part === "sea" && stage) b = { ...b, top: L.seabed };
         quad([c0, c1, c2, c3].map((c) => up(c, b.top)), top, -4e6, [c0, c1, c2, c3].map((c) => dz(c, b.top)),
           b.part === "sea" ? `Seabed at ${L.seabed} m` : `Soil behind the wall at ${L.ground} m (${L.ground_from})`);
-        face(c3, c0, b.bottom, b.top);
-        face(c1, c2, b.bottom, b.top);
+        if (run.open[0]) face(c3, c0, b.bottom, b.top);
+        if (run.open[1]) face(c1, c2, b.bottom, b.top);
         if (b.part === "sea") face(c0, c1, b.bottom, b.top);
         else {
           face(c2, c3, b.bottom, b.top);
@@ -1394,12 +1777,14 @@ export class View3D {
             face(c0, c1, z0, L.seabed + ((b.top - L.seabed) * (i + 1)) / n);
           }
         }
+        }
       }
     }
     const shown = v.water ? (S.water || []).filter((w) => !(v.water_hidden || []).includes(w.name)) : [];
     shown.forEach((wl, i) => {
       // Highest first: each level a plane, the sea's sides up to the highest one shown.
-      const [c0, c1, c2, c3] = wl.corners;
+      (wl.runs || [{ corners: wl.corners, open: [true, true] }]).forEach((run, part) => {
+      const [c0, c1, c2, c3] = run.corners;
       const w = wl.level;
       const dz = (c) => (move && (c === c2 || c === c3) ? move(w) : still);
       const a = Math.max(0.16, 0.3 - 0.05 * i);
@@ -1408,11 +1793,12 @@ export class View3D {
       // Tidal levels lie close together: their labels spread along the sea edge so they do not overlap.
       const f = shown.length > 1 ? i / shown.length : 0;
       const spot = [c0[0] + f * (c1[0] - c0[0]), c0[1] + f * (c1[1] - c0[1])];
-      if (shown.length > 1) items.push({ kind: "label", at: up(spot, w), text: `${wl.name} ${w} m`, site: true });
+      if (shown.length > 1 && !part) items.push({ kind: "label", at: up(spot, w), text: `${wl.name} ${w} m`, site: true });
       if (i) return;
       const bed = L.seabed;
-      for (const [p, q] of [[c0, c1], [c3, c0], [c1, c2]])
+      for (const [p, q] of [[c0, c1], ...(run.open[0] ? [[c3, c0]] : []), ...(run.open[1] ? [[c1, c2]] : [])])
         quad([up(p, bed), up(q, bed), up(q, w), up(p, w)], "rgba(56,132,200,0.12)", -3e6);
+      });
     });
     if (S.existing && v.existing !== "hidden") this._existingItems(items, S.existing, v.existing === "show" ? 1 : 0.3, stage);
     const seat = this._seat();
@@ -1508,6 +1894,7 @@ export class View3D {
     const fr = S.frame;
     const L = S.levels;
     const ground = (p) => {
+      if (S.face) return faceOffset(S.face, fr, p) < S.wall.d + 0.5 ? L.seabed : L.ground;
       const d = ((fr.across === "X" ? p[0] : p[1]) - fr.face) * fr.inland;
       return d < S.wall.d + 0.5 ? L.seabed : L.ground;
     };
@@ -1578,6 +1965,7 @@ export class View3D {
     const sp = corners.map((c) => this._project(c));
     const wx = Math.max(...sp.map((p) => p[0])) - Math.min(...sp.map((p) => p[0]));
     const wy = Math.max(...sp.map((p) => p[1])) - Math.min(...sp.map((p) => p[1]));
+    this.span = [Math.max(wx, 1e-6), Math.max(wy, 1e-6)];
     this.cam.scale = 0.82 * Math.min(this.w / Math.max(wx, 1e-6), this.h / Math.max(wy, 1e-6));
     if (extra.length) {
       // Centred on everything to keep in view, not on the structure.
@@ -1586,7 +1974,7 @@ export class View3D {
       this.cam.panX = -mx * this.cam.scale;
       this.cam.panY = -my * this.cam.scale;
     }
-    this.draw();
+    if (!this.quietDraw) this.draw();
   }
 
   _size() {
@@ -1594,7 +1982,7 @@ export class View3D {
     const dpr = this.pixelRatio || window.devicePixelRatio || 1; // pixelRatio: sharper for a recording
     this.w = r.width || 600;
     this.h = r.height || 400;
-    if (this.canvas.width !== Math.round(this.w * dpr)) {
+    if (this.canvas.width !== Math.round(this.w * dpr) || this.canvas.height !== Math.round(this.h * dpr)) {
       this.canvas.width = Math.round(this.w * dpr);
       this.canvas.height = Math.round(this.h * dpr);
     }
@@ -1614,10 +2002,23 @@ export class View3D {
     ctx.fillRect(0, 0, this.w, this.h);
     const ink = css.getPropertyValue("--text").trim() || "#1d1d1b";
     const muted = css.getPropertyValue("--muted").trim() || "#6b6b66";
+    // A little sky, so the picture has an up and a down.
+    if (this.cam.pitch < 1.4) {
+      const sky = ctx.createLinearGradient(0, 0, 0, this.h);
+      sky.addColorStop(0, "rgba(120,170,215,0.20)");
+      sky.addColorStop(0.65, "rgba(120,170,215,0)");
+      ctx.fillStyle = sky;
+      ctx.fillRect(0, 0, this.w, this.h);
+    }
     const drawn = [];
     const k = this._defScale() * (this.anim ? Math.sin(this.phase) : 1);
     const P = (p, d) => this._project(d && k ? [p[0] + d[0] * k, p[1] + d[1] * k, p[2] + d[2] * k] : p);
-    for (const it of this.items) {
+    this.move = k;
+    this.hits = [];
+    const solids = painter()?.render(this, k);
+    this.solid = !!solids;
+    if (solids) ctx.drawImage(solids, 0, 0, this.w, this.h);
+    for (const it of solids ? [] : this.items) {
       if (it.kind === "line") {
         const a = P(it.a, it.da);
         const b = P(it.b, it.db);
@@ -1650,7 +2051,6 @@ export class View3D {
       if (stat.textContent !== text && !stat.textContent.startsWith("Working")) stat.textContent = text;
     }
     drawn.sort((p, q) => p.depth - q.depth);
-    this.hits = [];
     for (const d of drawn) {
       ctx.globalAlpha = d.it.faded ? 0.18 : d.it.buried ? 0.12 : d.it.ghost ? 0.22 : d.it.alpha ?? 1;
       if (d.it.kind === "quad") {
@@ -1678,15 +2078,24 @@ export class View3D {
         if (d.it.tip && !d.it.faded && !d.it.ghost) this.hits.push(d);
       }
     }
+    ctx.globalAlpha = 1;
+    this._mark(ctx, P, ink);
     // Piles under a deck: a ring at each pile head, over the colours.
     for (const it of this.items) {
       if (it.kind !== "ring") continue;
       const [px, py] = this._project(it.at);
-      const r = Math.max(3.5, Math.min(9, 0.5 * this.cam.scale));
+      // The pile's own size, lying on the deck; never too small to see.
+      const r = Math.max(it.r || 0.5, 3.5 / this.cam.scale);
       ctx.globalAlpha = 1;
       ctx.beginPath();
-      ctx.arc(px, py, r, 0, 2 * Math.PI);
-      ctx.fillStyle = "rgba(255,255,255,0.7)";
+      for (let i = 0; i < 24; i++) {
+        const t = (i * Math.PI) / 12;
+        const q = this._project([it.at[0] + r * Math.cos(t), it.at[1] + r * Math.sin(t), it.at[2]]);
+        if (i) ctx.lineTo(q[0], q[1]);
+        else ctx.moveTo(q[0], q[1]);
+      }
+      ctx.closePath();
+      ctx.fillStyle = "rgba(255,255,255,0.45)";
       ctx.fill();
       ctx.strokeStyle = ink;
       ctx.lineWidth = 1.6;
@@ -1743,17 +2152,7 @@ export class View3D {
       ctx.stroke();
     }
     ctx.globalAlpha = 1;
-    ctx.font = "12px system-ui, sans-serif";
-    {
-      for (const it of this.items) {
-        if (it.kind !== "label" || it.faded) continue;
-        if (!this.labels && !it.force) continue;
-        const p = this._project(it.at);
-        ctx.fillStyle = ink;
-        ctx.fillText(it.text, p[0] + 6, p[1] - 6);
-      }
-    }
-    const boxes = []; // the labels drawn, so the next one moves clear of them
+    const boxes = this._labels(ctx, ink, muted); // the labels drawn, so the next one moves clear of them
     for (const it of this.items) if (it.kind === "arrow") this._arrow(ctx, it, ink, boxes);
     if (!this.scene.caption?.length) this._axesKey(ctx, ink);
     // A caption on the picture itself (a recorded video carries it).
@@ -1771,6 +2170,81 @@ export class View3D {
         ctx.fillText(c, 20, 32 + i * 18);
       });
     }
+  }
+
+  // What the pointer is on, outlined.
+  _mark(ctx, P, ink) {
+    const it = this.hot;
+    if (!it || !this.items.includes(it)) return;
+    ctx.beginPath();
+    if (it.kind === "quad") {
+      it.pts.map((p, i) => P(p, it.dpts?.[i])).forEach((p, i) => (i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])));
+      ctx.closePath();
+    } else if (it.kind === "line") {
+      const [a, b] = [P(it.a, it.da), P(it.b, it.db)];
+      const n = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+      const r = Math.max(it.width || 1, (it.size || 0) * this.cam.scale) / 2 + 1;
+      const [x, y] = [(-(b[1] - a[1]) / n) * r, ((b[0] - a[0]) / n) * r];
+      [[a[0] + x, a[1] + y], [b[0] + x, b[1] + y], [b[0] - x, b[1] - y], [a[0] - x, a[1] - y]].forEach((p, i) => (i ? ctx.lineTo(...p) : ctx.moveTo(...p)));
+      ctx.closePath();
+    } else return;
+    ctx.strokeStyle = "#fff";
+    ctx.lineWidth = 3.5;
+    ctx.stroke();
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+
+  // Names on small plates, none over another: each tries a few places round its point (joined to it by a
+  // thin line when it moved), and is left out when there is no room until the view is closer.
+  _labels(ctx, ink, muted) {
+    const boxes = [];
+    // The column of buttons over the picture's right edge: no name goes under it.
+    const tools = this.host.querySelector(".v3d-tools");
+    if (tools?.offsetHeight) for (let y = tools.offsetTop; y < tools.offsetTop + tools.offsetHeight; y += 18) boxes.push([tools.offsetLeft, y, tools.offsetWidth]);
+    const panel = getComputedStyle(this.host).getPropertyValue("--panel").trim() || "#fff";
+    const list = this.items.filter((it) => it.kind === "label" && !it.faded && (this.labels || it.force));
+    const cut = this.cutPlane();
+    const rank = (it) => (it.element === this.scene.selected ? 0 : it.force ? 1 : it.site ? 3 : 2);
+    list.sort((p, q) => rank(p) - rank(q));
+    ctx.font = "600 12px system-ui, sans-serif";
+    for (const it of list) {
+      if (cut && cut[0] * it.at[0] + cut[1] * it.at[1] + cut[2] * it.at[2] < cut[3]) continue;
+      const p = this._project(it.at);
+      if (p[0] < 0 || p[1] < 0 || p[0] > this.w || p[1] > this.h) continue;
+      const w = ctx.measureText(it.text).width + 10;
+      // Short names (C, F, S1) sit on their point; the longer ones beside it.
+      const spots = it.text.length <= 3
+        ? [[-w / 2, -9]]
+        : [[6, -22], [-w - 6, -22], [6, 6], [-w - 6, 6], [6, -42], [-w - 6, -42], [6, -62], [-w - 6, -62], [6, 26], [-w - 6, 26], [6, -82], [-w - 6, -82]];
+      const place = spots.map(([dx, dy]) => [p[0] + dx, p[1] + dy]).find(([x, y]) =>
+        x >= 2 && y >= 2 && x + w <= this.w - 2 && y + 18 <= this.h - 2 && !boxes.some((b) => x < b[0] + b[2] + 3 && x + w + 3 > b[0] && y < b[1] + 20 && y + 20 > b[1]));
+      if (!place) continue;
+      const [x, y] = place;
+      boxes.push([x, y, w]);
+      if (it.text.length > 3) {
+        ctx.strokeStyle = muted;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(p[0], p[1]);
+        ctx.lineTo(Math.max(x, Math.min(x + w, p[0])), y > p[1] ? y : y + 18);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(p[0], p[1], 2, 0, 2 * Math.PI);
+        ctx.fillStyle = ink;
+        ctx.fill();
+      }
+      ctx.globalAlpha = 0.86;
+      ctx.fillStyle = panel;
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, 18, 5);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = ink;
+      ctx.fillText(it.text, x + 5, y + 13);
+    }
+    return boxes;
   }
 
   _arrow(ctx, a, ink, boxes = []) {
@@ -1865,55 +2339,116 @@ export class View3D {
   }
 
   _wire() {
-    let drag = null;
     const c = this.canvas;
+    const down = new Map(); // the pointers on the picture
+    let from = null; // where a one-pointer drag began
+    let pair = null; // two fingers: their middle and distance when last seen
+    let moved = false;
+    const spot = (e) => {
+      const r = c.getBoundingClientRect();
+      return [e.clientX - r.left, e.clientY - r.top];
+    };
+    const two = () => {
+      const [p, q] = [...down.values()];
+      return { x: (p[0] + q[0]) / 2, y: (p[1] + q[1]) / 2, d: Math.hypot(p[0] - q[0], p[1] - q[1]) || 1 };
+    };
     c.addEventListener("pointerdown", (e) => {
-      drag = { x: e.clientX, y: e.clientY, pan: e.shiftKey || e.button === 2, cam: { ...this.cam } };
-      c.setPointerCapture(e.pointerId);
+      this.gliding = null;
+      down.set(e.pointerId, spot(e));
+      try {
+        c.setPointerCapture(e.pointerId);
+      } catch { /* the finger already left */ }
+      if (down.size === 1) {
+        moved = false;
+        from = { at: spot(e), pan: e.shiftKey || e.button === 2 || e.button === 1, cam: { ...this.cam } };
+      } else {
+        from = null;
+        moved = true;
+        pair = down.size === 2 ? two() : null;
+      }
     });
     c.addEventListener("pointermove", (e) => {
-      if (drag) {
-        const dx = e.clientX - drag.x;
-        const dy = e.clientY - drag.y;
-        if (drag.pan) {
-          this.cam.panX = drag.cam.panX + dx;
-          this.cam.panY = drag.cam.panY + dy;
-        } else {
-          this.cam.yaw = drag.cam.yaw - dx * 0.008;
-          this.cam.pitch = Math.max(-0.2, Math.min(Math.PI / 2 - 1e-4, drag.cam.pitch + dy * 0.008));
-        }
-        this.draw();
+      if (!down.has(e.pointerId)) {
+        if (e.pointerType === "mouse") this._point(spot(e));
         return;
       }
-      this._hover(e);
+      down.set(e.pointerId, spot(e));
+      if (pair && down.size === 2) {
+        // Two fingers: closer or apart zooms, together moves.
+        const now = two();
+        this.cam.panX += now.x - pair.x;
+        this.cam.panY += now.y - pair.y;
+        this._zoom(now.d / pair.d, now.x, now.y);
+        pair = now;
+        this.tip.hidden = true;
+        return this._soon();
+      }
+      if (!from) return;
+      const [x, y] = spot(e);
+      const dx = x - from.at[0], dy = y - from.at[1];
+      if (!moved && Math.hypot(dx, dy) < (e.pointerType === "mouse" ? 3 : 7)) return;
+      moved = true;
+      this.tip.hidden = true;
+      if (from.pan) {
+        this.cam.panX = from.cam.panX + dx;
+        this.cam.panY = from.cam.panY + dy;
+      } else {
+        this.preset = null;
+        this.cam.yaw = from.cam.yaw - dx * 0.008;
+        this.cam.pitch = Math.max(this.lowest ?? -0.5, Math.min(Math.PI / 2 - 1e-4, from.cam.pitch + dy * 0.008));
+      }
+      this._soon();
     });
-    c.addEventListener("pointerup", (e) => {
+    const up = (e) => {
+      if (!down.delete(e.pointerId)) return;
       // A tap (no drag): read the value under the finger, as a mouse does on hover.
-      const tap = drag && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 6;
-      drag = null;
-      if (tap) this._hover(e);
-    });
+      if (e.type === "pointerup" && !moved) this._hover(...spot(e));
+      from = pair = null;
+      if (down.size === 1) from = { at: [...down.values()][0], pan: false, cam: { ...this.cam } }; // the finger left goes on turning
+      if (down.size === 2) pair = two();
+    };
+    c.addEventListener("pointerup", up);
+    c.addEventListener("pointercancel", up);
     c.addEventListener("pointerleave", (e) => {
-      if (e.pointerType === "mouse") this.tip.hidden = true;
+      if (e.pointerType !== "mouse" || down.size) return;
+      this.pointed = null;
+      this._unhover();
     });
     c.addEventListener("contextmenu", (e) => e.preventDefault());
+    c.addEventListener("dblclick", (e) => {
+      const [x, y] = spot(e);
+      this._glide(() => this._zoom(2, x, y));
+    });
     c.addEventListener("wheel", (e) => {
       e.preventDefault();
-      const r = c.getBoundingClientRect();
-      const mx = e.clientX - r.left - this.w / 2 - this.cam.panX;
-      const my = e.clientY - r.top - this.h / 2 - this.cam.panY;
-      const f = Math.exp(-e.deltaY * 0.0015);
-      this.cam.scale *= f;
-      this.cam.panX -= mx * (f - 1);
-      this.cam.panY -= my * (f - 1);
-      this.draw();
+      this.gliding = null;
+      this._zoom(Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015)), ...spot(e));
+      this._soon();
     }, { passive: false });
   }
 
-  _hover(e) {
-    const r = this.canvas.getBoundingClientRect();
-    const x = e.clientX - r.left;
-    const y = e.clientY - r.top;
+  // The mouse over the picture: read once a frame.
+  _point(at) {
+    const first = !this.pointed;
+    this.pointed = at;
+    if (first)
+      requestAnimationFrame(() => {
+        const p = this.pointed;
+        this.pointed = null;
+        if (p) this._hover(...p);
+      });
+  }
+
+  _unhover() {
+    this.tip.hidden = true;
+    if (this.hot) {
+      this.hot = null;
+      this._soon();
+    }
+  }
+
+  // The element, or what stands by it, at a point of the view.
+  _hover(x, y) {
     let best = null;
     let band = null; // lines drawn over a beam win over its bands
     let bd = 8;
@@ -1940,17 +2475,26 @@ export class View3D {
       }
     }
     best = best || band;
-    if (!best) {
-      this.tip.hidden = true;
-      return;
+    if (!best && this.solid) {
+      const it = painter()?.pick(this, x, y, this.move);
+      if (it) best = { it };
     }
+    const text = best && (best.it.tip || (best.it.element ? `${best.it.element}: not designed here` : ""));
+    if (!text) return this._unhover();
+    if (this.hot !== best.it) {
+      this.hot = best.it;
+      this._soon();
+    }
+    // The first part in bold: what and where; then its value.
+    const cut = /^(.{3,90}?): /.exec(text);
+    this.tip.innerHTML = cut ? `<b>${esc(cut[1])}</b>\n${esc(text.slice(cut[0].length))}` : esc(text);
     this.tip.hidden = false;
-    this.tip.textContent = best.it.tip;
-    this.tip.style.left = `${Math.min(x + 12, this.w - 260)}px`;
-    this.tip.style.top = `${y + 36}px`;
+    // Beside the pointer, inside the picture.
+    const w = this.tip.offsetWidth, h = this.tip.offsetHeight;
+    this.tip.style.left = `${Math.max(4, x + 14 + w > this.w ? x - w - 14 : x + 14)}px`;
+    this.tip.style.top = `${Math.max(4, y + 16 + h > this.h ? y - h - 14 : y + 16)}px`;
   }
 }
-
 // Arrows showing which way each action of an element acts, from the workbook's direction check.
 export function directionArrows(el, finding) {
   // A corner berth's turned part: the arrows stand on its box turned back to plan; Plaxis's local
@@ -1985,13 +2529,68 @@ function _directionArrows(el, finding) {
     const one = finding.local["1"];
     const two = finding.local["2"];
     const normal = ["X", "Y", "Z"].find((a) => a !== one && a !== two);
+    // Which way along its line each axis points (the workbook check reads it from the results).
+    const [s1, s2] = finding.directions || [1, 1];
+    const way = (a, s) => (s < 0 ? `−${a}` : a);
+    const point = (a, s) => unit[a].map((v) => v * s);
     return [
-      { from: mid, dir: unit[one], short: `1 = ${one}`, label: `1 → ${one}: N1, Q13; M11 → reinforcement in ${one} direction` },
-      { from: mid, dir: unit[two], short: `2 = ${two}`, label: `2 → ${two}: N2, Q23; M22 → reinforcement in ${two} direction` },
+      { from: mid, dir: point(one, s1), short: `1 = ${way(one, s1)}`, reversed: s1 < 0, label: `1 → ${way(one, s1)}: N1, Q13; M11 → reinforcement in ${one} direction` },
+      { from: mid, dir: point(two, s2), short: `2 = ${way(two, s2)}`, reversed: s2 < 0, label: `2 → ${way(two, s2)}: N2, Q23; M22 → reinforcement in ${two} direction` },
       { from: mid, dir: unit[normal], short: `3 = ${normal}`, label: `3 → ${normal}: out of plane` },
     ];
   }
   return [];
+}
+
+// The bars of a pile head (Clashes tab) as round bars, turned and zoomed like the section's view.
+// bars: [{a, b, color, size, tip}] in mm; reach: half the size of what to show; middle: its centre.
+export function barsView(canvas, bars, reach, middle, slab) {
+  const v = Object.create(View3D.prototype);
+  const tip = document.createElement("div");
+  tip.className = "v3d-tip";
+  tip.hidden = true;
+  canvas.parentElement.append(tip);
+  Object.assign(v, { canvas, tip, host: canvas.parentElement, scene: {}, center: middle, cam: { yaw: 0.8, pitch: 0.5, scale: 1, panX: 0, panY: 0 }, lowest: -1.5 });
+  v.items = [{ kind: "quad", pts: slab.pts, fill: slab.fill, stroke: false }, ...bars.map((b) => ({ kind: "line", width: 1.2, ...b }))];
+  v.draw = () => {
+    v._size();
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(v.dpr, 0, 0, v.dpr, 0, 0);
+    ctx.clearRect(0, 0, v.w, v.h);
+    const got = painter()?.render(v);
+    v.solid = !!got;
+    if (got) ctx.drawImage(got, 0, 0, v.w, v.h);
+    else {
+      v.hits = bars.map((it) => ({ it, a: v._project(it.a), b: v._project(it.b) })).sort((p, q) => p.a[2] + p.b[2] - q.a[2] - q.b[2]);
+      ctx.lineCap = "round";
+      for (const { it, a, b } of v.hits) {
+        ctx.beginPath();
+        ctx.moveTo(a[0], a[1]);
+        ctx.lineTo(b[0], b[1]);
+        ctx.strokeStyle = it.color;
+        ctx.lineWidth = Math.max(1.2, it.size * v.cam.scale);
+        ctx.stroke();
+      }
+    }
+    v._mark(ctx, (p) => v._project(p), getComputedStyle(canvas).color || "#111");
+  };
+  v._wire();
+  const fit = () => {
+    v._size();
+    v.cam.scale = (0.68 * Math.min(v.w, v.h)) / (2 * reach);
+  };
+  fit();
+  let was = v.w;
+  new ResizeObserver(() => {
+    v._size();
+    if (v.w !== was) fit();
+    was = v.w;
+    v.draw();
+  }).observe(canvas);
+  v.redraw = () => (canvas.isConnected ? v.draw() : painter()?.again.delete(v.redraw));
+  painter()?.again.add(v.redraw);
+  v.draw();
+  return v;
 }
 
 // Shared by every view on the page, so a choice made in one view carries to the next.

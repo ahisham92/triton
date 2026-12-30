@@ -5,6 +5,7 @@ import math
 from dataclasses import replace
 
 import numpy as np
+import pandas as pd
 import pytest
 from test_slabs import deck_rows, piles_at
 
@@ -635,3 +636,42 @@ def test_a_mesh_spacing_for_the_whole_deck_holds_for_every_part():
     assert meshes(Deck=SlabStrips(spacing=150)) == ["150", "150"]
     own = {"Deck": SlabStrips(spacing=200), "Deck · Part 2": SlabStrips(spacing=150)}
     assert meshes(**own) == ["200", "150"]
+
+
+def test_a_corner_is_drawn_with_its_real_outline():
+    """The 3D view: the deck's two parts meet on the line halving the corner, and a sheet pile wall that
+    turns with the quay has its line in plan, not only the box round it."""
+    from types import SimpleNamespace
+
+    from triton.alignment import _part_outline, wall_lines
+
+    line = [[0.0, -10.0], [0.0, 0.0], [10 * math.sin(math.radians(30)), 10 * math.cos(math.radians(30))]]
+    parts = make_parts(line, land=(-5.0, 0.0))
+    # A deck 6 m deep behind the line, its nodes 0.25 m apart, cut to each part's side of the corner.
+    a = strip(-6, 0, -10, 6)
+    b = turned(strip(-6, 0, -6, 10), -30)
+    pts = np.r_[a[part_of(parts, a[:, 0], a[:, 1]) == 0], b[part_of(parts, b[:, 0], b[:, 1]) == 1]]
+    combos = {"ULS": SimpleNamespace(frame=pd.DataFrame(pts, columns=["X", "Y"]))}
+    area = 0.0
+    for part in parts:
+        x, y = rotate_points(part, *pts[part_of(parts, pts[:, 0], pts[:, 1]) == part.index].T)
+        box = {"X": [x.min(), x.max()], "Y": [y.min(), y.max()]}
+        outline = np.array(_part_outline(combos, parts, part, box))
+        nxt = np.roll(outline, -1, axis=0)
+        area += 0.5 * float(np.sum(outline[:, 0] * nxt[:, 1] - outline[:, 1] * nxt[:, 0]))
+        assert area > 0  # anticlockwise
+    # Two 10 m runs 6 m deep; the corner takes 6² tan 15° more (or less) on the inside.
+    assert area == pytest.approx(120.0 - 36 * math.tan(math.radians(15)), rel=0.02) or area == pytest.approx(
+        120.0 + 36 * math.tan(math.radians(15)), rel=0.02
+    )
+    wall = {
+        "element": "SPW",
+        "type": "sheet_pile_wall",
+        "box": {"X": [0.0, 5.0], "Y": [-10.0, 8.66], "Z": [-16.0, 2.0]},
+    }
+    run = np.r_[strip(0, 0, -10, 0), turned(strip(0, 0, 0, 10), -30)]
+    frame = pd.DataFrame(run, columns=["X", "Y"])
+    (got,) = wall_lines([wall], {"SPW": {"ULS": SimpleNamespace(frame=frame)}})
+    assert np.allclose(got["plan"], line, atol=0.05)
+    flat = {**wall, "box": {**wall["box"], "X": [0.0, 0.0]}}
+    assert wall_lines([flat], {"SPW": {}}) == [flat]

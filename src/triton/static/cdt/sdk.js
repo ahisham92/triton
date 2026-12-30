@@ -478,7 +478,7 @@ function upgradeCombo(sel) {
   sel.setAttribute("aria-hidden", "true");
   const key = sel.name || sel.id || sel.closest("[data-path]")?.dataset.path || "";
   const label = () => sel.selectedOptions[0]?.textContent ?? "";
-  const sync = () => { input.value = label(); input.disabled = sel.disabled; input.title = label(); };
+  const sync = () => { input.value = label(); input.disabled = sel.disabled; input.title = label(); wrap.hidden = sel.hidden; };
   sync();
   new MutationObserver(sync).observe(sel, { attributes: true, childList: true, subtree: true });
   sel.addEventListener("change", sync);

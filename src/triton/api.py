@@ -54,7 +54,7 @@ from . import films as films_mod
 from . import furniture as furniture_mod
 from . import moved as moved_piles
 from . import runner as runner_mod
-from .alignment import part_designs, plan_geometry
+from .alignment import part_designs, plan_geometry, wall_lines
 from .clashes import Clashes, _clean, apply_connections, assumptions, find_clashes
 from .costing import cost_project
 from .design import standard as standard_mod
@@ -2788,7 +2788,7 @@ def geometry(project_id: str, section_id: str) -> dict:
     sheets = factored_elements(section, wb)
     parts, alignment = section_alignment(section, sheets)
     axes = {a["element"]: a.get("local") for a in getattr(wb, "axes", None) or []}
-    elements = plan_geometry(section_geometry(wb), sheets, parts, axes)
+    elements = wall_lines(plan_geometry(section_geometry(wb), sheets, parts, axes), sheets)
     out = {"elements": elements, "axes": wb.summary()["axes"], "alignment": alignment}
     views.put(d, "geometry", key, out)
     return out
@@ -3048,6 +3048,10 @@ def section_site(project_id: str, section_id: str) -> dict:
     return out
 
 
+def _geometry(project_id: str, section_id: str) -> dict:
+    return geometry(project_id, section_id)
+
+
 def _site(project_id: str, project: Project, section: Section) -> dict:
     geometry = _berth_geometry(project_id, section)
     try:
@@ -3056,13 +3060,14 @@ def _site(project_id: str, project: Project, section: Section) -> dict:
         frame = None
     furn = None
     line = _corner_line(project_id, section)
+    plan = _geometry(project_id, section.id)["elements"] if line else None
     if frame is not None and section.furniture.use:
         try:
             joints = _joints_for_furniture(project_id, project, section)
             furn = furniture_mod.design(project, section, geometry, joints, line)
         except (ValueError, HTTPException):
             furn = None
-    return site3d.scene(project, section, geometry, frame, furn, line)
+    return site3d.scene(project, section, geometry, frame, furn, line, plan)
 
 
 def _corner_line(project_id: str, section: Section) -> list[list[float]] | None:
