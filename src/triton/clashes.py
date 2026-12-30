@@ -9,9 +9,18 @@ Geometry
 --------
 * A Plaxis plate sits at the element's mid-depth, unless the clash settings say it is its top, or give
   an element its own top level. Slabs are ``thickness`` deep, beams ``depth``.
+* The element over a pile head is the beam it lies in, else the slab (``host_at``). The deck and beams
+  come as designed: the end trim (the FE edges) has cut their ends along the berth off, while the piles
+  there stand under the model's deck and beams and stay in the design. A head in no outline as designed
+  takes the element whose outline, run on along the berth by the end trim and ``OUTSIDE_M`` (the design
+  keeps a pile that near the model's deck and beams, ``design.edges``) and across the quay by the side
+  trim where it cut the element, it stands in. Its bars there are the element's at its designed edge,
+  laid on over the strip.
 * The pile bars come up through the soffit and run on for the anchorage the pile design gave them
-  (``head_anchorage_factor`` × Ø above the pile's top level). Into a beam they run straight and stop
-  under its top bars, as the office details the combi wall into the front beam (drawing SC-401); the
+  (``head_anchorage_factor`` × Ø above the pile's top level; with no top level set and the design run
+  up into the element, above its soffit, where the pile meets it). Into a beam they run straight and stop
+  under its top bars (the bars of its top face and the transverse bars under them, not its side bars),
+  as the office details the combi wall into the front beam (drawing SC-401); the
   anchorage they lack there is reported (the clash settings can turn them into L bars instead). Into a
   slab, where they would run past the top bars, they turn horizontal, outwards, just under the top bars:
   an L bar. The legs are checked against the punching links.
@@ -69,6 +78,7 @@ from typing import Any, NamedTuple
 import numpy as np
 
 from .design.circular import CircularSection, ConcreteLaw, Ring, SteelLaw
+from .design.edges import OUTSIDE_M
 from .design.export import pile_cages
 from .design.rect import Bars, RectSection
 from .design.slabs import crack_widths, layer_name, strip_mrd
@@ -133,6 +143,9 @@ class Host:
     top: float  # m
     data: dict  # the element's drawing export
     result: dict  # the element's design result
+    # m, x0, x1, y0, y1 in its own axes: its outline run on over the strips the design trimmed off (run_on)
+    reach: tuple[float, float, float, float] | None = None
+    run_on: bool = False  # over this head only as run on: its bars are laid on over ``reach``
 
 
 @dataclass
@@ -321,6 +334,73 @@ def _in_host(host: Host, x: float, y: float) -> bool:
     return bool(b) and b["X"][0] <= x <= b["X"][1] and b["Y"][0] <= y <= b["Y"][1]
 
 
+def _box(host: Host) -> tuple[float, float, float, float] | None:
+    """The element's outline as designed, in its own axes: x0, x1, y0, y1 (m)."""
+    d = host.data
+    if host.kind == "beam":
+        if d.get("start_m") is None or d.get("end_m") is None or d.get("centre_m") is None:
+            return None
+        along, _ = _beam_axes(d)
+        lo, hi = sorted((d["start_m"], d["end_m"]))
+        c, w = d["centre_m"], (d.get("width_mm") or 0.0) / 2e3
+        return (c - w, c + w, lo, hi) if along == "Y" else (lo, hi, c - w, c + w)
+    b = d.get("box_m") or {}
+    return (*b["X"], *b["Y"]) if b.get("X") and b.get("Y") else None
+
+
+def _berth_axis(drawing: dict, results: dict) -> str:
+    """The axis along the berth in the deck and beams' own axes: the front and rear beams' (a corner
+    berth's parts are each turned onto it), else the berth's line's, else Y."""
+    for b in drawing.get("beams") or []:
+        if b.get("kind") in ("front_beam", "rear_beam") and b.get("along") in ("X", "Y"):
+            return b["along"]
+    parts = (results.get("alignment") or {}).get("parts") or []
+    if parts:
+        a = math.radians((parts[0].get("direction_deg") or 0.0) + (parts[0].get("rotation_deg") or 0.0))
+        return "Y" if abs(math.sin(a)) >= abs(math.cos(a)) else "X"
+    return "Y"
+
+
+def _run_on(hosts: list[Host], drawing: dict, results: dict) -> None:
+    """Each host's outline run on over the strips the design trimmed off its results (``Host.reach``).
+    Along the berth by the end trim and OUTSIDE_M at each end: the trim cuts every element on one line,
+    the trim inside the one that stops first, so an element running on further, or meshed coarser, has
+    lost more than the trim; and the design keeps every pile within OUTSIDE_M of the model's deck and
+    beams (design.edges). Across the berth by the side trim, where it cut the element. A beam across the
+    berth is not run on along it."""
+    cut = results.get("end_trim") or {}
+    trim = cut.get("trim_m") or drawing.get("end_trim_m") or 0.0
+    side = cut.get("side_m") or 0.0
+    sided = set(cut.get("sides_m") or {})
+    axis = _berth_axis(drawing, results)
+    for h in hosts:
+        box = _box(h)
+        if box is None:
+            continue
+        x0, x1, y0, y1 = box
+        a = trim + OUTSIDE_M if h.kind == "slab" or _beam_axes(h.data)[0] == axis else 0.0
+        own = h.element.split(" · ")[0]  # a corner berth's part: "Deck · Part 2"
+        c = side if h.element in sided or own in sided else 0.0
+        h.reach = (x0 - c, x1 + c, y0 - a, y1 + a) if axis == "Y" else (x0 - a, x1 + a, y0 - c, y1 + c)
+
+
+def _in_reach(host: Host, x: float, y: float) -> bool:
+    if host.reach is None:
+        return False
+    x0, x1, y0, y1 = host.reach
+    x, y = _part_xy(host.data, x, y)
+    return x0 <= x <= x1 and y0 <= y <= y1
+
+
+def _designed_xy(host: Host, x: float, y: float) -> tuple[float, float]:
+    """A point in the element's own axes where its bars are taken: a head it is over only as run on takes
+    its bars at the nearest point of its designed outline (the bars at its edge run on over the strip)."""
+    box = _box(host) if host.run_on else None
+    if box is None:
+        return x, y
+    return min(max(x, box[0]), box[1]), min(max(y, box[2]), box[3])
+
+
 def _zone_at(face: dict, x: float, y: float) -> dict | None:
     for z in face.get("zones") or []:
         if z["x_m"][0] - 1e-6 <= x <= z["x_m"][1] + 1e-6 and z["y_m"][0] - 1e-6 <= y <= z["y_m"][1] + 1e-6:
@@ -353,8 +433,11 @@ KIND_WORDS = {"mesh": "mesh", "between the mesh bars": "between the mesh bars"}
 def _slab_bars(host: Host, rule: ClashSettings, x: float, y: float, reach: float) -> list[HBar]:
     d = host.data
     box = d["box_m"]
+    # Over a head the slab is over only as run on, its bars at its designed edge run on over the strip.
+    run = host.reach if host.run_on else None
+    ext = box if run is None else {"X": run[:2], "Y": run[2:]}
     out: list[HBar] = []
-    for lay in slab_layers_at(d, x, y):
+    for lay in slab_layers_at(d, *_designed_xy(host, x, y)):
         along = lay["along"]
         perp = "Y" if along == "X" else "X"
         c = y if along == "X" else x
@@ -375,7 +458,7 @@ def _slab_bars(host: Host, rule: ClashSettings, x: float, y: float, reach: float
                     math.ceil((c - reach - first) / s - 1e-9), math.floor((c + reach - first) / s + 1e-9) + 1
                 ):
                     at = first + k * s
-                    if not box[perp][0] - 1e-6 <= at <= box[perp][1] + 1e-6:
+                    if not ext[perp][0] - 1e-6 <= at <= ext[perp][1] + 1e-6:
                         continue
                     out.append(
                         HBar(
@@ -408,15 +491,22 @@ def _slab_top_zone(d: dict, x: float, y: float) -> float:
 
 
 def _beam_groups(d: dict) -> dict[str, Any]:
-    """A beam's bottom and top bars (within two bars and 60 mm of the outermost)."""
+    """A beam's bottom and top bars: by the face the design gives each bar (the bar file's ``face``), as the
+    drawings group them, so a side bar near the top or bottom is in neither (it stands at the beam's side,
+    not over a pile's cage); a bar file without faces: within two bars and 60 mm of the outermost."""
     bars = d.get("bars") or []
     if not bars:
         return {}
     lo, hi = min(b["z_mm"] for b in bars), max(b["z_mm"] for b in bars)
     band = 2 * max(b["diameter_mm"] for b in bars) + 60
+    top = [b for b in bars if b.get("face") == "top"]
+    bottom = [b for b in bars if b.get("face") == "bottom"]
+    if not (top and bottom and all(b.get("face") in ("top", "bottom", "side") for b in bars)):
+        top = [b for b in bars if b["z_mm"] >= hi - band]
+        bottom = [b for b in bars if b["z_mm"] <= lo + band]
     return {
-        "bottom": [b for b in bars if b["z_mm"] <= lo + band],
-        "top": [b for b in bars if b["z_mm"] >= hi - band],
+        "bottom": bottom,
+        "top": top,
         "lo": lo,
         "hi": hi,
         "lo_phi": max(b["diameter_mm"] for b in bars if b["z_mm"] == lo),
@@ -437,6 +527,10 @@ def _beam_bars(host: Host, x: float, y: float, reach: float) -> tuple[list[HBar]
         return [], []
     s_here, t_here = (y, x) if along == "Y" else (x, y)
     lo, hi = sorted((d["start_m"], d["end_m"]))
+    # Over a head the beam is over only as run on, its bars run on past its designed ends at their pitch.
+    box = host.reach if host.run_on else None
+    run = box is not None
+    ends = (lo, hi) if box is None else (box[2:] if along == "Y" else box[:2])
     out: list[HBar] = []
     for n, b in enumerate(d["bars"]):
         at = d["centre_m"] + b["y_mm"] / 1e3
@@ -454,8 +548,7 @@ def _beam_bars(host: Host, x: float, y: float, reach: float) -> tuple[list[HBar]
                 f"beam|long|{face}",
                 "longitudinal",
                 None,
-                lo,
-                hi,
+                *ends,
             )
         )
     half = d["width_mm"] / 2e3
@@ -465,7 +558,8 @@ def _beam_bars(host: Host, x: float, y: float, reach: float) -> tuple[list[HBar]
     lphi = links.get("diameter_mm") or 0
     ls = (links.get("spacing_mm") or 0) / 1e3
     if lphi and ls > 0:
-        k0 = max(0, math.ceil((s_here - reach - lo - LINK_START / 1e3) / ls - 1e-9))
+        k0 = math.ceil((s_here - reach - lo - LINK_START / 1e3) / ls - 1e-9)
+        k0 = max(k0, math.ceil((ends[0] - lo - LINK_START / 1e3) / ls - 1e-9)) if run else max(0, k0)
         k1 = math.floor((s_here + reach - lo - LINK_START / 1e3) / ls + 1e-9)
         n_legs = max(2, int(links.get("legs") or 2))
         a = half - (d["cover_mm"] + lphi / 2) / 1e3
@@ -474,7 +568,7 @@ def _beam_bars(host: Host, x: float, y: float, reach: float) -> tuple[list[HBar]
         words = f"{d['element']} links (Ø{lphi:g}, {n_legs} legs @ {links['spacing_mm']:g})"
         for k in range(k0, k1 + 1):
             s = lo + LINK_START / 1e3 + k * ls
-            if s > hi:
+            if s > ends[1]:
                 break
             out.append(
                 HBar(
@@ -509,13 +603,14 @@ def _beam_bars(host: Host, x: float, y: float, reach: float) -> tuple[list[HBar]
         else:
             z, step = mid + (min(b["z_mm"] for b in rows) - big / 2 - phi / 2) / 1e3, -1
         first = lo + LINK_START / 1e3 + (ls / 2 if ls > 0 else sp / 2)
-        k0 = max(0, math.ceil((s_here - reach - first) / sp - 1e-9))
+        k0 = math.ceil((s_here - reach - first) / sp - 1e-9)
+        k0 = max(k0, math.ceil((ends[0] - first) / sp - 1e-9)) if run else max(0, k0)
         k1 = math.floor((s_here + reach - first) / sp + 1e-9)
         for layer in range(int(t.get("layers") or 1)):
             zl = z + step * layer * (phi + max(25.0, phi)) / 1e3
             for k in range(k0, k1 + 1):
                 s = first + k * sp
-                if s > hi:
+                if s > ends[1]:
                     break
                 out.append(
                     HBar(
@@ -587,6 +682,7 @@ def _hosts(rule: ClashSettings, drawing: dict, results: dict) -> list[Host]:
             continue
         top = _top_of(rule, s["element"], s["level_m"], h)
         out.append(Host(s["element"], "slab", top - h / 1e3, top, s, by.get(("slabs", s["element"]), {})))
+    _run_on(out, drawing, results)
     return out
 
 
@@ -675,6 +771,9 @@ def heads(
                 )
                 continue
             x, y = _part_xy(host.data, x, y)  # with the bars round it, in the element's own axes
+            anchored, shift = anchored_rows(p, rows, host)
+            if shift and level is not None:
+                level = level - shift  # no top level set: the pile meets the element at its soffit
             h = Head(
                 p["element"],
                 p["part"],
@@ -689,20 +788,21 @@ def heads(
                         "radius_mm": r["radius_mm"],
                         "bar_top_m": r["bar_top_m"],
                     }
-                    for r in rows
+                    for r in anchored
                 ],
                 host,
                 host.soffit,
             )
-            legs_reach = max(r["bar_top_m"] or 0 for r in rows) - host.soffit
+            legs_reach = max(r["bar_top_m"] or 0 for r in anchored) - host.soffit
             reach = r_out + max(0.3, legs_reach if host.kind == "slab" else 0.3)
+            at = _designed_xy(host, x, y)  # where its bars are taken
             if host.kind == "slab":
-                h.top_zone = _slab_top_zone(host.data, x, y)
+                h.top_zone = _slab_top_zone(host.data, *at)
                 h.hbars = _slab_bars(host, rule, x, y, reach)
             else:
                 h.top_zone = _beam_top_zone(host.data)
                 h.hbars, h.legs = _beam_bars(host, x, y, r_out + 0.3)
-            floor = max(host.soffit + _bottom_zone(host, x, y) / 1e3, -math.inf if level is None else level)
+            floor = max(host.soffit + _bottom_zone(host, *at) / 1e3, -math.inf if level is None else level)
             for end in bar_ends(rule, host, h.top_zone, h.rings, floor):
                 h.z1.append(end["end_m"])
                 h.legs_m.append(end["leg_m"])
@@ -716,17 +816,23 @@ def heads(
 def host_at(hosts: list[Host], x: float, y: float) -> Host | None:
     """The element over a pile head (plan x, y): a beam it lies in, else the slab (the model's plates). On
     a corner berth each part's boxes run on past the corner: a part's element only on its side of it (the
-    line halving the turn, where the layout plan cuts the parts)."""
+    line halving the turn, where the layout plan cuts the parts). A head in no element as designed (in the
+    strip the end trim cut off) takes the one it stands in run on (``Host.reach``), marked ``run_on``."""
     from .drawings import _part_order, _side, corner_planes
 
     planes = corner_planes({_part_order(h.data): h.data["frame"] for h in hosts if h.data.get("frame")})
 
-    def over(h: Host) -> bool:
+    def over(h: Host, run_on: bool) -> bool:
         mine = planes.get(_part_order(h.data), []) if h.data.get("frame") else []
-        return all(_side((x * 1e3, y * 1e3), pl) >= -1.0 for pl in mine) and _in_host(h, x, y)
+        inside = _in_reach(h, x, y) if run_on else _in_host(h, x, y)
+        return all(_side((x * 1e3, y * 1e3), pl) >= -1.0 for pl in mine) and inside
 
-    host = next((h for h in hosts if h.kind == "beam" and over(h)), None)
-    return host or next((h for h in hosts if h.kind == "slab" and over(h)), None)
+    for run_on in (False, True):
+        host = next((h for h in hosts if h.kind == "beam" and over(h, run_on)), None)
+        host = host or next((h for h in hosts if h.kind == "slab" and over(h, run_on)), None)
+        if host is not None:
+            return replace(host, run_on=True) if run_on else host
+    return None
 
 
 def row_gap(rows: list[dict]) -> float:
@@ -832,10 +938,14 @@ def pile_connections(rule: ClashSettings, drawing: dict, results: dict) -> dict[
             if host is None or not rows or (level is not None and level > host.top):
                 conns.append(None)
                 continue
-            xy = _part_xy(host.data, pos["x"], pos["y"])
+            xy = _designed_xy(host, *_part_xy(host.data, pos["x"], pos["y"]))  # where its bars are taken
             zone = _slab_top_zone(host.data, *xy) if host.kind == "slab" else _beam_top_zone(host.data)
-            floor = max(host.soffit + _bottom_zone(host, *xy) / 1e3, -math.inf if level is None else level)
-            ends = bar_ends(rule, host, zone, rows, floor)
+            anchored, shift = anchored_rows(p, rows, host)
+            base = None if start is None else start - shift  # where the pile meets the element
+            floor = max(
+                host.soffit + _bottom_zone(host, *xy) / 1e3, -math.inf if level is None else level - shift
+            )
+            ends = bar_ends(rule, host, zone, anchored, floor)
             conns.append(
                 {
                     "host": host.element,
@@ -847,21 +957,43 @@ def pile_connections(rule: ClashSettings, drawing: dict, results: dict) -> dict[
                         {
                             "count": r["count"],
                             "diameter_mm": r["diameter_mm"],
-                            "anchor_top_m": r.get("bar_top_m"),
+                            "anchor_top_m": a.get("bar_top_m"),
                             "bar_top_m": e["end_m"],
-                            "up_m": None if start is None else round(e["end_m"] - start, 3),
+                            "up_m": None if base is None else round(e["end_m"] - base, 3),
                             "leg_m": e["leg_m"],
                             "short_m": e["short_m"],
+                            # Of the bar length the design counted, what is not there.
+                            "cut_m": round(shift + e["short_m"], 3),
                             "bar_length_m": None
                             if r.get("bar_length_m") is None
-                            else round(r["bar_length_m"] - e["short_m"], 2),
+                            else round(r["bar_length_m"] - shift - e["short_m"], 2),
                         }
-                        for r, e in zip(rows, ends, strict=True)
+                        for r, a, e in zip(rows, anchored, ends, strict=True)
                     ],
                 }
             )
         out[(p["element"], p["part"])] = conns
     return out
+
+
+def anchored_rows(p: dict, rows: list[dict], host: Host) -> tuple[list[dict], float]:
+    """The top run's ``rows`` of pile ``p`` (the bar file's) with their anchorage counted from where the
+    pile meets ``host``, and how far (m) that is under the pile's top. A pile with no top level set is
+    designed up to its highest result, which can lie inside the element over it (a combi wall's king pile
+    runs up to the deck's top in the model): it meets the element at its soffit (the drawing stops it
+    there), so the anchorage its design gave the bars above its top is counted from the soffit. A top
+    level set, or a top under the soffit: the rows as they are, 0."""
+    runs = p.get("runs") or []
+    level = p.get("head_level_m")
+    top = level if level is not None else (runs[0].get("top_m") if runs else None)
+    if p.get("head_level_set") is not False or top is None or top <= host.soffit + 1e-6:
+        return rows, 0.0
+    shift = round(top - host.soffit, 3)
+    lower = [
+        {**r, "bar_top_m": None if r.get("bar_top_m") is None else round(r["bar_top_m"] - shift, 3)}
+        for r in rows
+    ]
+    return lower, shift
 
 
 def connection_groups(conns: list) -> list[dict]:
@@ -932,15 +1064,10 @@ def apply_connections(results: dict, rule: ClashSettings) -> dict:
         steel = p.get("steel") or {}
         if steel.get("longitudinal_kg") is None:
             continue
-        per = [
-            sum(
-                r["count"] * math.pi * r["diameter_mm"] ** 2 / 4e6 * STEEL_DENSITY * r["short_m"]
-                for r in x["rows"]
-            )
-            for x in c
-            if x is not None
-        ]
-        change = -sum(per) / len(c) + 0.0  # no -0.0
+        # What is not there of the bars the design counted (a connection kept before ``cut_m``: its shortfall).
+        cut = [(r, r.get("cut_m", r["short_m"])) for x in c if x is not None for r in x["rows"]]
+        kg = sum(r["count"] * math.pi * r["diameter_mm"] ** 2 / 4e6 * STEEL_DENSITY * m for r, m in cut)
+        change = -kg / len(c) + 0.0  # no -0.0
         old = steel.get("connection_kg") or 0.0
         steel["longitudinal_kg"] = round(steel["longitudinal_kg"] - old + change, 1)
         if steel.get("total_kg") is not None:
@@ -1068,7 +1195,8 @@ def _strip_row(head: Head, layer_key: str) -> dict | None:
     rows = [r for r in sd.get("rows") or [] if r.get("layer") == layer_key]
     if not rows:
         return None
-    s = sd.get("origin", 0.0) + sd.get("sign", 1.0) * (head.x if sd.get("along", "X") == "X" else head.y)
+    x, y = _designed_xy(head.host, head.x, head.y)
+    s = sd.get("origin", 0.0) + sd.get("sign", 1.0) * (x if sd.get("along", "X") == "X" else y)
     for r in rows:
         st = r.get("station") or [0, 0]
         if r.get("strip") == "column" and st[0] - 1e-6 <= s <= st[1] + 1e-6:
@@ -1078,7 +1206,7 @@ def _strip_row(head: Head, layer_key: str) -> dict | None:
         if "|zone|" in key:
             parts = key.split("|")
             x0, x1, y0, y1 = (float(v) for v in parts[-4:])
-            if x0 - 1e-6 <= head.x <= x1 + 1e-6 and y0 - 1e-6 <= head.y <= y1 + 1e-6:
+            if x0 - 1e-6 <= x <= x1 + 1e-6 and y0 - 1e-6 <= y <= y1 + 1e-6:
                 return r
     return next((r for r in rows if r.get("key", "").endswith("|mesh")), rows[0])
 
@@ -1108,7 +1236,7 @@ def _drawn_layers(head: Head, layer_key: str) -> tuple[float, float, float, floa
     bars drawn there."""
     face, direction = layer_key.split("_")
     h = head.host.data["thickness_mm"]
-    for lay in slab_layers_at(head.host.data, head.x, head.y):
+    for lay in slab_layers_at(head.host.data, *_designed_xy(head.host, head.x, head.y)):
         if lay["face"] != face or lay["along"].lower() != direction:
             continue
         area = moment = 0.0

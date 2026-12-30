@@ -1219,7 +1219,7 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
             f"{_top_level_note(p['element'], soffit / 1000)}. Without it the infill was designed up"
             f" to {_f(y_head / 1000)}, {_mm(high)} above the {host_name} soffit {_f(soffit / 1000)}: drawn to"
             " the soffit, where the tube and the spiral stop; the bars run on into the beam for their"
-            " anchorage"
+            " anchorage, counted from the soffit"
         )
     if gap:
         caption.append(
@@ -2420,21 +2420,46 @@ def _heads_below(piles: list[dict[str, Any]]) -> list[tuple[dict[str, Any], str,
 
 def _short_words(conn: dict[str, Any]) -> str:
     """The CHECK line for top bars that stop under the deck or beam's top bars short of the anchorage the
-    pile design asks (straight bars into a beam: the connection's ``short_m``), per bar size; "" if none."""
-    by: dict[float, list[float]] = {}
+    pile design asks (straight bars into a beam: the connection's ``short_m``), per bar size: how far up they
+    reach from where the pile meets the element (``up_m``) of the anchorage asked, and what is short. Then
+    what would anchor them: the bars turned out as L bars under the top bars, anchor heads on their ends,
+    the element deeper by the shortfall, or smaller bars that anchor straight in the room there is (the
+    office's sizes, the anchorage in proportion to the bar and rounded up to 50 mm, as the design gives
+    it), with the cage designed again. "" if none."""
+    by: dict[float, list[Any]] = {}  # bar size: [count, short, reached, asked] (m)
+    base = None  # where the anchorage is counted from (m)
     for r in conn.get("rows") or []:
-        if (r.get("short_m") or 0.0) * 1000 >= 0.5:
-            c = by.setdefault(float(r["diameter_mm"]), [0.0, 0.0])
-            c[0] += r["count"]
-            c[1] = max(c[1], float(r["short_m"]))
+        sh = float(r.get("short_m") or 0.0)
+        if sh * 1000 < 0.5:
+            continue
+        up = r.get("up_m")
+        up = float(up) if up is not None and up > 0 else None
+        c = by.setdefault(float(r["diameter_mm"]), [0, 0.0, None, None])
+        c[0] += r["count"]
+        if sh >= c[1]:
+            c[1:] = [sh, up, None if up is None else up + sh]
+        if up is not None and r.get("bar_top_m") is not None:
+            base = float(r["bar_top_m"]) - up
+    if not by:
+        return ""
     each = ", ".join(
-        f"{n:.0f}ø{_mm(d)} {_mm(sh * 1000)} short" for d, (n, sh) in sorted(by.items(), reverse=True)
+        f"{n:.0f}ø{_mm(d)} "
+        + (f"{_mm(up * 1000)} of {_mm(need * 1000)} above {_f(base)}, " if up and base is not None else "")
+        + f"{_mm(sh * 1000)} short"
+        for d, (n, sh, up, need) in sorted(by.items(), reverse=True)
     )
+    fits = [  # per size short, the office sizes under it that anchor straight where it stops
+        {s for s in SIZES if s < d and math.ceil(need / d * s / 0.05 - 1e-9) * 0.05 <= up + 1e-9}
+        for d, (_, _, up, need) in by.items()
+        if up and need
+    ]
+    small = max(set.intersection(*fits), default=None) if fits and len(fits) == len(by) else None
+    kind = conn.get("host_kind") or "beam"
     return (
         f"CHECK: the top bars stop under the {conn.get('host')}'s top bars, short of the anchorage the pile"
-        f" design asks: {each}; hooks, couplers or a deeper {conn.get('host_kind') or 'beam'} to be checked"
-        if by
-        else ""
+        f" design asks: {each}. To anchor them: L bars turned out under the top bars, anchor heads on the bar"
+        f" ends, a {kind} {_mm(max(c[1] for c in by.values()) * 1000)} deeper"
+        + (f", or ø{_mm(small)} bars or smaller (the cage designed again)" if small else "")
     )
 
 

@@ -17,7 +17,9 @@ have to repeat any design logic:
   the real ``bar_top_m``, the L leg (``leg_m``, outwards under the top bars),
   what a straight bar into a beam lacks of the anchorage (``short_m``) and the
   real top-run bar length (``bar_length_m``, the "L="). ``connections`` groups
-  the positions that share one.
+  the positions that share one. A pile with no top level set
+  (``head_level_set`` false) whose design ran up into the element meets it at
+  its soffit: the anchorage is counted from there (``anchor_top_m``).
 
 A combi wall's infill also carries its king pile (``tube``): the steel tube as
 rolled, its toe level, the corrosion zones down it with their losses, the
@@ -100,6 +102,8 @@ def pile_cages(
                 "link_diameter_mm": (p.get("shear") or {}).get("link_diameter_mm")
                 or p["section"]["link_diameter_mm"],
                 "head_level_m": p["section"].get("head_level_m"),
+                # False: no top level set, the design ran up to its highest result (clashes.anchored_rows).
+                "head_level_set": p["section"].get("head_level_set"),
                 "toe_level_m": p["section"].get("toe_level_m"),
                 "positions": [{"x": x, "y": y} for x, y in p.get("positions", [])],
                 "splice": c.get("splice", "lap"),
@@ -379,7 +383,9 @@ def _connections(out: dict[str, Any], results: dict[str, Any], stored: dict[tupl
     def over(c: dict | None) -> tuple | None:
         """The element over the head, its levels and where each row ends (a connection kept before the
         inner rows' L legs were set lower is worked out again)."""
-        ends = tuple((r.get("bar_top_m"), r.get("leg_m")) for r in (c or {}).get("rows") or [])
+        ends = tuple(
+            (r.get("bar_top_m"), r.get("leg_m"), r.get("anchor_top_m")) for r in (c or {}).get("rows") or []
+        )
         return c and (c.get("host"), c.get("host_top_m"), c.get("host_soffit_m"), ends)
 
     def pick(old: list | None, new: list | None) -> list | None:
@@ -408,8 +414,9 @@ def _connections(out: dict[str, Any], results: dict[str, Any], stored: dict[tupl
 
 
 def _lengths_from(c: dict[str, Any] | None, rows: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """A connection with each row's bar length ("L=") from the top run's ``rows``, less what a straight
-    bar stops short of its anchorage (as ``clashes.pile_connections`` works it out)."""
+    """A connection with each row's bar length ("L=") from the top run's ``rows``, less what is not there
+    of it (``cut_m``: what a straight bar stops short of its anchorage, and the anchorage a pile with no
+    top level counted inside the element; as ``clashes.pile_connections`` works it out)."""
     if c is None or [(r["count"], r["diameter_mm"]) for r in c.get("rows") or []] != [
         (r["count"], r["diameter_mm"]) for r in rows
     ]:
@@ -421,7 +428,7 @@ def _lengths_from(c: dict[str, Any] | None, rows: list[dict[str, Any]]) -> dict[
                 **cr,
                 "bar_length_m": cr.get("bar_length_m")
                 if r.get("bar_length_m") is None
-                else round(r["bar_length_m"] - (cr.get("short_m") or 0.0), 2),
+                else round(r["bar_length_m"] - (cr.get("cut_m", cr.get("short_m")) or 0.0), 2),
             }
             for cr, r in zip(c["rows"], rows, strict=True)
         ],

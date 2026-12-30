@@ -407,7 +407,10 @@ def test_the_caption_counts_every_pile_and_says_where_each_group_goes():
 
 def test_top_bars_short_of_their_anchorage_are_flagged():
     """Straight bars into a beam stop under its top bars: what they lack of the design's anchorage
-    (``short_m``) is written on their run and in the caption, per bar size."""
+    (``short_m``) is written on their run and in the caption, per bar size, with how far up they reach of
+    the anchorage asked and what would anchor them: L bars, anchor heads, the beam deeper by the shortfall,
+    or the office's bar sizes that anchor straight in the room there is (1000 up: ø16, 45.3ø of 32 is 989,
+    1000 as the design rounds it up to 50 mm; ø20 would ask 1250)."""
     d = data()
     p = d["piles"][0]
     connect(p, 1.7, 3.7, "Rear Beam", "beam")
@@ -420,5 +423,11 @@ def test_top_bars_short_of_their_anchorage_are_flagged():
     assert any(w.startswith("L= ") and w.endswith("(979 SHORT OF ANCHORAGE)") for w in words)
     caption = " ".join(elev["caption"])
     assert "CHECK: the top bars stop under the Rear Beam's top bars, short of the anchorage" in caption
-    assert "44ø32 979 short; hooks, couplers or a deeper beam to be checked" in caption
+    top = p["runs"][0]["rows"][0]["bar_top_m"]
+    assert f"44ø32 1000 of 1979 above {top - 1.0:+.2f}, 979 short. To anchor them: L bars" in caption
+    assert (
+        "turned out under the top bars, anchor heads on the bar ends, a beam 979 deeper, or ø16 bars or"
+        " smaller (the cage designed again)" in caption
+    )
+    assert "hooks" not in caption and "couplers" not in caption
     assert not crossing(elev)
