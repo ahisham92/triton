@@ -107,6 +107,7 @@ PLATE_CHECK_RULE = (
 )
 JOINT_CHECK_RULE = "independent check: every pile at a joint, the largest shear shown, torsion in beam joints"
 WALL_CHECK_RULE = "independent check: horizontal bars and shared nodes counted in the result"
+MATCHING_RULE = "N, V, M and T checked together act at one place in one combination"
 SPW_SHARED_NODE_RULE = (
     "sheet pile walls: a node shared by two plates keeps each plate's result; a lone node's moment slope "
     "from its nearest neighbour; k2 1.11 for class 1 and 2 Z-piles"
@@ -239,6 +240,10 @@ def fingerprint(project: Project, section: Section, workbook: dict[str, Any] | N
             value = [value, PLATE_CHECK_RULE]
         if isinstance(element, DiaphragmWallInput):
             value = [value, WALL_CHECK_RULE]
+        # Actions checked together are corresponding values (Ahmed, 2026-12-30): one redesign.
+        openings = isinstance(element, SlabInput) and (element.manholes or element.channels)
+        if isinstance(element, BeamInput | DiaphragmWallInput) or openings:
+            value = [value, MATCHING_RULE]
         if isinstance(element, SheetPileInput):
             # Results at nodes shared by neighbouring plates were cut to the first plate's (2026-12-30):
             # walls designed before ask for a redesign.

@@ -260,6 +260,15 @@ class _Ctx:
         v = np.maximum(0.18 / self.gamma_c * k * (100 * np.minimum(rho, 0.02) * fck) ** (1 / 3), v_min)
         return np.maximum(v + 0.15 * sigma, 0.0) * 1000 * d / 1e3
 
+    def link_need(self, v_ed: float, d: float, n: float) -> float:
+        """The links v_ed needs with its own d and N (mm² per mm on a 1 m strip); infinite where the strut
+        crushes at 45°."""
+        z = 0.9 * d
+        top = 1000 * z * 0.6 * (1 - self.conc.fck / 250) * self.fcd / 1e3
+        cots = np.arange(float(self.cot_max(n)), 0.999, -0.05)
+        ok = top / (cots + 1 / cots) >= v_ed
+        return v_ed * 1e3 / (z * self.fyd * float(cots[int(np.argmax(ok))])) if ok.any() else math.inf
+
     def links(self, v_ed: float, d: float, n: float = 0.0) -> dict:
         """Links for v_ed (kN/m) on a 1 m strip, 6.2.3; ``n``: its axial force, tension negative."""
         nu = 0.6 * (1 - self.conc.fck / 250)
@@ -404,17 +413,18 @@ def _zone(
                 "z": round(float(uls["Z"].iloc[j]), 2),
             }
         )
-        over = v > vrdc + 1e-9
+        needs = v > vrdc + 1e-9
         if own is not None:
             alone = np.maximum(v / np.maximum(vrdc, 1e-9), v / v_top)
             if own.links is not None:
-                idx = np.flatnonzero(over) if over.any() else np.arange(len(v))
+                idx = np.flatnonzero(needs) if needs.any() else np.arange(len(v))
                 lk = ctx.own_links(own.links, v[idx], d[idx], n[idx])
                 j = int(idx[lk.pop("_at")])
                 shear["links"] = lk
-                if over.any():
+                if needs.any():
                     cap = min(lk["VRd_s_kN_per_m"], lk["VRd_max_kN_per_m"])
                     shear |= {
+                        "V_kN_per_m": round(float(v[j]), 1),
                         "VRd_c_kN_per_m": round(float(vrdc[j]), 1),
                         "combination": str(uls["combination"].iloc[j]),
                         "z": round(float(uls["Z"].iloc[j]), 2),
@@ -425,13 +435,23 @@ def _zone(
             else:
                 j = int(np.argmax(alone))
                 shear["util"] = round(min(float(alone[j]), 99.0), 3)
-            shear["_worst"] = (float(v[j]), float(vrdc[j]), bool(over.any()))
-        elif over.any():
-            dd = float(d[j])
-            lk = ctx.links(float(v.max()), dd, float(n[v > vrdc + 1e-9].min()))
+            shear["_worst"] = (float(v[j]), float(vrdc[j]), bool(needs.any()))
+        elif needs.any():
+            # Each shear with the N and the depth it acts with; the one needing the most links governs.
+            most = np.array([ctx.link_need(*q) for q in zip(v, d, n, strict=True)])
+            j = int(np.argmax(np.where(needs, most, -1.0)))
+            shear.update(
+                {
+                    "V_kN_per_m": round(float(v[j]), 1),
+                    "VRd_c_kN_per_m": round(float(vrdc[j]), 1),
+                    "combination": str(uls["combination"].iloc[j]),
+                    "z": round(float(uls["Z"].iloc[j]), 2),
+                }
+            )
+            lk = ctx.links(float(v[j]), float(d[j]), float(n[j]))
             shear["links"] = lk
             cap = min(lk.get("VRd_s_kN_per_m") or 0.0, lk.get("VRd_max_kN_per_m") or 0.0)
-            shear["util"] = round(float(v.max()) / cap, 3) if cap > 0 else 99.0
+            shear["util"] = round(float(v[j]) / cap, 3) if cap > 0 else 99.0
         else:
             shear["util"] = round(float(np.max(np.maximum(v / np.maximum(vrdc, 1e-9), v / v_top))), 3)
     else:

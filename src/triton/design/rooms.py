@@ -54,7 +54,7 @@ import pandas as pd
 from ..materials import REINFORCEMENT_GRADES, STEEL_DENSITY, concrete
 from ..project import BeamInput, BeamRoom, DesignSettings
 from .crack import crack_width, layers_in_reach, strain_shape
-from .rect import Bars, RectSection
+from .rect import Bars, RectSection, torsion_bending
 
 GAMMA_G, GAMMA_Q, PSI2 = 1.35, 1.5, 0.6
 CONCRETE_WEIGHT = 25.0  # kN/m³
@@ -281,8 +281,8 @@ def part_shear(
     cot[crushed] = 1.0
     # Per leg, per mm along the beam: half the shear's links and all of torsion's.
     need_leg = np.where(concrete_only, 0.0, V * 1e3 / (z * fywd * cot) / 2 + T * 1e6 / (2 * ak * fywd * cot))
-    asl = float((T * 1e6 * uk * cot / (2 * ak * fywd)).max()) if len(T) else 0.0
-    asl = 0.0 if concrete_only.all() else asl
+    asl_each = T * 1e6 * uk * cot / (2 * ak * fywd) * (0.0 if concrete_only.all() else 1.0)
+    asl = float(asl_each.max()) if len(T) else 0.0
     need_leg_max = float(need_leg.max()) if len(need_leg) else 0.0
     need_leg_max = max(need_leg_max, 0.08 * math.sqrt(fck) / fyk * bw / 2)
     s_max = min(0.75 * d, 600.0)
@@ -317,6 +317,7 @@ def part_shear(
         "passed": bool(math.isfinite(u) and u <= 1 + 1e-6 and not crushed.any()),
         "crushed": bool(crushed.any()),
         "torsion_long_steel_mm2": round(asl),
+        "_share": asl_each / asl if asl > 0 else np.zeros(len(T)),
         "concrete_only": bool(concrete_only.all()),
     }
     if j is not None:
@@ -603,6 +604,7 @@ def check_shape(ctx: Context, shape: Shape, room: BeamRoom) -> dict:
     # Loads.
     uls, qp = ctx.uls, ctx.qp
     n = uls["N"].to_numpy(float)
+    nv = uls["Nv"].to_numpy(float) if "Nv" in uls else n  # the N that acts with V
     mv = uls["Mv"].to_numpy(float)
     mh = uls["Mh"].to_numpy(float)
     V = np.abs(uls["V"].to_numpy(float))
@@ -631,12 +633,12 @@ def check_shape(ctx: Context, shape: Shape, room: BeamRoom) -> dict:
                 d=d_wall,
                 V=V * t / wall_t,
                 T=tshare,
-                N=n,
+                N=nv,
                 rho=rho_l,
                 fck=conc.fck,
                 gc=pf.gamma_c,
                 alpha_cc=pf.acc_other,
-                cot_max=pf.cot_max(n),
+                cot_max=pf.cot_max(nv),
                 fctm=conc.fctm,
                 fywd=fywd,
                 fyk=fyk,
@@ -654,12 +656,12 @@ def check_shape(ctx: Context, shape: Shape, room: BeamRoom) -> dict:
                 d=max(t - clear_edge - 8, 0.6 * t),
                 V=np.zeros(len(T)),
                 T=tshare,
-                N=n,
+                N=nv,
                 rho=0.002,
                 fck=conc.fck,
                 gc=pf.gamma_c,
                 alpha_cc=pf.acc_other,
-                cot_max=pf.cot_max(n),
+                cot_max=pf.cot_max(nv),
                 fctm=conc.fctm,
                 fywd=fywd,
                 fyk=fyk,
@@ -675,6 +677,8 @@ def check_shape(ctx: Context, shape: Shape, room: BeamRoom) -> dict:
     # Horizontal shear through the floor (and roof): web thickness = their depth, lever arm across.
     hz_t = shape.bottom + shape.top
     d_h = shape.b - clear_edge - side_phi / 2
+    # Each result's own part of the largest torsion steel (the most of any part of the section).
+    t_share = np.max([shear[p[0]].pop("_share") for p in parts], axis=0) if len(T) else np.zeros(0)
     vrdc_h = np.array([0.0 if x < 0 else _vrdc(conc.fck, pf.gamma_c, hz_t, d_h, 0.002, 0.0) for x in n])
     horizontal = {
         "V_kN": round(float(Vh.max()), 1) if len(Vh) else 0.0,
@@ -690,8 +694,9 @@ def check_shape(ctx: Context, shape: Shape, room: BeamRoom) -> dict:
     need_h = np.where(Vh > vrdc_h, Vh * 1e3 / (0.9 * d_h * fywd * cot_h), 0.0)  # mm² of leg per mm
     horizontal["legs_mm2_per_m"] = round(float(need_h.max()) * 1000) if len(need_h) else 0
 
-    def weakened(bars: Bars) -> Bars:
-        """Each part's bars less its torsion steel (6.3.2(3)), by the part's share of its own bars."""
+    def weakened(bars: Bars, share: float) -> Bars:
+        """Each part's bars less ``share`` of its largest torsion steel (6.3.2(3)), by the part's share of its
+        own bars."""
         area = bars.area.copy()
         for name, _, kind in parts:
             asl = shear[name]["torsion_long_steel_mm2"]
@@ -706,14 +711,14 @@ def check_shape(ctx: Context, shape: Shape, room: BeamRoom) -> dict:
                 sel = (bars.u > u0) & (bars.u < u1) & (bars.v > v1)
             tot = float(area[sel].sum())
             if tot > 0:
-                area[sel] *= max(0.0, 1 - asl / tot)
+                area[sel] *= max(0.0, 1 - share * asl / tot)
         return Bars(bars.u, bars.v, area)
 
-    def section(bars: Bars, torsion: bool) -> RectSection:
+    def section(bars: Bars, share: float = 0.0) -> RectSection:
         return RectSection(
             shape.b,
             shape.h,
-            weakened(bars) if torsion else bars,
+            weakened(bars, share) if share else bars,
             *ctx.laws,
             deduct=pf.deduct_bar_area,
             void=shape.void,
@@ -804,8 +809,7 @@ def check_shape(ctx: Context, shape: Shape, room: BeamRoom) -> dict:
         wr, br = wall_cands[wi], bot_cands[bi]
         wall, bottom_extra, sides = bars_for(wr, br)
         bars = Bars.join(kept, wall, bottom_extra, sides)
-        sec = section(bars, True)
-        u = sec.utilisation(n, mv, mh) if len(n) else np.zeros(0)
+        u, _ = torsion_bending(lambda k, bars=bars: section(bars, k), t_share, n, mv, mh)
         grow = None
         if len(u) and u.max() > 1 + 1e-9:
             j = int(np.argmax(u))
@@ -817,7 +821,7 @@ def check_shape(ctx: Context, shape: Shape, room: BeamRoom) -> dict:
                 grow = "top"
         cracks = None
         if grow is None:
-            full = section(bars, False)
+            full = section(bars)
             for rows in (qp_c, qp):
                 cracks = cracks_of(full, wall, bottom_extra, rows) if len(rows) else {}
                 grow = next(
@@ -841,9 +845,8 @@ def check_shape(ctx: Context, shape: Shape, room: BeamRoom) -> dict:
     wr, br = wall_cands[wi], bot_cands[bi]
     wall, bottom_extra, sides = bars_for(wr, br)
     bars = Bars.join(kept, wall, bottom_extra, sides)
-    sec = section(bars, True)
-    full = section(bars, False)
-    u = sec.utilisation(n, mv, mh) if len(n) else np.zeros(0)
+    full = section(bars)
+    u, sec = torsion_bending(lambda k: section(bars, k), t_share, n, mv, mh)
     cracks = cracks_of(full, wall, bottom_extra, qp) if len(qp) else {}
     crack_out = {
         f: {**c, "limit": ctx.limits[f], "passed": c["wk"] <= ctx.limits[f] + 1e-9} for f, c in cracks.items()
@@ -1013,16 +1016,17 @@ def frame_action(ctx: Context, shape: Shape, room: BeamRoom) -> dict:
     )
     # Shear of the floor per metre: the transverse shear and the floor's own span.
     tv = np.abs(ctx.t_uls["V"].to_numpy(float)) if len(ctx.t_uls) else np.zeros(1)
-    v_ed = float(tv.max()) + q_uls * span / 2
     d = floor["d_mm"]
-    sig = max(float(tn.min()), 0.0) * 1e3 / (1000 * shape.bottom)
-    vrdc = (
-        0.0
-        if float(tn.min()) < 0
-        else _vrdc(conc.fck, pf.gamma_c, 1000, d, floor["rho"], min(sig, 0.2 * conc.fck / pf.gamma_c))
-    )
-    cot = float(pf.cot_max(tn.min()))
-    need = 0.0 if v_ed <= vrdc else v_ed * 1e3 / (0.9 * d * fywd * cot)  # mm² of leg per mm, per metre width
+    # Each result's shear with its own N; the one needing the most links governs, else the most used.
+    each = []
+    for v_i, n_i in zip((tv + q_uls * span / 2).tolist(), tn.tolist(), strict=True):
+        sig = min(max(float(n_i), 0.0) * 1e3 / (1000 * shape.bottom), 0.2 * conc.fck / pf.gamma_c)
+        c_i = 0.0 if n_i < 0 else float(_vrdc(conc.fck, pf.gamma_c, 1000, d, floor["rho"], sig))
+        cot_i = float(pf.cot_max(n_i))
+        # mm² of leg per mm, per metre width
+        need_i = 0.0 if v_i <= c_i else v_i * 1e3 / (0.9 * d * fywd * cot_i)
+        each.append((need_i, v_i / c_i if c_i > 0 else 0.0, float(v_i), c_i, cot_i))
+    need, _, v_ed, vrdc, cot = max(each)
     fs: dict[str, Any] = {
         "V_kN_per_m": round(v_ed, 1),
         "VRd_c_kN_per_m": round(vrdc, 1),

@@ -125,8 +125,8 @@ def judge(beam: BeamInput, settings: DesignSettings, q: DrawnBeamZone, r: dict, 
         if f:
             f["ref"] = "6.3.2(3)"
             f["text"] += (
-                f"; torsion needs {dr.number(t['asl_mm2'])} mm² of the bars along the beam, "
-                f"{dr.number(t['top_mm2'])} mm² of it from the top and as much from the bottom"
+                f"; torsion there needs {dr.number(t['at_governing_mm2'])} mm² of the bars along the beam, "
+                "shared round the perimeter"
             )
         out.append(f)
     sh = r["shear"]
