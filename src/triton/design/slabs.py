@@ -189,6 +189,7 @@ def label(o: tuple) -> str:
 
 
 K_BAL = 0.167  # K' without moment redistribution (fck <= 50 MPa)
+OTHER_FACE_PASSES = 4  # times a slab is designed again for the check with both faces' bars
 CRACK_SCREEN = 0.4  # crack widths under this share of the limit keep the quick estimate
 
 
@@ -649,9 +650,15 @@ def strip_mrd(
     return max(fc * (h / 2 - 0.4 * x) + area * fs * (d - h / 2), 0.0) / 1e6
 
 
-def strips_with_other_face(rows: list[dict], tension_layers, mrd_of, cw_adsec, h: float, limits) -> None:
+def strips_with_other_face(
+    rows: list[dict], tension_layers, mrd_of, cw_adsec, h: float, limits
+) -> dict[str, str]:
     """MRd and crack widths of each station and strip again with the other face's own bars there (the
-    strip's bars were sized with its minimum steel), as AdSec takes the whole cage."""
+    strip's bars were sized with its minimum steel), as AdSec takes the whole cage.
+
+    Returns {strip key: additional bars} for the strips that fail this check and pass it with more bars:
+    the least steel that does. Bars the user set are never changed."""
+    more: dict[str, str] = {}
     by = {(r["layer"], tuple(r["station"]), r["strip"]): r for r in rows}
     for r in rows:
         c = r.get("_calc")
@@ -693,8 +700,22 @@ def strips_with_other_face(rows: list[dict], tension_layers, mrd_of, cw_adsec, h
                             t[0][0], limits[face], t[1][0], t[2][0], x if np.isfinite(x) else 0.0, hh
                         ),
                     }
+        if r["user_set"] or ((r["wk_mm"] or 0) <= limits[face] + 1e-9 and (r["ratio"] or 0) <= 1 + 1e-6):
+            continue
+        for text, o, d_o in c["heavier"]:
+            if r["M_kNm_per_m"] > mrd_of(o, d_o, c["n"], face, direction, False, other, hh=hh) + 1e-6:
+                continue
+            if c["qp"] is not None:
+                qm, qn, _, qv = c["qp"]
+                if np.asarray(qv, bool).any():
+                    break  # voided there: its crack width is not checked again above
+                if cw_adsec(qm, qn, o, d_o, face, direction, other, hh=hh).max() > limits[face] + 1e-9:
+                    continue
+            more[r["key"]] = text
+            break
     for r in rows:
         r.pop("_calc", None)
+    return more
 
 
 def add_crane(uls: pd.DataFrame, slab: SlabInput) -> tuple[pd.DataFrame, int]:
@@ -2036,7 +2057,13 @@ def design_slab(
     pile_sheets: dict[str, dict[str, SheetData]],
     choices: SlabStrips | None = None,
     sign: dict[str, Any] | None = None,
+    added: dict[str, str] | None = None,
+    passes: int = 0,
 ) -> dict[str, Any]:
+    """``added``: additional bars of the strips whose final check, with both faces' bars, failed the
+    pass before ({strip key: bars}); ``passes`` counts those passes."""
+    asked = (name, slab, settings, sheets, geometry, elements, axes, pile_sheets, choices, sign)
+    added = added or {}
     slab = with_project_grades(slab, settings.materials, settings.durability)
     choices = choices or SlabStrips()
     # Labels saved before "under the mesh" was renamed "behind the mesh bars" (it is inside the mesh).
@@ -2627,6 +2654,7 @@ def design_slab(
         chosen = np.array(z.pop("cell_index"))  # the bars each cell gets: the mesh, or with additional bars
         # Bars the user set for a station and strip (or a zone): every cell of it gets them.
         user_keys: set = set()
+        added_cells = np.zeros(len(cell), bool)  # more bars after the check with both faces' bars
         user_cells = np.zeros(len(cell), bool)
 
         def pick(want: str, where: str) -> int | None:
@@ -2639,6 +2667,10 @@ def design_slab(
             for k, idxs in members.items():
                 key = strip_key(layer, frame["bounds"], k)
                 want = choices.bars.get(key)
+                if want is None and added.get(key) in labels[:n_std]:
+                    chosen[idxs] = labels.index(added[key])
+                    added_cells[idxs] = True
+                    continue
                 if want is None or (oi := pick(want, key.replace("|", " "))) is None:
                     continue
                 chosen[idxs] = oi
@@ -2703,6 +2735,8 @@ def design_slab(
             idxs = np.asarray(idxs, int)
             if user_cells[idxs].any():
                 return "your bars"
+            if added_cells[idxs].any():
+                return "final check with both faces' bars"
             s_i, a_i = int(s_first[idxs].max()), int(a_first[idxs].max())
             if oi == 0:
                 if a_i == 0 and s_i == 0:
@@ -2804,7 +2838,21 @@ def design_slab(
                         "voided": g_void,
                         "thickness_mm": hk,
                         "at": [round(float(g.x), 2), round(float(g.y), 2)],
-                        "_calc": {"o": o, "d": d_o, "n": float(g.n), "qp": qgroups.get(k), "h": hk},
+                        "_calc": {
+                            "o": o,
+                            "d": d_o,
+                            "n": float(g.n),
+                            "qp": qgroups.get(k),
+                            "h": hk,
+                            # The bars to try if the check with the other face's bars fails, least first.
+                            "heavier": []
+                            if mode == "mesh_only"
+                            else [
+                                (labels[q], opts[q], d_all[q] + hk - h)
+                                for q in range(1, n_std)
+                                if opts[q][0] > o[0] + 1e-6
+                            ],
+                        },
                     }
                 )
         else:
@@ -2986,7 +3034,16 @@ def design_slab(
                 "crack": crack_u,
             }
         )
-    strips_with_other_face(strip_rows, tension_layers, mrd_of, cw_adsec, h, limits)
+    more = strips_with_other_face(strip_rows, tension_layers, mrd_of, cw_adsec, h, limits)
+    if more and passes < OTHER_FACE_PASSES:
+        # Designed again with those bars, so shear, punching, laps and the steel count them too. Bars
+        # added to one face change the other face's check, hence more than one pass.
+        return design_slab(*asked, added={**added, **more}, passes=passes + 1)
+    if added:
+        notes.append(
+            f"More bars at {len(added)} strip and station face{'s' if len(added) > 1 else ''}: the bars "
+            "first chosen there did not pass the final check with both faces' bars in the section."
+        )
     if worst_k > K_BAL:
         notes.append(
             f"K up to {worst_k:.2f} > {K_BAL} ({LAYER_TEXT[worst_k_at[0]]} at X {worst_k_at[1]:.1f}, "
