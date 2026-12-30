@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from collections.abc import Callable, Collection
 from dataclasses import replace
@@ -45,6 +46,8 @@ from .beams import design_beam
 from .combi import design_combi_wall, zone_share
 from .construction_joints import add_weights, beam_lines, beam_top, for_beam, for_pile, for_slab
 from .dwall_design import design_diaphragm_wall
+from .edges import leave_out_outside
+from .edges import note as edge_note
 from .governing import steel_sets, uls_frame
 from .peaks import treat_peaks
 from .pile_heads import assumed_heads
@@ -84,13 +87,22 @@ def factored_elements(section: Section, workbook: ImportResult) -> dict[str, dic
     return out
 
 
-def _positions(sheets: dict[str, SheetData]) -> list[list[float]]:
-    """X, Y of every pile of an element in the workbook, working zone or not."""
+TWIN_M = 0.05  # pile nodes closer than this in plan are one pile (Plaxis twin nodes, e.g. 1 cm apart)
+
+
+def _positions(sheets: dict[str, SheetData], outside: list[list[float]] | None = None) -> list[list[float]]:
+    """X, Y of every pile of an element in the workbook, working zone or not; twin nodes a few cm apart
+    are one pile, and the piles left out as outside the deck and beams are not counted."""
     seen: set[tuple[float, float]] = set()
     for sheet in sheets.values():
         if {"X", "Y"} <= set(sheet.frame.columns):
             seen |= set(map(tuple, sheet.frame[["X", "Y"]].round(2).to_numpy().tolist()))
-    return [list(p) for p in sorted(seen, key=lambda p: (p[1], p[0]))]
+    gone = {(round(x, 2), round(y, 2)) for x, y in outside or []}
+    kept: list[tuple[float, float]] = []
+    for p in sorted(seen - gone, key=lambda p: (p[1], p[0])):
+        if all(math.hypot(p[0] - q[0], p[1] - q[1]) > TWIN_M for q in kept):
+            kept.append(p)
+    return [list(p) for p in kept]
 
 
 def _multiplier_note(section: Section, sheets: dict[str, SheetData]) -> str | None:
@@ -222,7 +234,7 @@ def run_section(
         return True
 
     out: dict[str, Any] = {k: [] for k in (*RESULT_KINDS, "skipped")}
-    out |= {"alignment": None, "joints": None, "end_trim": None}
+    out |= {"alignment": None, "joints": None, "end_trim": None, "outside": None}
     stopped = False
     section, heads = assumed_heads(section, workbook)
     try:
@@ -256,6 +268,7 @@ def run_section(
         "alignment": out["alignment"] or {"parts": [], "points": []},
         "joints": out["joints"],
         "end_trim": out["end_trim"],
+        "outside": out["outside"],
         "skipped": out["skipped"],
         "designed": handled,
         "left": left,
@@ -298,6 +311,11 @@ def _design(
     sheets = factored_elements(section, workbook)
     # The berth's line and parts from the whole model, before its ends are trimmed.
     line = section_alignment(section, sheets)
+    # Piles and walls standing outside the model's deck and beams belong to nothing designed: left out
+    # (judged against the whole deck and beams, before their ends are trimmed).
+    sheets, outside = leave_out_outside(sheets)
+    found_so_far["outside"] = outside
+    outside_notes = dict(zip(outside or {}, edge_note(outside), strict=True))
     if section.end_trim > 0 or section.side_trim > 0:
         # The FE edges: results near each element's ends along the berth (round a corner) and its sides
         # across the quay are left out.
@@ -330,7 +348,7 @@ def _design(
         zone = _zone_note(section, trimmed=isinstance(element, CombiWallInput))
         notes = [_multiplier_note(section, own), zone, _peak_note(section, peaks)]
         notes = [n for n in notes if n]
-        positions = _positions(raw.get(name, {}))
+        positions = _positions(raw.get(name, {}), ((outside or {}).get(name) or {}).get("piles"))
         count = element.count or len(positions) or 1
         if isinstance(element, CombiWallInput):
             wall = design_combi_wall(
@@ -732,6 +750,10 @@ def _design(
         approach_slabs.append(approach_design)
     if missing:
         skipped.append(f"Load multiplier sheets not in the workbook: {', '.join(missing)}.")
+    for kind in ("piles", "combi_walls", "sheet_pile_walls", "diaphragm_walls"):
+        for e in found_so_far[kind]:
+            if e.get("element") in outside_notes:
+                e.setdefault("notes", []).append(outside_notes[e["element"]])
     _where(found_so_far, sheets, section.load_factors)
 
 

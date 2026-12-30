@@ -4458,6 +4458,10 @@ function alerts(res) {
   const s = state?.project ? sec() : null;
   const zone = res.working_zone ?? (s && [s.x_min, s.x_max, s.y_min, s.y_max].some((v) => v != null));
   const trimmed = res.end_trim ?? null;
+  for (const [name, what] of Object.entries(res.outside || {}))
+    add("limit", name, what.piles
+      ? `${what.piles.length} pile${what.piles.length > 1 ? "s" : ""} stand outside the deck and beams in the workbook (${what.piles.slice(0, 4).map(([x, y]) => `X ${fmt(x, 2)} Y ${fmt(y, 2)}`).join(", ")}${what.piles.length > 4 ? " …" : ""}): left out of the design, as no designed part stands on them`
+      : `${what.rows} results outside the deck and beams in the workbook: left out of the design`);
   if (s && res.run_at && !zone && !trimmed)
     add("limit", s.name, "no working zone set, so results up to the model's boundaries are included: set it on the Sections tab");
   const rank = { unsafe: 0, limit: 1, safe: 2 };
