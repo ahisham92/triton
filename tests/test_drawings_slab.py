@@ -757,3 +757,18 @@ def test_bars_in_x_and_y_direction_at_overlapping_depths_are_flagged_for_checkin
     for name in ("at piles strip", "between piles strips"):
         v = view(out, f"Deck - slab reinforcement {name}")
         assert not any("CHECK" in w for w in words(v) + v["caption"]), name
+
+
+def test_a_shear_link_zones_words_stay_off_the_piles():
+    # The fixture's two zones each have a pile at their middle (X -15 and X -5, Y 0).
+    v = view(draw(deck()), "Deck - shear links")
+    piles = [i for i in v["items"] if i["type"] == "circle"]
+    labels = [t for t in texts(v) if t["text"].startswith("SHEAR LINKS")]
+    assert len(labels) == 2 and piles
+    for t in labels:
+        x0, y0, x1, y1 = text_boxes([t], char=0.9)[0][0]
+        for c in piles:
+            (cx, cy), r = c["c"], c["r"]
+            nx, ny = min(max(cx, x0), x1), min(max(cy, y0), y1)
+            assert (nx - cx) ** 2 + (ny - cy) ** 2 >= r * r, (t["text"], c["c"])
+    assert text_overlaps(v["items"]) == []

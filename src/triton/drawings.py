@@ -5297,7 +5297,16 @@ def _slab_views(
                 f" x {_mm(z['sy_mm'] or 0)} (Y)"
             )
             h = TEXT_MM * v.scale
-            v.text(((p[0] + q[0]) / 2 - CHAR / 2 * h * len(words), (p[1] + q[1]) / 2 - h / 2), words, 1.0)
+            w = CHAR * h * len(words)
+            at = ((p[0] + q[0]) / 2 - w / 2, (p[1] + q[1]) / 2 - h / 2)
+            # In the zone, clear of the piles and of the words already there (the middle when it can).
+            region = (min(p[0], q[0]), min(p[1], q[1]), max(p[0], q[0]), max(p[1], q[1]))
+            move = _clear_spot(
+                (at[0], at[1], at[0] + w, at[1] + h), _taken(v.items), region, (0.0, 0.0), h / 2, h / 2
+            )
+            if move is not None:
+                at = (at[0] + move[0], at[1] + move[1])
+            v.text(at, words, 1.0)
         _plan_frame(v, (X0, Y0, X1, Y1))
         v.caption.append(
             "Shear link zones in plan, spacing in X x spacing in Y; the links are drawn in the long sections."
