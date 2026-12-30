@@ -528,12 +528,18 @@ async function projectPage(id, tab, sectionId) {
     used.innerHTML = '<h2>Storage</h2><p class="status">Working out…</p>';
     host.append(used);
     storagePanel(used, id);
+    const usual = document.createElement("div");
+    usual.className = "panel";
+    usual.dataset.free = "";
+    host.append(usual);
+    usualPanel(usual, id);
     // The Project tab one block at a time, like the Design settings pages.
     pageBlocks(`project:${p.id}`, [
       { title: "Project details", els: [info] },
       { title: "Sites on the map", els: [sites] },
       { title: "Prices", els: [prices] },
       { title: "Drawing names", els: [names] },
+      { title: "Usual settings", els: [usual] },
       { title: "Storage", els: [used] },
     ]);
   }
@@ -2952,6 +2958,55 @@ function overallRatio(st) {
 }
 
 // Results designed before their inputs changed say so, naming what changed.
+// The settings new projects start from: this project's design settings, prices and drawing names.
+async function usualPanel(box, pid) {
+  const draw = (u) => {
+    box.innerHTML = `<h2>Usual settings</h2>
+      <p class="sub">Save this project's design settings, prices and drawing names, and new projects can start from them. Projects you already have don't change. Everyone who uses this Triton shares the same usual settings.</p>
+      <p class="status">${u ? `Saved from <strong>${esc(u.project)}</strong>, ${esc(when(u.saved_at))}.` : "None saved yet: new projects start from Triton's own."}</p>
+      <div class="row"><button data-keep>Save this project's as the usual ones</button>${u ? '<button class="quiet" data-forget>Forget them</button>' : ""}<span class="status" data-said></span></div>`;
+    const said = box.querySelector("[data-said]");
+    const act = (f) => async () => {
+      try {
+        await f();
+      } catch (e) {
+        said.textContent = e.message;
+      }
+    };
+    box.querySelector("[data-keep]").onclick = act(async () => {
+      if (u && !(await cdt.confirmBox(`Replace the usual settings saved from "${u.project}"?`, { ok: "Replace them" }))) return;
+      if (state.dirty) await save();
+      if (state.errors?.length) throw new Error("Fix the inputs marked in red first.");
+      draw(await api(`${ROOT}/api/usual-settings`, { method: "PUT", body: JSON.stringify({ project_id: pid }) }));
+    });
+    const forget = box.querySelector("[data-forget]");
+    if (forget) forget.onclick = act(async () => {
+      await api(`${ROOT}/api/usual-settings`, { method: "DELETE" });
+      draw(null);
+    });
+  };
+  draw(await api(`${ROOT}/api/usual-settings`).catch(() => null));
+}
+
+// What the new workbook changed, element by element: utilisation and steel before and after.
+function workbookChangesHtml(res) {
+  const c = res?.workbook_changes;
+  if (!c) return "";
+  const num = (v, d) => (v == null ? "–" : fmt(v, d));
+  const tag = { "now fails": "flag-bad", "now passes": "flag-ok" };
+  const fails = c.rows.filter((r) => r.verdict === "now fails").length;
+  const rows = c.rows.map((r) => {
+    const d = r.change;
+    const change = d == null ? "–" : Math.abs(d) < c.small ? "no change" : `<span class="${d > 0 ? "flag-bad" : "flag-ok"}">${d > 0 ? "+" : "−"}${fmt(Math.abs(d), 2)}</span>`;
+    const verdict = r.verdict === "same" ? (r.after.passed ? "Passes, as before" : "Fails, as before") : { new: "New element", gone: "No longer designed", "now fails": "Now fails", "now passes": "Now passes" }[r.verdict];
+    return `<tr><td>${esc(r.name)}</td><td>${num(r.before?.utilisation, 2)}</td><td>${num(r.after?.utilisation, 2)}</td><td>${change}</td>
+      <td>${num(r.before?.kg_per_m3, 0)}</td><td>${num(r.after?.kg_per_m3, 0)}</td><td><span class="${tag[r.verdict] || ""}">${verdict}</span></td></tr>`;
+  }).join("");
+  return `<details class="panel" data-wb-changes ${fails ? "open" : ""}><summary><strong>What the new workbook changed</strong>${fails ? ` <span class="flag-bad">${fails} now fail${fails === 1 ? "s" : ""}</span>` : ""}</summary>
+    <p class="status">Against the design of ${esc(when(c.run_at))}, from the workbook before. Settings you changed since then count too.</p>
+    <div class="scroll"><table class="cost"><tr><th>Element</th><th>Utilisation before</th><th>Now</th><th>Change</th><th>Steel before (kg/m³)</th><th>Now</th><th>Result</th></tr>${rows}</table></div></details>`;
+}
+
 function staleHtml(res) {
   if (!res?.changed?.length) return "";
   return `<div class="stale"><strong>Inputs updated since this design:</strong> ${esc(res.changed.join(", "))}.
@@ -3822,7 +3877,7 @@ function drawCards(res, full = res, withBars = full) {
         <td>${fmt(overallRatio(p.steel), 2)}%</td><td class="${p.reinforcement_ratio_pct > (p.spacing_limits?.max_ratio_pct ?? 4) + 1e-9 ? "bad" : "muted"}">${fmt(p.reinforcement_ratio_pct, 2)}%</td><td>${fmt(kg)}</td></tr>`;
     })
     .join("");
-  out.innerHTML = `${staleHtml(full)}<p class="status">Designed ${esc(when(res.run_at))} (Cairo time).</p>
+  out.innerHTML = `${staleHtml(full)}${workbookChangesHtml(full)}<p class="status">Designed ${esc(when(res.run_at))} (Cairo time).</p>
     ${res.skipped.map((s) => `<p class="status">${esc(s)}</p>`).join("")}
     ${(() => {
       const list = alerts(res).filter((a) => a.level !== "safe");
