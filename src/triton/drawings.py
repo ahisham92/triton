@@ -5738,6 +5738,13 @@ def drawings(
     )
 
 
+# Until the corner deck plans are cut at the mitre and their bar marks numbered across the parts.
+CORNER_SLAB_CHECK = (
+    "CHECK: draft for a corner part: the plan is not yet cut at the corner's mitre and the bar marks may"
+    " repeat in the other part; not for issue"
+)
+
+
 def from_cages(
     data: dict[str, Any],
     settings: DrawingSettings,
@@ -5775,6 +5782,7 @@ def from_cages(
         if d.get("frame"):
             for v in slab:
                 v.caption.append(_frame_words(d["frame"]))
+                v.caption.append(CORNER_SLAB_CHECK)
         slab += [_manhole_view(d, m) for m in d.get("manholes") or []]
         slab += [
             _room_view(

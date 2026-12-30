@@ -552,12 +552,16 @@ def _hosts(rule: ClashSettings, drawing: dict, results: dict) -> list[Host]:
     by = {(k, e["element"]): e for k in ("slabs", "beams") for e in results.get(k) or []}
     out = []
     for b in drawing.get("beams") or []:
+        if b.get("level_m") is None or not b.get("depth_mm"):
+            continue  # no level in the results: nothing to connect to
         top = _top_of(rule, b["element"], b["level_m"], b["depth_mm"])
         out.append(
             Host(b["element"], "beam", top - b["depth_mm"] / 1e3, top, b, by.get(("beams", b["element"]), {}))
         )
     for s in drawing.get("slabs") or []:
         h = s["thickness_mm"] or 0
+        if s.get("level_m") is None:
+            continue
         top = _top_of(rule, s["element"], s["level_m"], h)
         out.append(Host(s["element"], "slab", top - h / 1e3, top, s, by.get(("slabs", s["element"]), {})))
     return out

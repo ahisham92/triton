@@ -368,10 +368,19 @@ def _connections(out: dict[str, Any], results: dict[str, Any], stored: dict[tupl
 
     found = pile_connections(rule, out, results)
 
-    def over(conns: list | None) -> list:
-        return [c and (c.get("host"), c.get("host_top_m"), c.get("host_soffit_m")) for c in conns or []]
+    def over(c: dict | None) -> tuple | None:
+        return c and (c.get("host"), c.get("host_top_m"), c.get("host_soffit_m"))
 
-    stored = {k: stored[k] if stored.get(k) and over(stored[k]) == over(v) else v for k, v in found.items()}
+    def pick(old: list | None, new: list | None) -> list | None:
+        """Per position the kept connection where it agrees with the one worked out now, or where none is
+        worked out (its deck or beam is not in these results: a pick of elements), else the new one."""
+        if not old:
+            return new
+        new = list(new or [])
+        new += [None] * (len(old) - len(new))
+        return [o if n is None or over(o) == over(n) else n for o, n in zip(old, new, strict=False)]
+
+    stored = {k: pick(stored.get(k), found.get(k)) for k in set(stored) | set(found)}
     for p in out["piles"]:
         conns = stored.get((p["element"], p["part"])) or []
         # The real lengths from this file's top run (a run down to the toe stops the cover short of it).

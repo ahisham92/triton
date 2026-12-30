@@ -291,9 +291,13 @@ def test_a_king_pile_tube_that_did_not_pass_is_flagged_on_the_combi_elevation_on
     p |= {"passed": True, "utilisation": 0.99, "failing": []}
     out = from_cages(cages(p), DrawingSettings())["views"]
     combi = next(v for v in out if v["name"] == "Combi Wall - elevation")
-    assert "STEEL TUBE DESIGN NOT PASSED" in " ".join(t["text"] for t in checks(combi))
+
+    def flags(v: dict) -> str:
+        return " ".join(t["text"] for t in v["items"] if t["type"] == "text" and "role" not in t)
+
+    assert "STEEL TUBE DESIGN NOT PASSED" in flags(combi)
     assert gov in " ".join(combi["caption"])
-    assert not any(checks(v) for v in out if v["name"] != "Combi Wall - elevation")
+    assert not any("DESIGN NOT PASSED" in flags(v) for v in out if v["name"] != "Combi Wall - elevation")
     # The bar file takes the tube's own check from the wall's result.
     from triton.design.export import _check
 

@@ -186,3 +186,8 @@ def test_a_straight_berth_draws_as_before():
     data = copy.deepcopy(SAMPLE)
     v = from_cages(data, DrawingSettings())["views"]
     assert not any("own axes" in c for x in v for c in x.get("caption") or [])
+
+
+def test_a_corner_parts_deck_drawings_say_they_are_drafts():
+    vs = [v for v in from_cages(corner(), DrawingSettings())["views"] if v.get("group") == "slab"]
+    assert vs and all(any(c.startswith("CHECK: draft for a corner part") for c in v["caption"]) for v in vs)
