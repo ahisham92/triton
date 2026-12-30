@@ -35,7 +35,7 @@ def _check(rows, limit=0.2):
     # Crack width falls with the steel; 1000 mm²/m gives 0.3 mm.
     return slabs.strips_with_other_face(
         rows,
-        lambda o, d, face, hh: [(o[0], d, 16, 150)],
+        lambda o, d, face, hh, direction: [(o[0], d, 16, 150)],
         lambda o, d, n, *a, **k: o[0] / 2,
         lambda m, n, o, *a, **k: np.array([300.0 / o[0]]),
         700.0,
