@@ -54,6 +54,7 @@ DROP = ("frame", "bp")  # items for CAD only: the frame round a view and its bas
 TALL = 2.5  # a view this many times taller than wide (an elevation) has the views stacked after it beside it
 WIDER = 1.1  # a stacked view this much wider than the one before it goes beside it, not under it
 BESIDE = {"piles"}  # groups whose views stacked after a taller first one make a column beside it (SC-401)
+TOGETHER = {"slab"}  # groups whose views of one element (a corner's part) stay together, in order (_pack)
 EPS = 1e-6
 ROW_MM = 40.0  # spots this much lower (at most half the view's height) still read as the same row
 
@@ -502,16 +503,53 @@ def _size_for(members: list[Member], ladder: list[str], beside: bool) -> tuple[s
     return "custom", (float(width), float(height))
 
 
-def _pack(blocks: list[list[Member]], ladder: list[str], beside: bool) -> list[_Sheet]:
+def _pack(
+    blocks: list[list[Member]], ladder: list[str], beside: bool, keys: list[str] | None = None
+) -> list[_Sheet]:
+    """``keys``: each view's element (a corner's part). A block goes on an earlier sheet only beside views
+    of its own element; an element starts on the last sheet only when all its blocks still fit there (or
+    there grown to the largest size), else on a new sheet, so one part's plans, sections and marks table
+    stay together, in order. Without keys: every block on the first sheet with room for it."""
     out: list[_Sheet] = []
-    for members in blocks:
-        if any(sh.add(members) for sh in out):
-            continue  # on the first sheet with room for it
+
+    def key(members: list[Member]) -> str:
+        return keys[members[0][0]] if keys else ""
+
+    def holds(sh: _Sheet, k: str) -> bool:
+        return any(key(ms) == k for ms in sh.members)
+
+    def fits_all(sh: _Sheet, ms: list[list[Member]]) -> bool:
+        """Whether the blocks all fit on the sheet, tried on a copy of it."""
+        trial = copy.deepcopy(sh)
+        return all(trial.add(m) for m in ms)
+
+    def room(sh: _Sheet, ms: list[list[Member]]) -> bool:
+        """Whether the blocks all fit on the sheet, or on it grown to the largest size (as a block needing
+        a bigger sheet takes the last one with it)."""
+        big = ladder[-1]
+        return fits_all(sh, ms) or (
+            sh.size in SIZES
+            and SIZES[big][0] * SIZES[big][1] > sh.width * sh.height
+            and fits_all(_Sheet(big, SIZES[big], beside), [*sh.members, *ms])
+        )
+
+    for n, members in enumerate(blocks):
+        k = key(members)
+        run = [members]  # this block and the ones after it of the same element
+        for m in blocks[n + 1 :]:
+            if key(m) != k:
+                break
+            run.append(m)
+        if any(sh.add(members) for sh in out if holds(sh, k) or (sh is out[-1] and room(sh, run))):
+            continue  # on the first sheet with room for it: its element's, or the last for a new element
         size, dims = _size_for(members, ladder, beside)
         if out and size in SIZES and dims[0] * dims[1] > out[-1].width * out[-1].height:
-            # A block needing a bigger sheet takes the last one with it, when all of them fit on it.
+            # A block needing a bigger sheet takes the last one with it, when all of them fit on it (a new
+            # element: with all its blocks).
             bigger = _Sheet(size, dims, beside)
-            if all(bigger.add(m) for m in [*out[-1].members, members]):
+            if (holds(out[-1], k) or fits_all(_Sheet(size, dims, beside), [*out[-1].members, *run])) and all(
+                bigger.add(m) for m in [*out[-1].members, members]
+            ):
                 out[-1] = bigger
                 continue
         new = _Sheet(size, dims, beside)
@@ -521,18 +559,22 @@ def _pack(blocks: list[list[Member]], ladder: list[str], beside: bool) -> list[_
 
 
 def pack(
-    sizes: list[tuple[float, float, bool]], ladder: list[str] | None = None, beside: bool = False
+    sizes: list[tuple[float, float, bool]],
+    ladder: list[str] | None = None,
+    beside: bool = False,
+    keys: list[str] | None = None,
 ) -> list[_Sheet]:
     """Views (paper width, height, stack) on sheets, spread over each. A view and the views stacked after
     it go together on the first sheet with room for them; a sheet is the smallest in ``ladder`` its views
     fit, and the group goes on sheets of the largest size where that takes less paper (each then the
     smallest its views fit). ``beside``: the views stacked after a first one 1.5 times as tall make a
-    column beside it (a pile's sections beside its elevation, whatever their widths)."""
+    column beside it (a pile's sections beside its elevation, whatever their widths). ``keys``: each
+    view's element, whose views are kept together (``_pack``)."""
     ladder = ladder or ["A1", "A0"]
     blocks = _blocks(sizes)
-    best = _pack(blocks, ladder, beside)
+    best = _pack(blocks, ladder, beside, keys)
     if len(ladder) > 1:
-        big = _pack(blocks, ladder[-1:], beside)
+        big = _pack(blocks, ladder[-1:], beside, keys)
         if sum(s.width * s.height for s in big) < sum(s.width * s.height for s in best) - EPS:
             best = big
     for k, sh in enumerate(best):  # a sheet whose views fit a smaller size: that size
@@ -646,7 +688,8 @@ def _sheets(
     idx: list[int], views: list[dict[str, Any]], boxes: dict[int, list[float]], ladder: list[str], group: str
 ) -> list[_Sheet]:
     sizes = [(boxes[i][2] - boxes[i][0], boxes[i][3] - boxes[i][1], bool(views[i].get("stack"))) for i in idx]
-    packed = pack(sizes, ladder, group in BESIDE)
+    keys = [str(views[i].get("element") or "") for i in idx] if group in TOGETHER else None
+    packed = pack(sizes, ladder, group in BESIDE, keys)
     for sh in packed:
         sh.placed = [(idx[k], x, top, w, h) for k, x, top, w, h in sh.placed]
     return packed
