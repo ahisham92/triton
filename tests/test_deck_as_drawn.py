@@ -54,15 +54,24 @@ def test_tritons_own_deck_entered_as_a_drawing_gives_the_same_checks(load, strip
     own = deck(wb=wb, strips=strips, punching_fix="report")
     d = deck(slab_from(own), wb=wb, strips=strips)
     assert own["passed"] == d["passed"], d["drawn"]["findings"]
-    assert d["steel"]["kg_per_m3"] == pytest.approx(own["steel"]["kg_per_m3"], rel=0.02)
+    # Its bars run an anchorage length past where they are needed, so a little more steel.
+    more = d["steel"]["kg_per_m3"] / own["steel"]["kg_per_m3"]
+    assert 0.98 <= more <= 1.2
     if strips == "uniform":
         return
-    mine = {r["key"]: r for r in own["strip_design"]["rows"]}
-    for r in d["strip_design"]["rows"]:
-        if r["strip"] != "all":
-            assert r["as_mm2_per_m"] == mine[r["key"]]["as_mm2_per_m"], r["key"]
-            assert r["ratio"] == pytest.approx(mine[r["key"]]["ratio"], abs=2e-3)
-            assert r["wk_mm"] == pytest.approx(mine[r["key"]]["wk_mm"], abs=2e-3)
+    for r in own["strip_design"]["rows"]:
+        if r["strip"] == "all":
+            continue
+        a, b = r["station"]
+        there = [
+            q
+            for q in d["strip_design"]["rows"]
+            if (q["layer"], q["strip"]) == (r["layer"], r["strip"])
+            and a - 0.01 <= q["station"][0]
+            and q["station"][1] <= b + 0.01
+        ]
+        assert max(q["ratio"] for q in there) == pytest.approx(r["ratio"], abs=2e-3), r["key"]
+        assert min(q["as_mm2_per_m"] for q in there) == r["as_mm2_per_m"]
 
 
 def test_the_mesh_alone_fails_over_the_pile_and_says_by_how_much():
@@ -76,24 +85,31 @@ def test_the_mesh_alone_fails_over_the_pile_and_says_by_how_much():
     assert row["bars"] == "Ø16 @ 150" and d["failure"]
 
 
-def test_a_bar_counts_from_an_anchorage_length_inside_its_ends():
+def bars_at(d, s):
+    return next(
+        r["bars"]
+        for r in d["strip_design"]["rows"]
+        if r["layer"] == "top_x" and r["strip"] == "column" and r["station"][0] <= s < r["station"][1]
+    )
+
+
+def test_bars_count_over_their_length_and_their_ends_are_checked_on_their_own():
     over = {"layer": "top_x", "diameter": 25, "spacing": 150, "strip": "column"}
-    long = deck(drawn([over | {"from_sea": 0.5, "to_sea": 7.5}]))
-    short = deck(drawn([over | {"from_sea": 2.0, "to_sea": 6.0}]))
-    full = deck(drawn([over | {"from_sea": 2.0, "to_sea": 6.0}], full_length=True))
-
-    def bars(d, s):
-        return next(
-            r["bars"]
-            for r in d["strip_design"]["rows"]
-            if r["layer"] == "top_x" and r["strip"] == "column" and r["station"][0] <= s < r["station"][1]
-        )
-
-    assert "Ø25" in bars(long, 2.1) and "Ø25" in bars(long, 5.9) and "Ø25" not in bars(long, 7.9)
-    # 4 m long: its last anchorage length at each end carries less, so the mesh is alone there.
-    assert "Ø25" not in bars(short, 2.1) and "Ø25" in bars(short, 4.0)
-    assert "Ø25" in bars(full, 2.1)
-    assert len(short["strip_design"]["stations"]) > len(full["strip_design"]["stations"])
+    # The hogging runs 2.5 to 5.5 m from the edge: 3 m of bar covers it but is not anchored there.
+    short = deck(drawn([over | {"from_sea": 2.5, "to_sea": 5.5}]))
+    assert "Ø25" in bars_at(short, 2.6) and "Ø25" not in bars_at(short, 1.0)
+    ends = found(short, "Bars not anchored yet")
+    assert {f["where"].split(" at ")[-1] for f in ends} == {"2.5 m", "5.5 m"} and not short["passed"]
+    assert not found(
+        deck(drawn([over | {"from_sea": 2.5, "to_sea": 5.5}], check_ends=False)), ends[0]["check"]
+    )
+    long = deck(drawn([over | {"from_sea": 1.0, "to_sea": 7.0}]))
+    assert not found(long, "Bars not anchored yet")
+    # Two lengths lapped over the pile by a full lap are one bar; butted there they are not.
+    lapped = deck(drawn([over | {"to_sea": 5.0}, over | {"from_sea": 3.3}]))
+    assert not found(lapped, "Bars not anchored yet") and bars_at(lapped, 4.0) == bars_at(lapped, 1.0)
+    butted = deck(drawn([over | {"to_sea": 4.0}, over | {"from_sea": 4.0}]))
+    assert found(butted, "Bars not anchored yet")
 
 
 def test_odd_bars_between_the_mesh_bars_stay_as_drawn():

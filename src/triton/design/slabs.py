@@ -79,7 +79,7 @@ from .crack import (
     restraint_crack,
     restraint_factor,
 )
-from .drawn_slabs import AS_DRAWN, Deck, drawn_zones
+from .drawn_slabs import AS_DRAWN, Deck, add_ends, drawn_zones
 from .governing import crack_terms
 from .tension import slab_tension
 
@@ -1948,6 +1948,9 @@ def design_slab_meshes(
         )
         if d.get("drawn") is None:
             return d
+        if drawn.check_ends and drawn.bars and d.get("strip_design"):
+            args = (sheets, geometry, elements, axes, pile_sheets, choices, sign)
+            add_ends(d, design_slab(name, slab, settings, *args, drawn=drawn, ends=True), drawn)
         d = _with_openings(d, slab, settings, sheets, axes, sign)
         for o in (d.get("openings") or {}).get("manholes", []) + (d.get("openings") or {}).get(
             "channels", []
@@ -2153,17 +2156,18 @@ def design_slab(
     added: dict[str, str] | None = None,
     passes: int = 0,
     drawn: DrawnSlab | None = None,
+    ends: bool = False,
 ) -> dict[str, Any]:
     """``added``: additional bars of the strips whose final check, with both faces' bars, failed the
     pass before ({strip key: bars}); ``passes`` counts those passes. ``drawn``: every bar and link is
-    the drawing's (``drawn_slabs.Deck``) and none is chosen."""
+    the drawing's (``drawn_slabs.Deck``) and none is chosen; ``ends``: its bars count only where anchored."""
     asked = (name, slab, settings, sheets, geometry, elements, axes, pile_sheets, choices, sign)
     added = added or {}
     slab = with_project_grades(slab, settings.materials, settings.durability)
     choices = choices or SlabStrips()
     deck = None
     if drawn is not None:
-        deck = Deck(drawn, slab, settings)
+        deck = Deck(drawn, slab, settings, ends)
         slab = slab.model_copy(update=AS_DRAWN)
         choices = SlabStrips(stations=choices.stations, lines=choices.lines)
     # Labels saved before "under the mesh" was renamed "behind the mesh bars" (it is inside the mesh).

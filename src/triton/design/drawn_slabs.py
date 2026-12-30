@@ -24,6 +24,7 @@ from ..materials import REINFORCEMENT_GRADES, concrete
 from ..project import DesignSettings, SlabInput
 from . import drawn as dr
 
+LONGEST_LAP = 3.0  # m: two sets of one layer overlapping end to end by no more than this are a lap
 SNAP = 0.25  # m: a bar's working end this close to a station boundary is moved to it, the bar the shorter
 FACE_TEXT = {
     "bottom_x": "bottom reinforcement in X direction",
@@ -116,7 +117,11 @@ def runs(metres: set[int]) -> list[tuple[int, int]]:
 class Deck:
     """The drawing over the deck: which bars and links are where, and what fails."""
 
-    def __init__(self, drawn: DrawnSlab, slab: SlabInput, settings: DesignSettings) -> None:
+    def __init__(
+        self, drawn: DrawnSlab, slab: SlabInput, settings: DesignSettings, ends: bool = False
+    ) -> None:
+        """``ends``: bars count only from an anchorage length inside their ends, not over their length."""
+        self.ends = ends
         self.drawn, self.slab, self.settings = drawn, slab, settings
         self.findings: list[dict] = []
         conc = concrete(slab.concrete)
@@ -166,15 +171,16 @@ class Deck:
                 b.diameter, face == "top", self.slab.thickness, self.fck, self.fctk, self.fyd,
                 self.settings.partial_factors.gamma_c,
             )  # fmt: skip
-            lb = 0.0 if self.drawn.full_length else lb
+            runs_on = self._lapped(b, lb) if self.ends else (True, True)
+            lo, hi = (0.0 if on else lb for on in runs_on)
             if direction.upper() == self.along:
-                s0 = s0 + lb if s0 > self.s_range[0] + 0.05 else -INF
-                s1 = s1 - lb if s1 < self.s_range[1] - 0.05 else INF
+                s0 = s0 + lo if s0 > self.s_range[0] + 0.05 else -INF
+                s1 = s1 - hi if s1 < self.s_range[1] - 0.05 else INF
                 if frame is not None:
                     s0, s1 = self._snap(bounds, s0, s1)
             else:
-                c0 = c0 + lb if c0 > self.c_range[0] + 0.05 else -INF
-                c1 = c1 - lb if c1 < self.c_range[1] - 0.05 else INF
+                c0 = c0 + lo if c0 > self.c_range[0] + 0.05 else -INF
+                c1 = c1 - hi if c1 < self.c_range[1] - 0.05 else INF
             self.works.append((s0, s1, c0, c1))
             if s1 <= s0 or c1 <= c0:
                 self.findings.append(
@@ -189,6 +195,28 @@ class Deck:
         if frame is None:
             return None
         return {**frame, "bounds": sorted(set(bounds))}
+
+    def _extent(self, b: DrawnSlabBars) -> tuple[float, float]:
+        """From where to where a set's bars run, as drawn."""
+        along = b.layer.split("_")[1].upper() == self.along
+        lo, hi = (b.from_sea, b.to_sea) if along else (b.berth_from, b.berth_to)
+        return (lo if lo is not None else -INF, hi if hi is not None else INF)
+
+    def _laps(self, a: DrawnSlabBars, b: DrawnSlabBars) -> float:
+        """How far (m) two sets of one layer overlap end to end, neither within the other: a lap. 0: none."""
+        if a is b or a.layer != b.layer or (a.strip != b.strip and "all" not in (a.strip, b.strip)):
+            return 0.0
+        (a0, a1), (b0, b1) = self._extent(a), self._extent(b)
+        if (a0 <= b0 and a1 >= b1) or (b0 <= a0 and b1 >= a1):
+            return 0.0
+        return max(min(a1, b1) - max(a0, b0), 0.0)
+
+    def _lapped(self, b: DrawnSlabBars, lb: float) -> tuple[bool, bool]:
+        """Whether the first and the last end of a set lap with other bars that take over: at least
+        l0 = 1.5 lb,rqd (8.7.3 with every bar lapped at one place)."""
+        over = [q for q in self.drawn.bars if self._laps(b, q) >= 1.5 * lb - 0.01]
+        lo, hi = self._extent(b)
+        return any(self._extent(q)[0] < lo for q in over), any(self._extent(q)[1] > hi for q in over)
 
     @staticmethod
     def _snap(bounds: list[float], s0: float, s1: float) -> tuple[float, float]:
@@ -217,16 +245,22 @@ class Deck:
         design keeps them: (Ø, spacing) at mesh level, then in each layer inside the mesh."""
         n = self.drawn.mesh[layer].layers
         at: dict[int, tuple[float, float]] = {}
+        sets: dict[int, DrawnSlabBars] = {}
         for k, b in enumerate(self.drawn.bars):
             if b.layer != layer or not inside(k, b):
                 continue
             place = 0 if b.level == 0 else n + b.level - 1
+            if place in at and 0 < self._laps(b, sets[place]) <= LONGEST_LAP:
+                # The two lap here: the section has the larger, not both.
+                if b.diameter**2 / b.spacing <= sets[place].diameter ** 2 / sets[place].spacing:
+                    continue
+                del at[place]
             if place in at:
                 self.shared_level.add(layer)
                 place = max(n, place)
                 while place in at:
                     place += 1
-            at[place] = (b.diameter, b.spacing)
+            at[place], sets[place] = (b.diameter, b.spacing), b
         return tuple(at.get(i) for i in range(max(at) + 1)) if at else ()
 
     def at_station(self, layer: str, frame: dict, k: tuple[int, int]) -> tuple:
@@ -648,12 +682,67 @@ class Deck:
         result["drawn"] = dr.summary(self.findings, self.entered(), self.drawn.drawing)
         result["passed"] = bool(result["utilisation"] is not None and not result["drawn"]["fails"])
         result["failure"] = dr.sentences(result["drawn"]["findings"])
-        how = (
-            "Additional bars count over their full drawn length."
-            if self.drawn.full_length
-            else "Additional bars count in full from an anchorage length lb,rqd (8.4.3) inside each end."
-        )
         result["notes"].insert(
-            0, f"Checked as drawn: every bar and link is the drawing's, none is chosen by Triton. {how}"
+            0,
+            "Checked as drawn: every bar and link is the drawing's, none is chosen by Triton. Additional "
+            "bars count over their full drawn length"
+            + (
+                "; where the deck does not pass until they are anchored (8.4.3) is reported on its own."
+                if self.drawn.check_ends
+                else ", and their anchorage at the ends is not checked."
+            ),
         )
         return result
+
+
+def add_ends(result: dict, anchored: dict, drawn: DrawnSlab) -> dict:
+    """The check at the ends of the additional bars. ``anchored`` is the same deck with each bar counted
+    only from an anchorage length inside its ends: what fails bending there and not in ``result`` is
+    one finding for each face, strip and bar end."""
+    before = (result.get("strip_design") or {}).get("rows") or []
+
+    def passes(r: dict) -> bool:
+        """Whether the place passes with the bars over their full length."""
+        mid = sum(r["station"]) / 2
+        there = [
+            q
+            for q in before
+            if q["layer"] == r["layer"]
+            and q["strip"] == r["strip"]
+            and q["station"][0] - 0.01 <= mid <= q["station"][1] + 0.01
+        ]
+        return all((q["ratio"] or 0) <= 1 + 1e-6 for q in there)
+
+    by: dict[tuple, dict] = {}
+    for r in (anchored.get("strip_design") or {}).get("rows") or []:
+        if r["strip"] == "all" or (r["ratio"] or 0) <= 1 + 1e-6 or not passes(r):
+            continue
+        mid = sum(r["station"]) / 2
+        ends = [
+            (abs(v - mid), v, b.diameter)
+            for b in drawn.bars
+            if b.layer == r["layer"] and b.strip in ("all", r["strip"])
+            for v in (b.from_sea, b.to_sea)
+            if v is not None
+        ]
+        if not ends:
+            continue
+        key = (r["layer"], r["strip"], min(ends)[1])
+        if key not in by or r["ratio"] > by[key]["ratio"]:
+            by[key] = r
+    new = []
+    for (layer, strip, end), r in by.items():
+        f = dr.capacity("Bars not anchored yet", "", r["ratio"], "8.4.3")
+        f["where"] = f"{FACE_TEXT[layer]}, {strip} strips, at the bar ends at {end:g} m"
+        f["text"] += (
+            f": M {dr.number(r['M_kNm_per_m'])} kNm/m ({r['combination']}) against MRd "
+            f"{dr.number(r['MRd_kNm_per_m'])} kNm/m of the bars anchored there, {r['bars']}. "
+            "Longer bars, or a full lap"
+        )
+        new.append(f)
+    if new:
+        found = result["drawn"]
+        result["drawn"] = dr.summary(found["findings"] + new, found["entered"], found["drawing"])
+        result["failure"] += dr.sentences(new)
+        result["passed"] = False
+    return result

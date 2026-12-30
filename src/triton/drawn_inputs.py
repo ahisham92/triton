@@ -230,11 +230,11 @@ class DrawnSlab(_Drawn):
     bars: list[DrawnSlabBars] = Field(default_factory=list, title="Additional bars")
     links: list[DrawnSlabLinks] = Field(default_factory=list, title="Shear links")
     punching: list[DrawnPunching] = Field(default_factory=list, title="Punching links")
-    full_length: bool = Field(
-        False,
-        title="Additional bars count over their full drawn length",
-        description="Off: a bar works in full only an anchorage length (EN 1992-1-1 8.4.3) inside each end "
-        "drawn. On: to its very ends, as hand calculations often take it.",
+    check_ends: bool = Field(
+        True,
+        title="Check where the additional bars stop",
+        description="On: also says where the deck fails until the bars are anchored, an anchorage length "
+        "(EN 1992-1-1 8.4.3) inside each end drawn. Off: they count to their very ends and nothing is said.",
     )
 
     @model_validator(mode="after")
