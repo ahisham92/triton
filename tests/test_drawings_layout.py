@@ -352,9 +352,9 @@ def test_the_drawings_route_draws_a_pick_from_the_whole_section(tmp_path, monkey
     seen = []
     real = drawings.drawings
 
-    def spy(project_name, results, settings, section="", element=None):
+    def spy(project_name, results, settings, section="", element=None, clashes=None):
         seen.append(({x["element"] for x in results["piles"]}, element))
-        return real(project_name, results, settings, section, element)
+        return real(project_name, results, settings, section, element, clashes=clashes)
 
     monkeypatch.setattr(drawings, "drawings", spy)
     views = client.get(f"{url}/design/drawings.json", params={"elements": "Pile(2)"}).json()["views"]
