@@ -78,6 +78,7 @@ from typing import Any, NamedTuple
 import numpy as np
 
 from .design.circular import CircularSection, ConcreteLaw, Ring, SteelLaw
+from .design.construction_joints import beam_top
 from .design.edges import OUTSIDE_M
 from .design.export import pile_cages
 from .design.rect import Bars, RectSection
@@ -303,10 +304,10 @@ def punch_hits(hits: list[Hit]) -> list[Hit]:
 # --- Where the elements are ---------------------------------------------------------------------------
 
 
-def _top_of(rule: ClashSettings, name: str, level: float, depth_mm: float) -> float:
-    if name in rule.top_levels:
-        return float(rule.top_levels[name])
-    return level if rule.plate_level == "top" else level + depth_mm / 2e3
+def _top_of(rule: ClashSettings, e: dict, depth_mm: float) -> float:
+    """A deck's or beam's top of concrete (m) from its entry in the bar file: the level set on the element
+    (``top_level_m``), else as the Clashes settings place its Plaxis plate (``level_m``)."""
+    return beam_top(rule, e["element"], e["level_m"], depth_mm, e.get("top_level_m"))
 
 
 def _beam_axes(d: dict) -> tuple[str, str]:
@@ -672,7 +673,7 @@ def _hosts(rule: ClashSettings, drawing: dict, results: dict) -> list[Host]:
     for b in drawing.get("beams") or []:
         if b.get("level_m") is None or not b.get("depth_mm"):
             continue  # no level in the results: nothing to connect to
-        top = _top_of(rule, b["element"], b["level_m"], b["depth_mm"])
+        top = _top_of(rule, b, b["depth_mm"])
         out.append(
             Host(b["element"], "beam", top - b["depth_mm"] / 1e3, top, b, by.get(("beams", b["element"]), {}))
         )
@@ -680,7 +681,7 @@ def _hosts(rule: ClashSettings, drawing: dict, results: dict) -> list[Host]:
         h = s["thickness_mm"] or 0
         if s.get("level_m") is None:
             continue
-        top = _top_of(rule, s["element"], s["level_m"], h)
+        top = _top_of(rule, s, h)
         out.append(Host(s["element"], "slab", top - h / 1e3, top, s, by.get(("slabs", s["element"]), {})))
     _run_on(out, drawing, results)
     return out
@@ -2929,7 +2930,7 @@ def find_clashes(
             ),
             "whatifs": [c.whatif(w) for w in rule.whatifs],
             "water": water_check(project, section, rule, c.drawing),
-            "notes": c.notes + assumptions(rule, c.ctx.settings),
+            "notes": c.notes + assumptions(rule, c.ctx.settings, c.drawing),
         }
     )
 
@@ -2952,7 +2953,7 @@ def water_check(project: Project, section: Section, rule: ClashSettings, drawing
     for b in drawing.get("beams") or []:
         if b.get("kind") != "front_beam":
             continue
-        top = _top_of(rule, b["element"], b["level_m"], b["depth_mm"])
+        top = _top_of(rule, b, b["depth_mm"])
         faces = [(f"{b['element']} soffit", top - b["depth_mm"] / 1e3)]
         if block is not None:
             faces.append((f"{b['element']} fender protrusion block underside", top - block.depth / 1e3))
@@ -3027,7 +3028,20 @@ def _group_summary(g: dict) -> dict:
     return {"solutions": rows, "recommended": rows[0]["id"] if rows else None}
 
 
-def assumptions(rule: ClashSettings, settings: DesignSettings) -> list[str]:
+def own_tops(drawing: dict | None) -> list[tuple[str, float]]:
+    """The decks and beams of the bar file whose top of concrete level is set on the element."""
+    return [
+        (e["element"], float(e["top_level_m"]))
+        for k in ("beams", "slabs")
+        for e in (drawing or {}).get(k) or []
+        if e.get("top_level_m") is not None
+    ]
+
+
+def assumptions(rule: ClashSettings, settings: DesignSettings, drawing: dict | None = None) -> list[str]:
+    """The rules the Clashes tab works to. ``drawing``: the bar file, for the decks and beams with their
+    own top of concrete level."""
+    own = list(dict.fromkeys(own_tops(drawing)))
     tol = (
         f"closer than EN 1992-1-1 8.2(2) allows, max(Ø, dg + 5 = {settings.piles.aggregate_size + 5:g}, 20 mm)"
         if rule.rule == "ec2"
@@ -3037,7 +3051,14 @@ def assumptions(rule: ClashSettings, settings: DesignSettings) -> list[str]:
         f"A clash is two bars {tol}: 'clash' where they overlap, 'tight' where they only come too close.",
         "Plaxis plates are taken at the element's "
         + ("top" if rule.plate_level == "top" else "mid-depth")
-        + (" (top levels set by element in the settings)." if rule.top_levels else "."),
+        + (" (top levels set by element in the settings)." if rule.top_levels else ".")
+        + (
+            " Top of concrete set on the element: "
+            + ", ".join(f"{name} {top:+.2f} m" for name, top in own)
+            + "."
+            if own
+            else ""
+        ),
         (
             "Pile bars run straight up into a beam and stop under its top bars (as drawing SC-401). "
             if rule.beam_bars == "straight"

@@ -51,7 +51,7 @@ export async function renderClashes(host, h) {
         <option value="ec2" ${s.rule === "ec2" ? "selected" : ""}>bars closer than EN 1992-1-1 8.2(2) allows</option></select>`, { wide: true })}
       ${fieldHtml("Fixing tolerance", `<input id="cl-tol" type="number" min="0" max="50" step="1" value="${s.fixing_tolerance}">`, { unit: "mm" })}
       ${fieldHtml("Plaxis plates at the element's", `<select id="cl-plate"><option value="mid" ${s.plate_level === "mid" ? "selected" : ""}>mid-depth</option>
-        <option value="top" ${s.plate_level === "top" ? "selected" : ""}>top</option></select>`)}
+        <option value="top" ${s.plate_level === "top" ? "selected" : ""}>top</option></select>`, { hint: "A beam or slab with its own top of concrete level (its inputs) keeps that level." })}
       ${fieldHtml("Pile bars into a beam", `<select id="cl-beam"><option value="straight" ${s.beam_bars !== "l" ? "selected" : ""}>straight, under the top bars (as drawing SC-401)</option>
         <option value="l" ${s.beam_bars === "l" ? "selected" : ""}>L, outwards under the top bars</option></select>`, { wide: true })}
       ${fieldHtml("Combi bar weld: fillet leg", `<input id="cl-leg" type="number" min="1" step="1" value="${s.weld?.leg ?? 16}">`, { unit: "mm" })}

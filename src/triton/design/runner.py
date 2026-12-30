@@ -647,12 +647,20 @@ def _design(
             else:
                 b = design_beam(*args, section.beam_cages.get(key), **more)
             b["notes"][:0] = [n for n in (_multiplier_note(section, own), _zone_note(section)) if n]
+            if element.top_level is not None:
+                b["top_level_m"] = element.top_level  # its own top of concrete: drawings, bar file, clashes
             if lengths and element.restraint_factor is None:
                 b["notes"].append(joint_note(element, placed.joint_spacing))
             if lengths and isinstance(b.get("restraint"), dict):  # none: no ULS results, or no bars fit
                 b["restraint"]["length_from"] = "expansion joints"
             if element.construction_joints and not standard:
-                top = beam_top(section.clashes, name, b.get("level_m") or 0.0, float(b.get("depth_mm") or 0))
+                top = beam_top(
+                    section.clashes,
+                    name,
+                    b.get("level_m") or 0.0,
+                    float(b.get("depth_mm") or 0),
+                    element.top_level,
+                )
                 b["construction_joints"] = add_weights(
                     for_beam(
                         name,
@@ -723,6 +731,8 @@ def _design(
                 in_use(section.drawn, key, name),
             )
             d["notes"][:0] = [n for n in (_multiplier_note(section, own), _zone_note(section)) if n]
+            if element.top_level is not None:
+                d["top_level_m"] = element.top_level  # its own top of concrete: drawings, bar file, clashes
             sd = d.get("strip_design") or {}
             if i == ref and shared is None and sd.get("stations"):
                 shared = ([float(b) for b in sd["stations"][1:-1]], part.name, False)

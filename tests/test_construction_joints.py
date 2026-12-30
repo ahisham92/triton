@@ -202,6 +202,7 @@ def test_designs_without_joints_keep_their_fingerprint():
     punching = ("punching_piles", "punching_per", "punching_fix")  # empty or at their defaults
     own_keys = ("construction_joints", "manholes", "channels", "station_thicknesses", "positive_moment")
     own_keys += ("corner_zone", "corner_zone_length")  # in the strips: as before
+    own_keys += ("top_level",)  # empty: the top of concrete from the plate, as before
     own_keys += (
         "target_utilisation",
         "link_utilisation",
