@@ -246,6 +246,7 @@ def test_clashes_with_the_beam_over_the_wall():
     drawing = pile_cages("P", res, "S")
     drawing["diaphragm_walls"][0]["top_level_m"] = 1.2  # the beam's soffit
     p = Project()
+    p.sections[0].clashes.plate_level = "mid"  # the beam's bars at the levels below
     ctx = Ctx(p, p.sections[0], p.design, res, p.sections[0].clashes)
     # A bottom bar of the beam right on the back face's bar line (405 mm from the wall's centre line).
     drawing["beams"] = [_beam(extra_y=405.0)]
@@ -311,7 +312,17 @@ def test_a_combi_wall_project_has_no_diaphragm_wall_anywhere():
     assert out["diaphragm_walls"] == []
     cages = pile_cages("P", out, "S")
     assert "diaphragm_walls" not in cages
-    assert set(cages) == {"format", "project", "section", "run_at", "piles", "beams", "slabs", "approach"}
+    assert set(cages) == {
+        "format",
+        "project",
+        "section",
+        "run_at",
+        "piles",
+        "beams",
+        "slabs",
+        "approach",
+        "plate_level",
+    }
     assert all(v["element"] == "Combi Wall" for v in from_cages(cages, DrawingSettings())["views"])
     assert all(
         "infill" in n

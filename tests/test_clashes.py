@@ -274,7 +274,7 @@ def test_the_front_beam_is_checked_against_the_water():
     project = Project(sections=[section])
     beam = {"element": "Front Beam", "kind": "front_beam", "level_m": 2.7, "depth_mm": 1600.0}
     rear = {**beam, "element": "Rear Beam", "kind": "rear_beam"}
-    rule = ClashSettings()
+    rule = ClashSettings(plate_level="mid")  # the levels below take the plates at mid-depth
 
     def check(level):
         return C.water_check(project, section, rule, {"beams": [{**beam, "level_m": level}, rear]})
