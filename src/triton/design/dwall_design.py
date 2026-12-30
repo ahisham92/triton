@@ -42,6 +42,7 @@ from ..elements import CombinationType, combination_type
 from ..importer import SheetData
 from ..materials import REINFORCEMENT_GRADES, STEEL_DENSITY, concrete
 from ..project import DesignSettings, DiaphragmWallInput
+from .along import envelope, thin_curve, thin_points
 from .rect import Bars, RectSection, rect_laws
 from .slabs import crack_widths, required_as
 from .stop import checkpoint
@@ -584,6 +585,17 @@ def design_diaphragm_wall(
         else pd.Series(dtype=float)
     )
     zones = _merge(zones)
+    for z in zones:  # each zone's own N–M curve and results [combination, z, N, M], for the report
+        sec = _section(ctx, z["front"], z["back"])
+        z["curves"] = {
+            "+" if s > 0 else "-": [[q, s * m] for q, m in thin_curve(sec.curve("v", s))] for s in (1, -1)
+        }
+        inside = uls[(uls["Z"] <= z["top"] + (1e3 if z is zones[0] else 0.006)) & (uls["Z"] >= z["bottom"])]
+        ends = [inside[k].to_numpy(float) for k in ("N", "M")]
+        z["points"] = [
+            [str(r.combination), round(float(r.Z), 2), round(float(r.N), 1), round(float(r.M), 1)]
+            for r in inside.iloc[thin_points(np.abs(ends[1]), ends, 500)].itertuples(index=False)
+        ]
     g = max(zones, key=lambda z: z["uf"])
     ratio = max((z["front"]["area_mm2_per_m"] + z["back"]["area_mm2_per_m"]) / (1000 * ctx.h) for z in zones)
     if ratio > 0.04:
@@ -655,6 +667,7 @@ def design_diaphragm_wall(
         "utilisation": {k: max(z["util"][k] for z in zones) for k in zones[0]["util"]},
         "profile": [[float(z), round(float(u), 3)] for z, u in prof.items()],
         "steel": steel,
+        "actions": envelope(uls, "Z", 0.5, {"N": "N", "M": "M", "V": "V", "Mh": "Mh"}),
         "concrete_m3_per_m": round(ctx.h / 1000 * height, 2),
         "by_combination": combos,
         "notes": notes,

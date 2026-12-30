@@ -10,6 +10,7 @@ import io
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import calc_figures as fig
 from . import clock
 from .alignment import named_parts, part_designs
 from .design import standard
@@ -30,6 +31,7 @@ class Block:
     rows: list[list[Any]] = field(default_factory=list)
     headers: list[str] = field(default_factory=list)
     image: bytes = b""  # PNG, for kind "image"
+    share: float = 1.0  # of the page width, for kind "image"
 
 
 @dataclass
@@ -49,9 +51,15 @@ class Report:
         if text:
             self.blocks.append(Block("note", text))
 
-    def image(self, png: bytes, caption: str) -> None:
-        self.blocks.append(Block("image", image=png))
+    def image(self, png: bytes, caption: str, share: float = 1.0) -> None:
+        self.blocks.append(Block("image", image=png, share=share))
         self.caption(caption)
+
+    def figure(self, png: bytes | None, caption: str, share: float = 1.0) -> None:
+        """A numbered figure of the appendix (Figure A-1, A-2, ...); nothing where there is no picture."""
+        if png:
+            n = 1 + sum(b.kind == "caption" and b.text.startswith("Figure A-") for b in self.blocks)
+            self.image(png, f"Figure A-{n}: {caption}", share)
 
     def caption(self, text: str) -> None:
         self.blocks.append(Block("caption", text))
@@ -1687,7 +1695,64 @@ def _sets(r: Report, sets: list[dict], title: str) -> None:
             r.table(["", "Case", "N kN", "M2 kNm", "M3 kNm", "Combination", "z m", "Utilisation"], rows)
 
 
-def _pile_body(r: Report, p: dict) -> None:
+AGAIN = "Design it again to add them: this design was made before Triton kept them."
+
+
+def _member_figures(r: Report, p: dict, tube: dict | None = None, name: str = "") -> None:
+    """A pile's (or a king pile infill's) section, N–M diagrams and actions down its length."""
+    if not p.get("arrangement"):
+        return
+    name = name or p["element"]
+    what = "infill" if tube is not None or "infill" in name else "pile"
+    runs = (p.get("curtailment") or {}).get("runs") or []
+    r.h(3, "Diagrams")
+    several = len({x["cage"]["label"] for x in runs}) > 1
+    r.figure(
+        fig.pile_sections(p, tube),
+        f"{name}: section{'s with the cage of each length' if several else ' with its cage'}, bars to scale"
+        + (", inside the corroded tube" if tube else ""),
+        1.0 if several else 0.5,
+    )
+    special = any(fig._special(q[0]) for q in p.get("points") or [])
+    curves = len(runs) > 1 and all(x.get("curve") for x in runs)
+    r.figure(
+        fig.pile_nm(p),
+        f"{name}: N–M interaction of the head cage with every ULS result of the {what}, each at its "
+        "resultant moment √(M2² + M3²) on the side of the larger component's sign"
+        + (
+            "; then each cage below it with the governing sets of its own length, against which those "
+            "levels are designed"
+            if curves
+            else ""
+        )
+        + (
+            ". The curve is with the persistent partial factors; seismic and accidental results are "
+            "checked with their own, which give a larger capacity"
+            if special
+            else ""
+        ),
+    )
+    r.figure(
+        fig.pile_actions(p),
+        f"{name}: "
+        + (
+            f"ULS design actions down the {what}, the largest and smallest of every combination in each "
+            "0.5 m (N compression +)"
+            if p.get("actions")
+            else f"largest ULS resultant moment (orange: QP) and shear down the {what}"
+        )
+        + "; orange with V: VRd,c, above which links carry the shear; utilisation with the cage at each level. Both the worst within 0.5 m"
+        + (". Dashed: where the cage changes" if len(runs) > 1 else ""),
+    )
+    missing = [
+        *(["N, M2 and M3 against level"] if not p.get("actions") else []),
+        *(["the N–M diagrams of the cages below the head"] if len(runs) > 1 and not curves else []),
+    ]
+    if missing:
+        r.note(f"Not shown: {' and '.join(missing)}. {AGAIN}")
+
+
+def _pile_body(r: Report, p: dict, tube: dict | None = None, name: str = "") -> None:
     a = p.get("arrangement") or {}
     sec = p.get("section") or {}
     g = p.get("governing") or {}
@@ -1721,6 +1786,7 @@ def _pile_body(r: Report, p: dict) -> None:
             f"Governing N–M: {g.get('combination')} at z {g.get('z')} m, NEd = {_fmt(g.get('N_kN'))} kN, "
             f"MEd = {_fmt(g.get('M_kNm'))} kNm, MRd at this N = {_fmt(g.get('M_Rd_kNm'))} kNm."
         )
+    _member_figures(r, p, tube, name)
     runs = (p.get("curtailment") or {}).get("runs") or []
     if runs:
         r.h(3, "Reinforcement down the pile")
@@ -1943,6 +2009,26 @@ def _combi(r: Report, w: dict) -> None:
             f"Governing: {g.get('combination')} at z {g.get('z')} m ({g.get('zone')}), N = {_fmt(g.get('N_kN'))} kN; "
             f"utilisation {_fmt(t.get('utilisation'))}."
         )
+        r.figure(
+            fig.tube_actions(t, w.get("infill_bottom_level")),
+            f"{part_name(w['element'], 'steel')}: "
+            + (
+                "the tube's share of the ULS actions down the king pile, the largest and smallest of every "
+                "combination in each 0.5 m (N compression +), and its utilisation"
+                if t.get("actions")
+                else "utilisation down the king pile"
+            )
+            + ". Dashed: the bottom of the infill"
+            + (
+                ". The utilisation drawn is at each level's own actions; the office sheet above takes each "
+                "zone's largest N, V and M together, which is what the tube is judged on"
+                if t.get("sheet")
+                else ""
+            ),
+            1.0 if t.get("actions") else 0.6,
+        )
+        if not t.get("actions"):
+            r.note(f"Not shown: N, M and V down the tube. {AGAIN}")
         for n in t.get("notes", []):
             r.note(n)
         gs = t.get("governing_sets") or {}
@@ -1958,7 +2044,10 @@ def _combi(r: Report, w: dict) -> None:
     inf = w.get("infill")
     if inf:
         r.h(2, f"{part_name(w['element'], 'infill')}")
-        _pile_body(r, inf)
+        # The tube round the infill, as corroded; none where corrosion leaves nothing of it.
+        s = (t or {}).get("section") or {}
+        ring = {"diameter_mm": s.get("corroded_diameter_mm")} if s.get("corroded_thickness_mm") else None
+        _pile_body(r, inf, ring, part_name(w["element"], "infill"))
     for n in w.get("notes", []):
         r.note(n)
 
@@ -1998,6 +2087,27 @@ def _beam(r: Report, b: dict) -> None:
             ),
         ]
     )
+    if b.get("cage"):
+        r.h(3, "Diagrams")
+        name = b["element"]
+        r.figure(
+            fig.beam_section(b),
+            f"{name}: section with its bars to scale (outer link drawn; the inner link legs are not)",
+            0.8,
+        )
+        r.figure(
+            fig.beam_nm(b),
+            f"{name}: N–M interaction with the ULS results along the beam. The utilisation written is N with "
+            "both moments together (5.8.9), so it is larger than either diagram shows on its own",
+        )
+        r.figure(
+            fig.beam_actions(b),
+            f"{name}: ULS design actions along the beam, the largest and smallest of every combination"
+            + ("; orange: the QP moments" if b.get("profile_qp") else "")
+            + ("; grey: the supports" if b.get("supports") else ""),
+        )
+        if not b.get("actions"):
+            r.note(f"Not shown: the N–M diagrams, and V, T and N along the beam. {AGAIN}")
     if b.get("spikes"):
         r.h(3, "Spikes removed from the Plaxis results")
         r.table(
@@ -2385,6 +2495,24 @@ def _slab(r: Report, s: dict) -> None:
     if s.get("ductility"):
         r.bullets([f"{q['where']}: {q['bars']}. {'; '.join(q['warnings'])}." for q in s["ductility"]])
     sd = s.get("strip_design")
+    r.h(3, "Diagrams")
+    if cut := fig.slab_section(s):
+        r.figure(cut[0], f"{s['element']}: one metre of the deck, {cut[1]}; red: additional bars", 0.7)
+    r.figure(
+        fig.slab_moments(s),
+        f"{s['element']}: "
+        + (
+            "design moment MEd (blue) against the capacity MRd at its N (black) at each station; bottom "
+            "bars above zero, top bars below"
+            if sd
+            else "ULS moments from the sea side back, the largest and smallest across the berth in each metre"
+        ),
+    )
+    if sd:
+        for view in ("along", "across"):
+            if bars := slab_bars(s, view):
+                axis = sd["along"] if view == "along" else ("Y" if sd["along"] == "X" else "X")
+                r.figure(bars, f"{s['element']}: bars in {axis} direction, the mesh and the additional bars")
     if sd:
         r.h(3, "Column and field strips")
         r.p(
@@ -2720,6 +2848,20 @@ def _spw(r: Report, w: dict) -> None:
                 f"Uf = {fmt_uf(g['uf'])} ({t[g['governs']].lower()})",
             ]
         )
+        r.figure(
+            fig.wall_actions(d, d["designed"].get("profile"), [z["bottom"] for z in d["zones"][:-1]]),
+            f"{w['element']}: "
+            + (
+                "ULS actions per metre down the wall as designed, the largest and smallest of every "
+                "combination in each 0.5 m (N compression +), and the utilisation"
+                if d.get("actions")
+                else "utilisation down the wall"
+            )
+            + ". Dashed: the corrosion zones. The utilisation axis stops at 2",
+            1.0 if d.get("actions") else 0.6,
+        )
+        if not d.get("actions"):
+            r.note(f"Not shown: N, M and V down the wall. {AGAIN}")
         for n in [*(w.get("notes") or []), *d["notes"]]:
             r.note(n)
     r.p("Governing straining actions (Plaxis sign, multipliers applied), for Durability:")
@@ -2809,6 +2951,21 @@ def _dwall(r: Report, w: dict) -> None:
             for z in d["zones"]
         ],
     )
+    r.h(2, "Diagrams")
+    if cut := fig.wall_section(d):
+        r.figure(cut[0], f"{w['element']}: one metre of the wall, {cut[1]}", 0.7)
+    r.figure(
+        fig.wall_nm(d),
+        f"{w['element']}: N–M interaction per metre of the zones of largest bending utilisation, with the ULS "
+        "results in each",
+    )
+    r.figure(
+        fig.wall_actions(d, d.get("profile"), [z["bottom"] for z in d["zones"][:-1]]),
+        f"{w['element']}: ULS actions per metre down the wall, the largest and smallest of every combination in "
+        "each 0.5 m (N compression +), and the N–M utilisation. Dashed: where the bars change",
+    )
+    if not d.get("actions"):
+        r.note(f"Not shown: the N–M diagrams, and N, M and V down the wall. {AGAIN}")
     st = d["steel"]
     r.bullets(
         [
@@ -2863,7 +3020,7 @@ def to_xlsx(rep: Report) -> bytes:
             from openpyxl.drawing.image import Image as XlImage
 
             pic = XlImage(io.BytesIO(b.image))
-            pic.width, pic.height = pic.width * 0.5, pic.height * 0.5
+            pic.width, pic.height = pic.width * 0.5 * b.share, pic.height * 0.5 * b.share
             ws.add_image(pic, f"A{row}")
             row += int(pic.height / 20) + 2
         elif b.kind == "bullets":
@@ -2936,7 +3093,8 @@ def to_docx(rep: Report) -> bytes:
         elif b.kind == "p":
             doc.add_paragraph(b.text)
         elif b.kind == "image":
-            doc.add_picture(io.BytesIO(b.image), width=Cm(16))
+            doc.add_picture(io.BytesIO(b.image), width=Cm(16 * b.share))
+            doc.paragraphs[-1].paragraph_format.keep_with_next = True  # its caption
         elif b.kind == "caption":
             doc.add_paragraph(b.text, style="Caption")
         elif b.kind == "bullets":
@@ -2978,7 +3136,8 @@ def to_pdf(rep: Report) -> bytes:
     from reportlab.lib.units import mm
     from reportlab.pdfbase import pdfmetrics
     from reportlab.pdfbase.ttfonts import TTFont
-    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+    from reportlab.platypus import Image as PdfImage
+    from reportlab.platypus import KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
     font, bold = _pdf_fonts(pdfmetrics, TTFont)
     ss = getSampleStyleSheet()
@@ -2990,10 +3149,11 @@ def to_pdf(rep: Report) -> bytes:
     heads = {
         "h0": ParagraphStyle("h0", parent=ss["Title"], fontName=bold, fontSize=16),
         "h1": ParagraphStyle("h1", parent=ss["Heading1"], fontName=bold, fontSize=13, spaceBefore=10),
-        "h2": ParagraphStyle("h2", parent=ss["Heading2"], fontName=bold, fontSize=11),
-        "h3": ParagraphStyle("h3", parent=ss["Heading3"], fontName=bold, fontSize=9.5),
+        "h2": ParagraphStyle("h2", parent=ss["Heading2"], fontName=bold, fontSize=11, keepWithNext=1),
+        "h3": ParagraphStyle("h3", parent=ss["Heading3"], fontName=bold, fontSize=9.5, keepWithNext=1),
     }
     esc = lambda t: str(t).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")  # noqa: E731
+    headings = [heads["h2"], heads["h3"]]
     flow = [Paragraph(esc(rep.title), heads["h0"]), Paragraph(esc(rep.subtitle), body), Spacer(1, 4 * mm)]
     width = A4[0] - 30 * mm
     for b in rep.blocks:
@@ -3005,12 +3165,22 @@ def to_pdf(rep: Report) -> bytes:
             flow.append(Paragraph(esc(b.text), note))
         elif b.kind == "image":
             from reportlab.lib.utils import ImageReader
-            from reportlab.platypus import Image as PdfImage
 
             iw, ih = ImageReader(io.BytesIO(b.image)).getSize()
-            flow.append(PdfImage(io.BytesIO(b.image), width=width, height=width * ih / iw))
+            w = width * b.share
+            picture = PdfImage(io.BytesIO(b.image), width=w, height=w * ih / iw)
+            picture.hAlign = "LEFT"
+            flow.append(picture)
         elif b.kind == "caption":
-            flow.append(Paragraph(esc(b.text), caption))
+            para = Paragraph(esc(b.text), caption)
+            under = flow and isinstance(flow[-1], PdfImage)
+            if under:
+                kept = [flow.pop(), para]
+                # A heading goes in the same block: reportlab does not keep one with a block of its own.
+                while flow and isinstance(flow[-1], Paragraph) and flow[-1].style in headings:
+                    kept.insert(0, flow.pop())
+                para = KeepTogether(kept)
+            flow.append(para)
         elif b.kind == "bullets":
             flow += [Paragraph("• " + esc(x[0]), body) for x in b.rows]
         else:
