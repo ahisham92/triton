@@ -95,6 +95,7 @@ BEAM_BARS_RULE = "beam bars: even, top as many as bottom; layers behind: same co
 PLATE_CHECK_RULE = (
     "independent check: plate axis directions, bar depths of shear and punching, layers in cracks"
 )
+JOINT_CHECK_RULE = "independent check: every pile at a joint, the largest shear shown, torsion in beam joints"
 WALL_CHECK_RULE = "independent check: horizontal bars and shared nodes counted in the result"
 BEAM_N_RULE = "beam N: the peak node's own N x the design width, as the office sheets"
 
@@ -171,6 +172,7 @@ def fingerprint(project: Project, section: Section, workbook: dict[str, Any] | N
             own.pop("spike_ratio", None)  # read only when spikes are removed
         if own.get("construction_joints"):
             own["construction_joint_rules"] = project.design.construction_joints.model_dump(mode="json")
+            own["construction_joint_check"] = JOINT_CHECK_RULE  # elements with a joint: one redesign
         if own.get("vertical_axis") == "1":
             own.pop("vertical_axis")  # the default: walls designed before it keep their hash
         if own.get("along_wall") == "shown":

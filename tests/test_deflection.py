@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import io
 import math
+from types import SimpleNamespace
 
 import numpy as np
+import pandas as pd
 import pytest
 from conftest import pile_sheet
 from fastapi.testclient import TestClient
@@ -13,8 +15,8 @@ from openpyxl import load_workbook
 from test_design import xlsx_bytes
 
 from triton import fresh
-from triton.design.deflection import between_supports, integrate, pick_combination
-from triton.project import DeflectionSettings, Project
+from triton.design.deflection import _spw, _wall_strips, between_supports, integrate, pick_combination
+from triton.project import DeflectionSettings, Project, SheetPileInput
 
 EI = 2.0e5  # kN·m²
 
@@ -321,3 +323,28 @@ def test_shapes_of_every_member_for_any_combination():
     head_qp, head_uls = qp["members"][0]["points"][-1], uls["members"][0]["points"][-1]
     assert head_uls[1] == pytest.approx(3 * head_qp[1], abs=0.02) and head_qp[1] != 0
     assert qp["deck"]["move_mm"]["across"] == pytest.approx(head_qp[1], abs=0.01)
+
+
+def test_a_corner_walls_other_leg_is_cut_in_strips():
+    """A wall along X with a leg along Y at X = 0: the leg's metres are strips of their own, not one mean."""
+    zs = np.arange(-10.0, 0.1, 0.5)
+    rows = [(x + 0.5, 0.0, z, 100.0) for x in range(1, 20) for z in zs]
+    rows += [(0.5, y + 0.5, z, 10.0 * y) for y in range(12) for z in zs]
+    f = pd.DataFrame(rows, columns=["X", "Y", "Z", "M_11"])
+    strips = _wall_strips(f, "X")
+    assert len(strips) == 19 + 12
+    leg = {k[1]: g for k, (g, _, _) in strips.items() if k[0] == 0}
+    assert leg[0].max() == 0 and leg[11].max() == pytest.approx(110)
+    assert all(k[1] is None for k in strips if k[0] > 0)
+
+
+def test_the_sheet_pile_estimate_reads_the_vertical_axis_set():
+    """Local 2 vertical: M22 bends the wall down its height, so it gives the estimate, as in the design."""
+    zs = np.arange(-10.0, 0.1, 0.5)
+    rows = [(y + 0.5, 0.0, z, 5.0, 50.0) for y in range(6) for z in zs]
+    f = pd.DataFrame(rows, columns=["X", "Y", "Z", "M_11", "M_22"])
+    sheet = {"QP": SimpleNamespace(frame=f)}
+    ei = 210e6 * 23300e-8
+    for axis, m in (("1", 5.0), ("2", 50.0)):
+        tall = _spw("SPW", SheetPileInput(vertical_axis=axis), DeflectionSettings(), sheet, [])
+        assert tall.members[0].k["M_11"] == pytest.approx(np.full(len(zs), m / ei))
