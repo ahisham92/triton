@@ -17,7 +17,7 @@ import pandas as pd
 
 from ..drawn_inputs import DrawnPile
 from ..elements import CombinationType, combination_type
-from ..forces import design_forces
+from ..forces import design_forces, up_to_top_level
 from ..importer import SheetData
 from ..materials import REINFORCEMENT_GRADES, STEEL_DENSITY, concrete
 from ..project import DesignSettings, PileInput, UserCage, pile_cover, with_project_grades
@@ -124,7 +124,8 @@ class PileLoads:
         """ULS results (or the QP ones with ``qp``) in the design sign convention.
 
         Results up to ``above`` (m) over the head level are kept at their own level: that face, inside
-        the slab or beam over the pile, is the top of the pile's design.
+        the slab or beam over the pile, is the top of the pile's design. A pile with no result there is
+        read at the head level itself (``up_to_top_level``).
         """
         parts = []
         for combo, sheet in sheets.items():
@@ -132,8 +133,7 @@ class PileLoads:
             if (ctype is CombinationType.SLS_QP) != qp:
                 continue
             f = design_forces(sheet.frame, sheet.parsed.spec, ["N", "Q_12", "Q_13", "M_2", "M_3"])
-            if head_level is not None:
-                f = f[f["Z"] <= head_level + above + 1e-9]
+            f = up_to_top_level(f, head_level, above)
             f = f.assign(combination=combo, category=ctype.value, M=np.hypot(f["M_2"], f["M_3"]))
             parts.append(f)
         if not parts:
@@ -575,7 +575,8 @@ def design_pile(
             f"Designed up to {top:g} m{into} at the results' own levels: results up to "
             f"{pile.head_level + above:g} m ({above * 100:g} cm above the pile top level "
             f"{pile.head_level:g} m) are included, higher ones are FE peaks inside the connection and are "
-            "ignored."
+            "ignored. A pile with no Plaxis point there is read at its top level, between the points below "
+            "and above."
         )
     if loads.empty:
         notes.append("No ULS results.")
