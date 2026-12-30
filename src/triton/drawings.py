@@ -114,7 +114,8 @@ def _hosts(
     data: dict[str, Any],
 ) -> list[tuple[tuple[float, float, float, float], dict[str, Any] | None, int]]:
     """Each deck and beam's outline in its own axes (x0, x1, y0, y1 mm), its part (``frame``) and the part's
-    place along the berth (0 for a straight one)."""
+    place along the berth (0 for a straight one). A corner part's outline is run on to its corner's mitre
+    where it stops just short of it (``_to_mitre``)."""
     out = []
     for b in data.get("beams") or []:
         if b.get("along") not in ("X", "Y") or b.get("start_m") is None or b.get("end_m") is None:
@@ -129,7 +130,8 @@ def _hosts(
             continue
         (x0, x1), (y0, y1) = bx["X"], bx["Y"]
         out.append(((x0 * 1000, x1 * 1000, y0 * 1000, y1 * 1000), d.get("frame"), _part_order(d)))
-    return out
+    planes = corner_planes({o: fr for _, fr, o in out if fr})
+    return [(_to_mitre(bb, fr, planes.get(o, []))[0], fr, o) for bb, fr, o in out]
 
 
 def _part_order(d: dict[str, Any]) -> int:
@@ -176,6 +178,42 @@ def corner_planes(frames: dict[int, dict[str, Any]]) -> dict[int, list[Plane]]:
         out[a].append((at, n, -1.0))
         out[b].append((at, n, 1.0))
     return out
+
+
+MITRE_REACH_MM = 1_000.0  # a corner part's box stopping within this of its corner's mitre is run on to it
+MITRE_TOL_MM = 100.0  # a pile whose centre is this near a corner's mitre stands under both parts' beams
+
+
+def _to_mitre(
+    bb: tuple[float, float, float, float], frame: dict[str, Any] | None, planes: list[Plane]
+) -> tuple[tuple[float, float, float, float], float]:
+    """A corner part's deck or beam box (x0, x1, y0, y1 mm, in its own axes) run on along its Y to the line
+    halving the turn at each of its corners (``planes``: the part's, in the plan) across its whole width,
+    where the box reaches that line somewhere across it or stops short of it by MITRE_REACH_MM at most (its
+    designed extent is measured along the part, so it stops short of the mitre at one face): cut to the
+    mitre afterwards, the two parts' outlines meet on it. And how far an end stops short of its mitre
+    beyond that (mm, 0: none), left as it is (for a note). As it is without a frame."""
+    if not frame or not planes:
+        return bb, 0.0
+    x0, x1, y0, y1 = bb
+    a = math.radians(frame["rotation_deg"])
+    c, s = math.cos(a), math.sin(a)
+    short = 0.0
+    for (px, py), (nx, ny), keep in planes:
+        cx, cy = turn_mm(frame, px, py)
+        mx, my = keep * (c * nx - s * ny), keep * (s * nx + c * ny)  # towards the kept side, in its axes
+        if abs(my) < 1e-9:
+            continue
+        ys = [cy - (x - cx) * mx / my for x in (x0, x1)]  # where the mitre crosses the box's long sides
+        if my < 0:  # the part keeps the side towards -Y: the corner is at its end
+            if y1 < max(ys) and y1 >= min(ys) - MITRE_REACH_MM:
+                y1 = max(ys)
+            short = max(short, min(ys) - y1)
+        else:  # the corner is at its start
+            if y0 > min(ys) and y0 <= max(ys) + MITRE_REACH_MM:
+                y0 = min(ys)
+            short = max(short, y0 - max(ys))
+    return (x0, x1, y0, y1), max(short, 0.0)
 
 
 def _side(p: tuple[float, float], plane: Plane) -> float:
@@ -1781,6 +1819,32 @@ def _beam_views(
         g = groups["bottom"]
         tip = max(g["bars"], key=lambda x: (x["y_mm"], -x["z_mm"]))
         v.leader((tip["y_mm"], tip["z_mm"]), (x_lab, -H / 2 - 6 * sc), g["label"])
+    # The transverse bars (designed per metre, top and bottom): a line across the beam inside the links in
+    # each layer, where the design takes them; labelled over the top bars' label and under the bottom's.
+    trans = _transverse_layers(b, groups)
+    clash = []
+    # Across to the outside of the longitudinal bars (inside the links, as the design placed the bars).
+    x_t = max(
+        (abs(x["y_mm"]) + x["diameter_mm"] / 2 for x in b["bars"]), default=W / 2 - cover - (phi or 0.0)
+    )
+    for face, t, zs in trans:
+        d_t = t["diameter_mm"]
+        for k, z in enumerate(zs):
+            v.line(bar_key(d_t), (-x_t, z), (x_t, z))
+            hit = sorted(
+                {
+                    round(x["z_mm"])
+                    for x in b["bars"]
+                    if abs(x["y_mm"]) < x_t and abs(x["z_mm"] - z) < (x["diameter_mm"] + d_t) / 2 - 0.5
+                }
+            )
+            if hit:
+                clash.append(
+                    f"{face} layer {k + 1} (z {z:+.0f}) with the longitudinal bars at z "
+                    + ", ".join(f"{h:+d}" for h in hit)
+                )
+        y_t = H / 2 + 8 * sc if face == "top" else -H / 2 - 10 * sc
+        v.leader((W / 4, zs[0]), (x_lab, y_t), _transverse_words(face, t), 1.0)
     if cover:
         v.leader((-W / 2 + cover, H / 2 - cover), (-W / 2 + 4 * sc, H / 2 + 4 * sc), f"COVER {_mm(cover)}")
     v.dim((-W / 2, -H / 2), (W / 2, -H / 2), -6 * sc)
@@ -1804,6 +1868,14 @@ def _beam_views(
     ]
     if tr:
         v.caption.append("Transverse bars: " + ", ".join(tr))
+    if clash:
+        v.caption.append(
+            "Transverse bars where the design places them (inside the face's first layer) cross other bars,"
+            " to be checked: " + "; ".join(clash)
+        )
+    overlaps = _bar_overlaps(b["bars"])
+    if overlaps:
+        v.caption.append("Bars that overlap in the cage as designed, to be checked: " + "; ".join(overlaps))
     along = b.get("along") or ""
     v.caption.append(
         f"In {along} direction from {along} = {_f(b.get('start_m'))} to {_f(b.get('end_m'))} m"
@@ -1900,6 +1972,9 @@ LINK_STRETCH_MM = 2_000.0  # the links drawn at each end of a beam elevation (th
 LAYOUT_SMALL_MM = 25_000.0  # a plan within this each way is drawn at 1:100, else 1:200
 CHAR_W = 0.8  # text width per character, x its height, as box() counts it (the real fonts are narrower)
 GRID_TOL_MM = 300.0  # the piles within this of the first pile of a row are on its grid line
+GRID_STEP_MM = (
+    10.0  # a turned corner part's grid lines go on from its first by whole steps (the setting-out's)
+)
 BUBBLE_MM = 7.0  # a grid bubble across, on paper
 PAST_END_MM = 5_000.0  # piles in line with a beam this far past its ends are named on its elevation
 MATCH_CLEAR_MM = 1_500.0  # a beam elevation's match line stays this far from a pile's centre where it can
@@ -2017,6 +2092,54 @@ def _circle_box(c: list[float], r: float) -> tuple[float, float, float, float]:
 def _overlap(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
     """The area two boxes (x0, y0, x1, y1) share; 0 when they are apart."""
     return max(0.0, min(a[2], b[2]) - max(a[0], b[0])) * max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+
+
+def _turned_box(t: dict[str, Any]) -> tuple[float, float, float, float]:
+    """x0, y0, x1, y1 round a text at any angle (its length as box() counts it)."""
+    a = math.radians(t.get("rot", 0.0))
+    w, h = CHAR_W * t["h"] * len(t["text"]), t["h"]
+    (x, y), ca, sa = t["at"], math.cos(a), math.sin(a)
+    cs = [(x + i * w * ca - j * h * sa, y + i * w * sa + j * h * ca) for i in (0, 1) for j in (0, 1)]
+    return (min(c[0] for c in cs), min(c[1] for c in cs), max(c[0] for c in cs), max(c[1] for c in cs))
+
+
+def _edges(items: list[dict[str, Any]], layers: Collection[str]) -> list[tuple[list[float], list[float]]]:
+    """The straight lines (ends a, b) of the items on these layers, inside dimensions and families too."""
+    out: list[tuple[list[float], list[float]]] = []
+    for it in items:
+        if "fallback" in it:
+            out += _edges(it["fallback"], layers)
+        elif it["layer"] in layers and it["type"] == "line":
+            out.append((it["a"], it["b"]))
+        elif it["layer"] in layers and it["type"] == "rect":
+            (x0, y0), (x1, y1) = it["a"], it["b"]
+            cs = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+            out += [(cs[k], cs[(k + 1) % 4]) for k in range(4)]
+    return out
+
+
+def _length_in(a: list[float], b: list[float], bb: tuple[float, float, float, float]) -> float:
+    """How much of the line from a to b runs inside the box (x0, y0, x1, y1)."""
+    if (
+        max(a[0], b[0]) <= bb[0]
+        or min(a[0], b[0]) >= bb[2]
+        or max(a[1], b[1]) <= bb[1]
+        or min(a[1], b[1]) >= bb[3]
+    ):
+        return 0.0
+    t0, t1 = 0.0, 1.0
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    for p, q in ((-dx, a[0] - bb[0]), (dx, bb[2] - a[0]), (-dy, a[1] - bb[1]), (dy, bb[3] - a[1])):
+        if abs(p) < 1e-12:
+            if q < 0:
+                return 0.0
+            continue
+        t = q / p
+        if p < 0:
+            t0 = max(t0, t)
+        else:
+            t1 = min(t1, t)
+    return max(0.0, t1 - t0) * math.hypot(dx, dy)
 
 
 def _wrap(words: str, chars: int) -> list[str]:
@@ -2264,14 +2387,20 @@ def _links_words(links: dict[str, Any]) -> str:
 def _beam_groups(b: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """The beam's longitudinal bars by face, as the office names them: per group ("top", "bottom",
     "sides") the bars, their layers ((z from mid-depth, bar size), top down) and the label ("24ø20 (TOP)",
-    "48ø25 (BOTTOM, 2 LAYERS)", "2 x 11ø32 (SIDES)")."""
+    "48ø25 (BOTTOM, 2 LAYERS)", "2 x 11ø32 (SIDES)"). By the face the design gives each bar (an
+    additional layer is its face's however far in it sits); an older bar file without: by z, the bars
+    within 100 mm of the outermost top or bottom."""
     bars = b.get("bars") or []
     if not bars:
         return {}
     zt, zb = max(x["z_mm"] for x in bars), min(x["z_mm"] for x in bars)
     groups: dict[str, list[dict[str, Any]]] = {"top": [], "bottom": [], "sides": []}
+    by_face = all(x.get("face") in ("top", "bottom", "side") for x in bars)
     for bar in bars:
         z = bar["z_mm"]
+        if by_face:
+            groups["sides" if bar["face"] == "side" else bar["face"]].append(bar)
+            continue
         groups["top" if z > zt - 100 else "bottom" if z < zb + 100 else "sides"].append(bar)
 
     def count(bs: list[dict[str, Any]]) -> str:
@@ -2296,6 +2425,64 @@ def _beam_groups(b: dict[str, Any]) -> dict[str, dict[str, Any]]:
         else:
             label = f"{count(bs)} ({g.upper()}" + (f", {n} LAYERS)" if n > 1 else ")")
         out[g] = {"bars": bs, "label": label, "layers": sorted(layers.items(), reverse=True)}
+    return out
+
+
+def _transverse_layers(
+    b: dict[str, Any], groups: dict[str, dict[str, Any]]
+) -> list[tuple[str, dict[str, Any], list[float]]]:
+    """The beam's transverse bars, top and bottom: (the face, its bars as the export gives them, the z of
+    each layer from mid-depth (mm), outermost first), where beams.transverse_design takes them: inside the
+    face's first layer of longitudinal bars (as deep as the larger of the top and bottom bars), a further
+    layer max(25 mm, ø) clear inside the one before. The face's bars set where its first layer starts (the
+    cover and the link the design placed them with), else the cover and the links."""
+    H, cover = b["depth_mm"], b.get("cover_mm") or 0.0
+    link = (b.get("links") or {}).get("diameter_mm") or 0.0
+    long_phi = max(
+        [x["diameter_mm"] for g in ("top", "bottom") for x in (groups.get(g) or {}).get("bars") or []]
+        or [0.0]
+    )
+    out = []
+    for face, t in (b.get("transverse") or {}).items():
+        d = t.get("diameter_mm")
+        if face not in ("top", "bottom") or not d:
+            continue
+        up = 1.0 if face == "top" else -1.0
+        own = (groups.get(face) or {}).get("bars") or []
+        inner = max((up * x["z_mm"] + x["diameter_mm"] / 2 for x in own), default=H / 2 - cover - link)
+        first = inner - long_phi - d / 2
+        out.append(
+            (face, t, [up * (first - k * (d + max(25.0, d))) for k in range(int(t.get("layers") or 1))])
+        )
+    return out
+
+
+def _transverse_words(face: str, t: dict[str, Any]) -> str:
+    """A label for the transverse bars of a face: "ø25 @100 TRANSVERSE (TOP, 2 LAYERS)"."""
+    n = int(t.get("layers") or 1)
+    return f"ø{_mm(t['diameter_mm'])} @{_mm(t.get('spacing_mm') or 0)} TRANSVERSE ({face.upper()}" + (
+        f", {n} LAYERS)" if n > 1 else ")"
+    )
+
+
+def _bar_overlaps(bars: list[dict[str, Any]]) -> list[str]:
+    """The beam's longitudinal bars that overlap in its section (closer, centre to centre, than half their
+    sizes together): "ø25 (y ±2126, z -736) and ø20 (y ±2128, z -750)", a pair and its mirror image across
+    the beam's centre line as one."""
+    found: dict[tuple[tuple[float, int, int], ...], set[int]] = {}
+    for i, a in enumerate(bars):
+        for c in bars[i + 1 :]:
+            gap = math.dist((a["y_mm"], a["z_mm"]), (c["y_mm"], c["z_mm"]))
+            if gap < (a["diameter_mm"] + c["diameter_mm"]) / 2 - 0.5:
+                pair = sorted(
+                    [(x["diameter_mm"], abs(round(x["y_mm"])), round(x["z_mm"])) for x in (a, c)],
+                    key=lambda k: (-k[2], k[1], k[0]),
+                )
+                found.setdefault(tuple(pair), set()).add(1 if a["y_mm"] + c["y_mm"] >= 0 else -1)
+    out = []
+    for pair, signs in found.items():
+        pm = "±" if len(signs) > 1 else ("+" if 1 in signs else "-")
+        out.append(" and ".join(f"ø{_mm(d)} (y {pm + str(y) if y else 0}, z {z:+d})" for d, y, z in pair))
     return out
 
 
@@ -2339,10 +2526,20 @@ Under = list[tuple[float, dict[str, Any], int]]
 def _piles_under(b: dict[str, Any], piles: list[dict[str, Any]]) -> tuple[Under, Under]:
     """The piles (and king piles) the beam sits on: (mm along the beam from its start, the pile type, its
     place in ``positions``), in order along the beam; and those in line with it past its ends (up to
-    PAST_END_MM), which it does not reach."""
+    PAST_END_MM), which it does not reach. A corner part's beam (``mitres``: its corner planes in the plan,
+    from_cages; the piles in its own axes) runs on to its corner's mitre as the layout plan draws it: a
+    pile there is under it (one on the mitre, within MITRE_TOL_MM, under both parts' beams), and one past
+    the mitre is the next part's, under that part's beam, not this one's to check."""
     along = b.get("along")
     s0, s1 = sorted((b["start_m"], b["end_m"]))
     c, w = (b.get("centre_m") or 0.0), (b.get("width_mm") or 0.0) / 1000
+    cuts, fr = b.get("mitres") or [], b.get("frame")
+    r0, r1 = s0, s1
+    if cuts and fr:
+        lo, hi = (c - w / 2) * 1000, (c + w / 2) * 1000
+        bb = (lo, hi, s0 * 1000, s1 * 1000) if along == "Y" else (s0 * 1000, s1 * 1000, lo, hi)
+        bb = _to_mitre(bb, fr, cuts)[0]
+        r0, r1 = (bb[2] / 1000, bb[3] / 1000) if along == "Y" else (bb[0] / 1000, bb[1] / 1000)
     under: Under = []
     past: Under = []
     for p in piles:
@@ -2350,7 +2547,11 @@ def _piles_under(b: dict[str, Any], piles: list[dict[str, Any]]) -> tuple[Under,
             lat, s = (q["x"], q["y"]) if along == "Y" else (q["y"], q["x"])
             if abs(lat - c) >= w / 2 - 1e-6:  # its centre not under the beam's width
                 continue
-            if s0 - 1e-6 <= s <= s1 + 1e-6:
+            if cuts and fr:
+                at = turn_mm(fr, q["x"] * 1000, q["y"] * 1000, back=True)
+                if any(_side(at, pl) / math.hypot(*pl[1]) < -MITRE_TOL_MM for pl in cuts):
+                    continue  # past the corner: the next part's
+            if r0 - 1e-6 <= s <= r1 + 1e-6:
                 under.append(((s - s0) * 1000, p, i))
             elif s0 - PAST_END_MM / 1000 < s < s1 + PAST_END_MM / 1000:
                 past.append(((s - s0) * 1000, p, i))
@@ -2492,9 +2693,14 @@ def _elevation_parts(
         # hidden, up to its head) or to its head where that is below the soffit (the gap dimensioned and
         # the head's level marked on the first of them), and its mark under it.
         gap_shown = False
-        for u, p, i in under:
-            if not pa - 1.0 <= u <= pb + 1.0:
-                continue
+        # (a corner part's beam: a pile on its mitre, past its designed end, drawn where it stands)
+        drawn = [
+            (u, p, i)
+            for u, p, i in under
+            if pa - 1.0 <= u <= pb + 1.0 or (k == 0 and u < pa) or (k == n - 1 and u > pb)
+        ]
+        gap_at = _gap_spot(v, drawn, head_z, H, below, (pa, pb, length), cut, top is not None)
+        for u, p, i in drawn:
             r = p["diameter_mm"] / 2
             zh = head_z(p)
             zt = min(zh, -H / 2)
@@ -2505,9 +2711,10 @@ def _elevation_parts(
                 v.line("concrete", q0, q1)
             if zh < -H / 2 - 1.0:
                 v.line("concrete", (u - r, zh), (u + r, zh))
-                if not gap_shown:
-                    v.dim((u - r, -H / 2), (u - r, zh), -3 * s)
-                    _level_tag(v, (u + r + 2 * s, zh), f"{p['head_level_m']:+.2f}", "PILE HEAD (CHECK GAP)")
+                if not gap_shown and gap_at is not None and abs(u - gap_at[0]) < 1e-6:
+                    _, side, x_tag, t_side = gap_at  # side 1: the gap's dimension left of the stub
+                    v.dim((u - side * r, -H / 2), (u - side * r, zh), -3 * s * side)
+                    _level_tag(v, (x_tag, zh), f"{p['head_level_m']:+.2f}", "PILE HEAD (CHECK GAP)", t_side)
                     gap_shown = True
             elif zh > -H / 2 + 1.0:
                 v.line("hidden", (u - r, -H / 2), (u - r, zh))
@@ -2517,6 +2724,8 @@ def _elevation_parts(
         # The distances along the beam: the ends (or match lines) and the piles, under the marks.
         ys = below - 9 * s
         pts = [pa] + [u for u, _, _ in under if pa + 1.0 < u < pb - 1.0] + [pb]
+        pts = [u for u, _, _ in under if k == 0 and u < pa - 50.0] + pts
+        pts += [u for u, _, _ in under if k == n - 1 and u > pb + 50.0]
         for q0, q1 in zip(pts[:-1], pts[1:], strict=True) if len(pts) > 2 else []:
             v.dim((q0, ys + 3 * s), (q1, ys + 3 * s), -3 * s)  # an offset: a real Revit dimension
         v.dim(
@@ -2618,6 +2827,16 @@ def _elevation_parts(
                     for p, g in low_heads
                 )
             )
+        beyond = [(u, p, i) for u, p, i in under if u < -1.0 or u > length + 1.0]
+        if beyond:
+            v.caption.append(
+                "On the corner's mitre past the beam's designed end (its end mitred on the pile layout plan),"
+                " drawn where they stand: "
+                + ", ".join(
+                    f"{marks[(p['element'], p.get('part', 'pile'), i)]} ({along} {s0 + u / 1000:+.2f})"
+                    for u, p, i in beyond
+                )
+            )
         if past:
             v.caption.append(
                 "In line past the beam's ends, not drawn (pile layout plan, to be checked): "
@@ -2631,6 +2850,63 @@ def _elevation_parts(
                 v.caption.append(f"Construction joint, {j['where']}: {words}")
         out.append(v)
     return out
+
+
+def _gap_spot(
+    v: View,
+    drawn: Under,
+    head_z: Callable[[dict[str, Any]], float],
+    H: float,
+    below: float,
+    ends: tuple[float, float, float],
+    cut: float,
+    levels: bool,
+) -> tuple[float, int, float, int] | None:
+    """Where a beam elevation's part dimensions the gap under the soffit to a pile head below it and marks
+    the head's level: the pile (mm along the beam), the side of its stub the dimension goes (1: left, -1:
+    right), and where the level mark goes (``_level_tag``'s point and side). The first of those piles (in
+    order) and way round (the dimension and the level each side of the stub, else both on one side, the
+    level past the dimension's words) whose words keep clear of the other stubs, the section mark A, the
+    match lines, the bars' labels left of the part and the levels right of it; where none can, the first
+    pile with the dimension left and the level right. None: no head below the soffit."""
+    s = v.scale
+    pa, pb, length = ends
+    low = [(u, p) for u, p, _ in drawn if head_z(p) < -H / 2 - 1.0]
+    if not low:
+        return None
+    big = 1e12
+    blocks = [(u - p["diameter_mm"] / 2, below - s, u + p["diameter_mm"] / 2, -H / 2) for u, p, _ in drawn]
+    if pa <= cut <= pb:
+        blocks.append((cut - 0.5 * s, -H / 2 - 9 * s, cut + 9 * s, -H / 2 - 1.5 * s))
+    blocks.append((-big, -H / 2 - 3 * s, pa - 1.0 * s, big))
+    if levels:
+        blocks.append((pb + 4 * s, -H / 2 - 3 * s, big, -H / 2 + 3 * s))
+    blocks += [
+        (x - 0.5 * s, -big, x + 0.5 * s, big) for x in (pa, pb) if 1.0 < x < length - 1.0
+    ]  # match lines
+    for u, p in low:
+        r, zh = p["diameter_mm"] / 2, head_z(p)
+        tag = max(_tw(v, f"{p['head_level_m']:+.2f}", 0.9), _tw(v, "PILE HEAD (CHECK GAP)", 0.7))
+        gap = 0.8 * s + _tw(v, _mm(-H / 2 - zh), 0.9)
+        others = [b for b in blocks if not (abs(b[0] - (u - r)) < 1e-6 and abs(b[2] - (u + r)) < 1e-6)]
+        for d_side, t_side in ((1, 1), (-1, -1), (-1, 1), (1, -1)):  # 1: the dimension left, the level right
+            x_dim = u - d_side * (r + 3 * s)
+            dim = (x_dim - gap, zh, u - r, -H / 2) if d_side > 0 else (u + r, zh, x_dim + gap, -H / 2)
+            # The level right of the stub (or left), past the dimension's words where they are that side.
+            x_tag = (
+                u + t_side * (r + 2 * s)
+                if d_side == t_side
+                else (dim[2] + 2 * s if t_side > 0 else dim[0] - 2 * s)
+            )
+            box = (
+                (x_tag - 1.5 * s, zh - 2.6 * s, x_tag + 2.5 * s + tag, zh + 2.85 * s)
+                if t_side > 0
+                else (x_tag - 2.5 * s - tag, zh - 2.6 * s, x_tag + 1.5 * s, zh + 2.85 * s)
+            )
+            if not any(_hit(dim, b) or _hit(box, b) for b in others):
+                return u, d_side, x_tag, t_side
+    u, p = low[0]
+    return u, 1, u + p["diameter_mm"] / 2 + 2 * s, 1
 
 
 def _first_link_after(u: float, links: dict[str, Any]) -> float:
@@ -2692,6 +2968,11 @@ def _part_grids(
         rows = sorted(_grid_lines([xy[0] for xy, _ in members], tight_mm), reverse=True)
         bearing = [xy for xy, p in members if p.get("part") != "infill"] or [xy for xy, _ in members]
         cols = _grid_lines([xy[1] for xy in bearing], tight_mm)
+        # A part turned other than by quarter turns has the plan's setting-out (to 10 mm) turned into its
+        # axes with millimetres of noise: its lines go to whole GRID_STEP_MM apart.
+        turned = abs(math.remainder((fr or {}).get("rotation_deg", 0.0), 90.0)) > 1e-6
+        if turned:
+            rows, cols = _snap_lines(rows), _snap_lines(cols)
         start = order == first
         y_b = hy0 - 16.5 * s if start else hy1 + 16.5 * s  # the rows' bubbles, away from the corner
         ys = [xy[1] for xy, _ in members]
@@ -2709,12 +2990,16 @@ def _part_grids(
             numbers += 1
             _bubble(v, g(x_b - r_b, y), str(numbers))
         y_d = hy0 - 6 * s if start else hy1 + 6 * s
+        # The spacings' words along their lines, on the side of the bubbles (level words beside a turned or
+        # upright line run into the next chain).
+        away_r = (g(0.0, sgn * 1000.0)[0] - g(0.0, 0.0)[0], g(0.0, sgn * 1000.0)[1] - g(0.0, 0.0)[1])
+        away_c = (g(-1000.0, 0.0)[0] - g(0.0, 0.0)[0], g(-1000.0, 0.0)[1] - g(0.0, 0.0)[1])
         for a, b in zip(rows[:-1], rows[1:], strict=True):
-            v.dim(g(a, y_d), g(b, y_d), 0.0)
+            _dim_along(v, g(a, y_d), g(b, y_d), away_r)
         for a, b in zip(cols[:-1], cols[1:], strict=True):
-            v.dim(g(hx0 - 6 * s, a), g(hx0 - 6 * s, b), 0.0)
+            _dim_along(v, g(hx0 - 6 * s, a), g(hx0 - 6 * s, b), away_c)
         if len(cols) > 2:
-            v.dim(g(hx0 - 11 * s, cols[0]), g(hx0 - 11 * s, cols[-1]), 0.0)
+            _dim_along(v, g(hx0 - 11 * s, cols[0]), g(hx0 - 11 * s, cols[-1]), away_c)
         # The sea beyond the part's front, by the middle of its front (the outline furthest to sea).
         front = max(hb, key=lambda b: b[1])
         _ctext(v, g(hx1 + 8 * s, (front[2] + front[3]) / 2), "SEA", 1.4, _sheet_angle(fr))
@@ -2725,8 +3010,86 @@ def _part_grids(
         if cols:
             got.append(f"lines {c_first + 1}" + (f" to {numbers}" if len(cols) > 1 else ""))
         if got:
-            words.append(f"{' and '.join(got)} in {name.upper()}".upper())
+            words.append(
+                f"{' and '.join(got)} in {name.upper()}".upper()
+                + (f" (SPACINGS TO {GRID_STEP_MM:.0f} mm, THE SETTING-OUT TABLE GOVERNS)" if turned else "")
+            )
     return words
+
+
+def _snap_lines(vals: list[float]) -> list[float]:
+    """Grid lines (mm) each to the nearest of one set of lines GRID_STEP_MM apart, the set placed where
+    the lines sit on the whole (the circular mean of their remainders): their spacings come out whole
+    steps, the lines no more than half a step from where they were."""
+    if not vals:
+        return vals
+    k = 2 * math.pi / GRID_STEP_MM
+    o = math.atan2(sum(math.sin(k * x) for x in vals), sum(math.cos(k * x) for x in vals)) / k
+    return [o + round((x - o) / GRID_STEP_MM) * GRID_STEP_MM for x in vals]
+
+
+def _dim_along(v: View, a: tuple[float, float], b: tuple[float, float], out: tuple[float, float]) -> None:
+    """A dimension from a to b (its line on a-b) with its words along the line, reading left to right or
+    upward, on the side of it towards ``out`` (a direction on the view): View.dim writes them level, which
+    beside a turned or upright line runs into the next chain of a corner part's grid."""
+    v.dim(a, b, 0.0)
+    if not v.items or v.items[-1]["type"] != "dim":
+        return
+    it = v.items[-1]
+    t = next((x for x in it["fallback"] if x["type"] == "text"), None)
+    length = math.dist(a, b)
+    if t is None or length < 1.0:
+        return
+    ux, uy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
+    ang = math.degrees(math.atan2(uy, ux))
+    ang = ang + 180.0 if ang <= -90.0 else ang - 180.0 if ang > 90.0 else ang
+    ca, sa = math.cos(math.radians(ang)), math.sin(math.radians(ang))
+    nx, ny = (-uy, ux) if -uy * out[0] + ux * out[1] >= 0 else (uy, -ux)
+    h = t["h"]
+    w = 0.65 * h * len(t["text"])  # as _ctext centres a text
+    off = 0.6 * v.scale + h / 2
+    cx, cy = (a[0] + b[0]) / 2 + nx * off, (a[1] + b[1]) / 2 + ny * off
+    t["at"] = _pt((cx - ca * w / 2 + sa * h / 2, cy - sa * w / 2 - ca * h / 2))
+    if abs(ang) > 1e-6:
+        t["rot"] = round(ang, 3)
+    else:
+        t.pop("rot", None)
+
+
+def _part_axes(v: View, at: tuple[float, float], frame: dict[str, Any]) -> float:
+    """A corner part's own axes on its berth's layout plan, its top left at ``at``: an arrow each along the
+    part's Y (along the berth) and X (to the sea) as they run on the sheet, their words beyond the tips and
+    "PART n AXES" over them. Returns its right edge."""
+    s = v.scale
+    h = TEXT_MM * s
+    a = math.radians(frame["rotation_deg"])
+    # plan_pt of the part's Y, (sin, cos) in the plan, and of its X, (cos, -sin).
+    dirs = [
+        ((math.cos(a), -math.sin(a)), "Y (ALONG THE BERTH)"),
+        ((-math.sin(a), -math.cos(a)), "X (TO THE SEA)"),
+    ]
+    for length in (12 * s, 18 * s, 24 * s):  # longer arrows where the words would meet
+        boxes = []
+        for (ux, uy), words in dirs:
+            # The words off the tip the way the arrow points: after it, before it or centred on it, each way.
+            tw = 0.65 * h * len(words)  # as _ctext centres a text
+            tx, ty, g = ux * length, uy * length, 1.5 * s
+            x0 = tx + g if ux > 0.38 else tx - g - tw if ux < -0.38 else tx - tw / 2
+            y0 = ty + g if uy > 0.38 else ty - g - h if uy < -0.38 else ty - h / 2
+            boxes.append((x0, y0, x0 + tw, y0 + h))
+        if not _hit(boxes[0], boxes[1], s):
+            break
+    head = f"{frame.get('part') or 'part'} axes".upper()
+    tips = [(ux * length, uy * length) for (ux, uy), _ in dirs]
+    x0 = min([0.0] + [b[0] for b in boxes] + [t[0] for t in tips])
+    x1 = max([x0 + _tw(v, head)] + [b[2] for b in boxes] + [t[0] for t in tips])
+    y1 = max([0.0] + [b[3] for b in boxes] + [t[1] for t in tips])
+    ox, oy = at[0] - x0, at[1] - y1 - 1.5 * s - h
+    v.text((ox + x0, oy + y1 + 1.5 * s), head)
+    for (tx, ty), b, (_, words) in zip(tips, boxes, dirs, strict=True):
+        _arrow(v, (ox, oy), (ox + tx, oy + ty))
+        v.text((ox + b[0], oy + b[1]), words)
+    return ox + x1
 
 
 def _name_along(
@@ -2789,11 +3152,12 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
     if not piles or not (slabs or beams or any(p.get("part") != "infill" for p in piles)):
         return []
 
-    def beam_box(b: dict[str, Any]) -> tuple[float, float, float, float]:
-        """x0, x1, y0, y1 (model mm; a corner part's in its own axes)."""
+    def beam_box(b: dict[str, Any], run_on: bool = True) -> tuple[float, float, float, float]:
+        """x0, x1, y0, y1 (model mm; a corner part's in its own axes, run on to its corner's mitre)."""
         c, w = (b.get("centre_m") or 0.0) * 1000, b.get("width_mm") or 0.0
         s0, s1 = sorted((b["start_m"] * 1000, b["end_m"] * 1000))
-        return (c - w / 2, c + w / 2, s0, s1) if b["along"] == "Y" else (s0, s1, c - w / 2, c + w / 2)
+        bb = (c - w / 2, c + w / 2, s0, s1) if b["along"] == "Y" else (s0, s1, c - w / 2, c + w / 2)
+        return _to_mitre(bb, b.get("frame"), planes.get(_part_order(b), []))[0] if run_on else bb
 
     # Each deck and beam in its own axes with its part (a corner berth's parts are turned): beams first.
     hosts = _hosts({"beams": beams, "slabs": slabs})
@@ -2870,6 +3234,7 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
         along_y = [beam_box(b) for b in beams if b["along"] == "Y" and _part_name(b) == _part_name(d)]
         (x0, x1), (y0, y1) = d["box_m"]["X"], d["box_m"]["Y"]
         x0, x1, y0, y1 = x0 * 1000, x1 * 1000, y0 * 1000, y1 * 1000
+        (x0, x1, y0, y1), _ = _to_mitre((x0, x1, y0, y1), fr, planes.get(_part_order(d), []))
         for x in (x0, x1):
             on = sorted((bb[2], bb[3]) for bb in along_y if bb[0] - 500 <= x <= bb[1] + 500)
             free, at = [], y0
@@ -2987,6 +3352,22 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
     # Where a mark may go round its pile (bottom left of the text, its angle), the first clear of the
     # marks already placed and the piles taken (upright first in a tight row).
     taken = _taken(v.items)
+    # ... and clear of the dimensions' words and of the outlines' and dimensions' lines where it can be.
+    taken += [
+        _turned_box(t) for it in v.items if it["type"] == "dim" for t in it["fallback"] if t["type"] == "text"
+    ]
+    edges = _edges(v.items, ("concrete", "dims"))
+    rings = [(pt(q["x"] * 1000, q["y"] * 1000), p["diameter_mm"] / 2) for p in piles for q in p["positions"]]
+
+    def nearer_other(bb: tuple[float, float, float, float], own: tuple[float, float], r: float) -> bool:
+        """Whether a mark's box comes nearer another pile than its own (and would read as that one's)."""
+
+        def gap(c: tuple[float, float], rc: float) -> float:
+            dx, dy = max(bb[0] - c[0], 0.0, c[0] - bb[2]), max(bb[1] - c[1], 0.0, c[1] - bb[3])
+            return math.hypot(dx, dy) - rc
+
+        mine = gap(own, r)
+        return any(gap(c, rc) < mine - 1.0 for c, rc in rings if math.dist(c, own) > 1.0)
 
     def spots(cx: float, cy: float, r: float, w: float, tight: bool) -> list[tuple[float, float, float]]:
         right, left = cx + 0.8 * r + 0.5 * s, cx - 0.8 * r - 0.5 * s - w
@@ -3022,7 +3403,10 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
             for k, (tx, ty, rot) in enumerate(spots(cx, cy, r, mw, tight < 0.75 * r + w + 2 * s)):
                 bb = (tx - h, ty, tx, ty + mw) if rot else (tx, ty, tx + mw, ty + h)
                 own = _circle_box(_pt((cx, cy)), round(r, 1))  # as its circle item has it
-                cost = sum(_overlap(bb, o) for o in taken if o != own)
+                cost = 4 * sum(_overlap(bb, o) for o in taken if o != own)  # words on words: the worst
+                cost += h * sum(_length_in(e0, e1, bb) for e0, e1 in edges)
+                if nearer_other(bb, (cx, cy), r):
+                    cost += 2 * (bb[2] - bb[0]) * (bb[3] - bb[1])
                 if best is None or (cost > 0, cost, k) < best[0]:
                     best = ((cost > 0, cost, k), (tx, ty), rot, bb)
                 if cost == 0:
@@ -3039,8 +3423,15 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
     o = (x_left, low - 8 * s)
     _arrow(v, o, (o[0] + 12 * s, o[1]))
     _arrow(v, o, (o[0], o[1] - 12 * s))
-    v.text((o[0] + 14 * s, o[1] - h / 2), "Y (ALONG THE BERTH)")
-    v.text((o[0] + 2 * s, o[1] - 12 * s - h), "X (TO THE SEA)")
+    # A corner berth's parts run their own ways: the model's axes plain, and beside them each part's own
+    # (its Y along the berth, its X to the sea), as its deck and beam drawings take them.
+    v.text((o[0] + 14 * s, o[1] - h / 2), "Y (ALONG THE BERTH)" if not framed else "Y")
+    v.text((o[0] + 2 * s, o[1] - 12 * s - h), "X (TO THE SEA)" if not framed else "X")
+    if framed:
+        v.text((o[0], o[1] + 2 * s), "MODEL AXES")
+        x_key = o[0] + max(14 * s + _tw(v, "Y"), _tw(v, "MODEL AXES")) + 12 * s
+        for _, fr in sorted({k: fr for _, fr, k in hosts if fr}.items()):
+            x_key = _part_axes(v, (x_key, o[1] + 2 * s + h), fr) + 12 * s
     if not framed:  # a corner berth's sea is written beyond each part's front, with its grid
         _ctext(v, ((left + right) / 2, low - 6 * s), "SEA", 1.4)
     # A beam across the quay: its name up its side, where it is clear of the marks and piles (between the
@@ -3146,7 +3537,7 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
         " THE GRID BUBBLES. LEVELS IN m."
         if not framed
         else "SETTING-OUT COORDINATES (m) IN THE MODEL'S AXES (X AND Y AS SHOWN), AS IN THE SETTING-OUT"
-        " TABLE. LEVELS IN m."
+        " TABLE. LEVELS IN m. EACH PART'S DECK AND BEAM DRAWINGS ARE IN THAT PART'S OWN AXES, AS IN THE KEY."
     ]
     if data.get("plate_level") in ("top", "mid"):
         notes.append(
@@ -3157,6 +3548,18 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
     if grid_words:
         notes.append(
             "THE GRID OF EACH PART OF THE CORNER IS SQUARE TO THAT PART: " + "; ".join(grid_words) + "."
+        )
+    # A corner part's deck or beam that stops well short of its corner's mitre (not run on to it).
+    short = [
+        (e["element"], _to_mitre(bb, e.get("frame"), planes.get(_part_order(e), []))[1])
+        for e, bb in [(b, beam_box(b, False)) for b in beams]
+        + [(d, tuple(v * 1000 for v in (*d["box_m"]["X"], *d["box_m"]["Y"]))) for d in slabs]
+    ]
+    if any(g > 0 for _, g in short):
+        notes.append(
+            "DRAWN AS DESIGNED, STOPPING SHORT OF THE LINE HALVING THE TURN AT THE CORNER (TO BE CHECKED): "
+            + ", ".join(f"{e.upper()} BY {g / 1000:.2f} m" for e, g in short if g > 0)
+            + "."
         )
     heads = _heads_below(piles)
     if heads:
@@ -5345,6 +5748,10 @@ def from_cages(
     these elements (one name or several; empty: all). ``extra``: finished views to add (the bollards)."""
     data = with_marks(without_twins(data))
     views: list[View] = _layout_view(data, settings)
+    # A corner part's beams stop at its corner's mitre (the piles on it under both parts' beams).
+    planes = corner_planes(
+        {_part_order(e): e["frame"] for e in data["beams"] + data["slabs"] if e.get("frame")}
+    )
     for p in data["piles"]:
         views += _flagged(_pile_views(p, settings), p)
         # a combi wall's king pile, after its infill's sheet (none for a pile)
@@ -5354,7 +5761,8 @@ def from_cages(
     for b in data["beams"]:
         # A corner part's beam (and deck) in its own axes, with the piles turned into them.
         local = piles_in(data["piles"], b.get("frame"))
-        own = _flagged(_beam_elevation_views(b, local, settings) + _beam_views(b, settings, local), b)
+        cut = {**b, "mitres": planes[_part_order(b)]} if b.get("frame") and planes.get(_part_order(b)) else b
+        own = _flagged(_beam_elevation_views(cut, local, settings) + _beam_views(b, settings, local), b)
         if b.get("frame"):
             for v in own:
                 v.caption.append(_frame_words(b["frame"]))
