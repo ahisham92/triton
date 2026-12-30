@@ -12,7 +12,16 @@ from pathlib import Path
 
 import pytest
 
-from triton.drawings import _bar_sets, from_cages, plan_pt, text_overlaps
+from triton.drawings import (
+    FAMILY_WORDS,
+    TEXT_MM,
+    _bar_sets,
+    from_cages,
+    layer_names,
+    plan_pt,
+    text_boxes,
+    text_overlaps,
+)
 from triton.project import DrawingSettings
 
 SAMPLE = json.loads((Path(__file__).parent / "data" / "sample_cages.json").read_text("utf-8"))
@@ -208,14 +217,29 @@ def test_the_family_follows_the_bars_direction_on_the_sheet():
 def test_zones_of_a_strip_with_the_same_bars_are_one_longer_bar():
     v = view(draw(), "Deck - bottom plan M11")
     middle = [f for f in families(v) if f["at"][0] == pytest.approx(0.0, abs=1200)]  # column strip on Y 0
-    l1 = [params(f) for f in middle if params(f)["Top No."]["n"] == 2 and params(f)["Diameter"]["mm"] == 25]
-    (p,) = l1  # rows X -12..-8 and -8..-4 merged
+    l1 = [f for f in middle if params(f)["Top No."]["n"] == 2 and params(f)["Diameter"]["mm"] == 25]
+    (f1,) = l1  # rows X -12..-8 and -8..-4 merged
+    p = params(f1)
     assert p["L"]["mm"] == math.ceil((8000 + 2 * 45 * 25) / 100) * 100
     assert p["Distribution"]["mm"] == pytest.approx(2200)
     assert "C.S." in p["Comments"]["text"]
-    # Its other layers (only in X -8..-4) and the other bars (X -4..0) stay their own sets.
-    others = sorted((params(f)["Top No."]["n"], params(f)["L"]["mm"]) for f in middle if params(f) is not p)
-    assert (3, 6300.0) in others and (4, 6300.0) in others and (5, 6300.0) in others
+    # The bars of X -4..0 are a family of their own. The further layers of X -8..-4 stay their own sets,
+    # drawn beside the family (it draws its bar in the middle of its distribution line, so one a zone).
+    others = [params(f) for f in middle if f is not f1]
+    assert [(q["Top No."]["n"], q["Diameter"]["mm"], q["L"]["mm"]) for q in others] == [(2, 16, 5500.0)]
+    beside = [
+        i
+        for i in v["items"]
+        if i["type"] == "line"
+        and i["layer"] == "bar-25"
+        and i["a"][0] == i["b"][0]
+        and -1100 < i["a"][0] < 1100
+    ]
+    assert sorted(abs(i["b"][1] - i["a"][1]) for i in beside) == [6300.0] * 3
+    a, b, c = sorted(i["a"][0] for i in beside)
+    assert a < 0.0 == b < c  # one each side of the family's bar; no room for the third: on it, by a leader
+    labels = [w for w in words(v) if w.startswith("ø25 @150")]
+    assert all(sum(w.endswith(f" L{n}") for w in labels) == 3 for n in (2, 3, 4))  # in the three strips
     # Never past the longest stock bar: three 5 m zones give a 10 m bar and a 5 m one.
     lay = layer(2, 20, 150, 105)
     zones = [zone((x, x + 5), (0, 2), [lay], "column") for x in (-20, -15, -10)]
@@ -246,9 +270,15 @@ def test_labels_of_stacked_layers_never_overlap():
     ]
     v = view(draw(data), "Deck - top plan M11")
     assert text_overlaps(v["items"]) == []
-    for f in families(v):
-        lines = [i for i in f["fallback"] if i["type"] == "line" and i["layer"] == "dims"]
-        assert len(lines) == 2  # the leader: under the words and on to the bar
+    (f,) = families(v)  # the first layer; the other two drawn as it lies, on its bar
+    assert f["at"][0] == 150.0
+    lines = [i for i in f["fallback"] if i["type"] == "line" and i["layer"] == "dims"]
+    # Its distribution line and the ticks at the strip's edges; the leader: under the words and on to the bar.
+    assert len(lines) == 5
+    tip = lines[-1]["b"]
+    assert tip[0] == 150.0 and bar_line(f)["a"][1] < tip[1] < bar_line(f)["b"][1]
+    labels = [t["text"] for t in texts(v) if t["text"].startswith("ø25 @150")]
+    assert sorted(labels) == [f"ø25 @150 L = 6300 (ADD.){n}" for n in ("", " L2", " L3")]
     # The check finds words that do overlap.
     a = {"type": "text", "at": [0, 0], "text": "ø25 @150", "h": 175}
     assert text_overlaps([a, {**a, "at": [300, 50]}]) == [("ø25 @150", "ø25 @150")]
@@ -355,3 +385,198 @@ def test_every_slab_view_is_on_the_slab_sheets_and_says_in_x_direction():
             continue
         for t in words(v) + v["caption"]:
             assert " along " not in f" {t.lower()} " and " across " not in f" {t.lower()} ", (v["name"], t)
+
+
+def strips_of(name: str) -> list[tuple[float, float]]:
+    """The strips (mm across the bars on the sheet) of the deck's zones a plan draws."""
+    if "M11" in name:
+        return [(a * 1000, b * 1000) for a, b in COLUMN + FIELD]
+    return [(4000.0, 12000.0)] if "bottom" in name else [(0.0, 3000.0)]  # sheet y = -X
+
+
+def test_every_family_is_centred_on_its_strip_and_spread_over_it():
+    """In Revit the RFT_ADD family draws its own bar, words and distribution line round its centre: each
+    family stands at its strip's middle and spreads over the strip, no further."""
+    out = draw()
+    for name in ("bottom plan M11", "top plan M11", "bottom plan M22", "top plan M22"):
+        v = view(out, f"Deck - {name}")
+        vertical = "M11" in name
+        k = 0 if vertical else 1  # across the bars on the sheet
+        fams = families(v)
+        assert fams
+        for f in fams:
+            p = params(f)
+            D = p["Distribution"]["mm"]
+            c = f["at"][k]
+            assert f["align"] == "center"
+            assert (c - D / 2, c + D / 2) in strips_of(name), (name, f["at"], D)
+            assert f["expect_mm"][k] == D  # the size across the bars Revit is told to expect
+            line = bar_line(f)
+            assert line["a"][k] == line["b"][k] == c  # its bar in the middle of its distribution line
+            assert f["at"][1 - k] == (line["a"][1 - k] + line["b"][1 - k]) / 2
+            (dist,) = [
+                i
+                for i in f["fallback"]
+                if i["type"] == "line" and i["layer"] == "dims" and abs(i["b"][k] - i["a"][k]) == D
+            ]
+            assert sorted((dist["a"][k], dist["b"][k])) == [c - D / 2, c + D / 2]
+    # The further layers sharing a zone keep their words clear of the family's own words (in Revit) beside
+    # its bar: the family's words are FAMILY_WORDS x 2.5 mm high on paper.
+    v = view(out, "Deck - bottom plan M11")
+    s = v["scale"]
+    band = FAMILY_WORDS * TEXT_MM * s
+    for f in families(v):
+        x, (u0, u1) = f["at"][0], sorted((bar_line(f)["a"][1], bar_line(f)["b"][1]))
+        for (x0, y0, x1, y1), t in text_boxes([i for i in v["items"] if i["type"] == "text"], char=0.9):
+            if t.startswith("ø") and y0 < u1 and u0 < y1:
+                assert x1 <= x - band or x0 >= x + band, (f["at"], t)
+
+
+def test_distribution_lines_of_a_strip_have_places_of_their_own_black_and_tied_to_their_bars():
+    v = view(draw(), "Deck - bottom plan M11")
+    h = TEXT_MM * 0.7 * v["scale"]
+    items = [i for i in v["items"] if i["type"] != "family"] + [i for f in families(v) for i in f["fallback"]]
+    lines = [i for i in items if i["type"] == "line"]
+    rings = [i for i in items if i["type"] == "circle" and i["layer"] == "dims"]
+    bars = [i for i in lines if i["layer"].startswith("bar-") and i["a"][0] == i["b"][0]]
+    for w0, w1 in strips_of("M11"):
+        spread = [i for i in lines if sorted((i["a"][0], i["b"][0])) == [w0, w1] and i["a"][1] == i["b"][1]]
+        assert spread and all(i["layer"] == "dims" for i in spread)  # black (the text layer), not grey
+        n = len([b for b in bars if w0 < b["a"][0] < w1 and abs(b["b"][1] - b["a"][1]) > 2000])
+        assert len(spread) == n  # one a set
+        us = sorted(i["a"][1] for i in spread)
+        assert all(b - a >= 1.2 * h - 1e-6 for a, b in zip(us[:-1], us[1:], strict=True))  # apart
+        for i in spread:
+            # Ticks at the strip's edges, a ring where its own bar crosses it.
+            u = i["a"][1]
+            for w in (w0, w1):
+                assert any(t["a"][0] == t["b"][0] == w and t["a"][1] < u < t["b"][1] for t in lines)
+            (ring,) = [r for r in rings if r["c"][1] == u and w0 < r["c"][0] < w1]
+            assert any(
+                b["a"][0] == ring["c"][0] and min(b["a"][1], b["b"][1]) < u < max(b["a"][1], b["b"][1])
+                for b in bars
+            )
+    assert layer_names(DrawingSettings(), {"dims"})["dims"]["cad_layer"] == DrawingSettings().text_cad_layer
+
+
+def test_bars_past_the_longest_stock_bar_are_lapped_and_stop_at_a_free_edge():
+    st = DrawingSettings()
+    lay = layer(2, 16, 150, 105)
+    lap = 45 * 16
+    # A 30 m zone: stock bars, none past 12 m, each lapped 45ø with the next, the zone shared between them.
+    sets = _bar_sets([zone((-30, 0), (0, 2), [lay], "column")], "X", st)
+    assert [(x["piece"], x["pieces"]) for x in sets] == [(0, 3), (1, 3), (2, 3)]
+    assert all(x["L"] <= 12000 for x in sets) and len({x["run"] for x in sets}) == 1
+    for a, b in zip(sets[:-1], sets[1:], strict=True):
+        assert a["bar"][1] - b["bar"][0] >= lap and a["span"][1] == b["span"][0]
+    assert sets[0]["span"][0] == -30000 and sets[-1]["span"][1] == 0
+    assert sets[0]["bar"][0] <= -30000 - lap and sets[-1]["bar"][1] >= lap
+    # Nothing to lap into at a free edge of the slab: the bar stops at the cover; the other end laps on.
+    (x,) = _bar_sets([zone((0, 2), (-8.4, 0), [lay])], "Y", st, free=(-8400.0, 8400.0), cover=50.0)
+    assert x["bar"][0] == -8350 and x["bar"][1] >= lap and x["L"] % 100 == 0
+    sets = _bar_sets([zone((0, 2), (-8.4, 8.4), [lay])], "Y", st, free=(-8400.0, 8400.0), cover=50.0)
+    assert len(sets) == 2 and sets[0]["bar"][0] == -8350 and sets[1]["bar"][1] == 8350
+    assert sets[0]["bar"][1] - sets[1]["bar"][0] >= lap and all(x["L"] <= 12000 for x in sets)
+    # On the plans: no family past a stock bar; bars in Y direction (no beam along the deck's sides) end
+    # at the cover, and the 16.8 m bars of the top are two, lapped, their ends marked.
+    out = draw()
+    for v in out["views"]:
+        for f in families(v) if v["element"] == "Deck" else []:
+            assert params(f)["L"]["mm"] <= 12000, v["name"]
+    for name in ("bottom plan M22", "top plan M22"):
+        v = view(out, f"Deck - {name}")
+        lines = [bar_line(f) for f in families(v)] + [
+            i for i in v["items"] if i["type"] == "line" and i["layer"].startswith("bar-")
+        ]
+        assert all(-8350 <= i["a"][0] <= 8350 and -8350 <= i["b"][0] <= 8350 for i in lines)
+        assert any("free edge (Y -8.40, +8.40 m) the bars stop at the cover" in c for c in v["caption"])
+    v = view(out, "Deck - top plan M22")
+    comments = sorted(params(f)["Comments"]["text"] for f in families(v))
+    assert comments == ["20 bars, L1, bar 1 of 2", "20 bars, L1, bar 2 of 2"]
+    ticks = [
+        i for i in v["items"] if i["type"] == "line" and i["layer"] == "bar-16" and i["a"][0] == i["b"][0]
+    ]
+    assert sorted(i["a"][0] for i in ticks if i["a"][1] < 1500 < i["b"][1]) == [-450.0, 450.0]
+
+
+def bottom_bars_at(v: dict, x: float, h: float = 300.0) -> dict[float, set[float]]:
+    """The heights of the bottom bars along a long section where they pass x on the sheet, by Ø."""
+    out: dict[float, set[float]] = {}
+    for i in v["items"]:
+        if i["type"] == "line" and i["layer"].startswith("bar-") and i["a"][0] != i["b"][0]:
+            (xa, ya), (xb, yb) = sorted((i["a"], i["b"]))
+            if xa <= x <= xb and max(ya, yb) < h:
+                out.setdefault(float(i["layer"][4:]), set()).add(
+                    round(ya + (yb - ya) * (x - xa) / (xb - xa), 1)
+                )
+    return out
+
+
+def test_bottom_bars_are_cranked_over_a_pile_head_only_where_they_would_meet_it():
+    # Over the pile heads at X -5 and -10 the column strip's bottom has five layers (60 to 255): cranked
+    # clear of the head (100 into the slab, 25 clear) the lowest two would run into the third. No room:
+    # drawn as they are, the congestion noted. At X -15 only the mesh is in the way: cranked over the head.
+    v = view(draw(), "Deck - slab reinforcement at piles strip")
+    tops = {395.0, 445.0, 495.0, 540.0}
+    for i in v["items"]:
+        if i["type"] == "line" and i["layer"].startswith("bar-") and i["a"][0] != i["b"][0]:
+            for y in (i["a"][1], i["b"][1]):
+                assert y < 300 or y in tops, i  # never a bottom bar in the top bars
+    assert {"CONGESTED: BOTTOM BARS NOT", "CRANKED OVER THE PILE HEAD"} <= set(words(v))
+    for x in ("-5.00", "-10.00"):
+        assert any(c.startswith(f"CONGESTION at the pile head at X {x} m") for c in v["caption"])
+    assert not any("X -15.00" in c for c in v["caption"])
+    assert bottom_bars_at(v, 5000)[20] == {60.0} and bottom_bars_at(v, 15000)[20] == {135.0}
+    assert {
+        i["c"][1]
+        for i in v["items"]
+        if i["type"] == "bar" and i["d"] == 16 and abs(i["c"][0] - 15000) < 500 and i["c"][1] < 300
+    } == {155.0}
+    # With the third layer higher up (255) there is room: the mesh both ways and the first layer cranked,
+    # each keeping its spacing over the one under it; the layer that clears the head stays where it is.
+    data = deck()
+    for z in data["slabs"][0]["faces"][0]["zones"]:
+        z["layers"] = [lay for lay in z["layers"] if lay["layer"] < 4]
+        for lay in z["layers"]:
+            if lay["layer"] == 3 and lay["bars"][0]["diameter_mm"] == 25:
+                lay["above_soffit_mm"] = 255.0
+    v = view(draw(data), "Deck - slab reinforcement at piles strip")
+    assert "CONGESTED: BOTTOM BARS NOT" not in words(v)
+    assert any("the layers that clear it stay" in c for c in v["caption"])
+    for px, l3 in ((5000, {255.0}), (10000, set())):  # the third layer: X -8..-4, past the head at -10
+        at = bottom_bars_at(v, px)
+        assert at[20] == {135.0} and at[25] == {180.0} | l3  # 75 up: 25 over the head; L3 at its height
+        dots = {
+            i["c"][1]
+            for i in v["items"]
+            if i["type"] == "bar" and i["d"] == 16 and abs(i["c"][0] - px) < 500 and i["c"][1] < 300
+        }
+        assert dots == {155.0}  # the mesh in Y direction between them, its 2 mm over the first kept
+    # Every bottom bar over a head clears it.
+    for i in v["items"]:
+        if i["type"] == "line" and i["layer"].startswith("bar-") and i["a"][0] != i["b"][0]:
+            (xa, ya), (xb, yb) = sorted((i["a"], i["b"]))
+            for px in (5000, 10000, 15000):
+                if xa < px + 500 and px - 500 < xb and max(ya, yb) < 300:
+                    assert min(ya, yb) - float(i["layer"][4:]) / 2 >= 125 - 1e-6, i
+
+
+def test_the_typical_connection_shows_the_links_of_the_zone_at_the_pile():
+    data = deck()
+    # The first zone (rear) has lighter links; the pile's heads are mostly in the second.
+    data["slabs"][0]["links"] = [
+        {"x_m": [-20, -12], "y_m": [-8.4, 8.4], "diameter_mm": 12, "sx_mm": 300.0, "sy_mm": 300.0},
+        {"x_m": [-12, 0], "y_m": [-8.4, 8.4], "diameter_mm": 20, "sx_mm": 150.0, "sy_mm": 150.0},
+    ]
+    v = view(draw(data), "Deck - section at Pile(1)")
+    assert "SHEAR LINKS ø20 @150" in words(v)
+    assert any(
+        c.startswith("Shear links ø20 @ 150 (X) x 150 (Y), the zone at Pile(1)'s heads") for c in v["caption"]
+    )
+    links = [
+        i
+        for i in v["items"]
+        if i["type"] == "line" and i["a"][0] == i["b"][0] and i["layer"].startswith("bar-")
+    ]
+    assert any(i["layer"] == "bar-20" for i in links) and not any(i["layer"] == "bar-12" for i in links)
+    assert text_overlaps(v["items"]) == []
