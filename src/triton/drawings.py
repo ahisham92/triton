@@ -1358,7 +1358,7 @@ def _combi_views(p: dict[str, Any]) -> list[View]:
         spirals.append((pitch, zt, zb))
         y = zt * 1000
         while y - pitch / 2 >= zb * 1000 - 1e-6 and lines < 4000:
-            v.line(bar_key(link), (-r_link, Y(y / 1000)), (r_link, Y((y - pitch / 2) / 1000)))
+            v.line("spiral", (-r_link, Y(y / 1000)), (r_link, Y((y - pitch / 2) / 1000)))
             y -= pitch
             lines += 1
 
