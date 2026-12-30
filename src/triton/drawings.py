@@ -913,7 +913,7 @@ def _tw(v: View, words: str, size: float = 1.0) -> float:
 def _bubble(v: View, c: tuple[float, float], label: str) -> None:
     """A grid bubble: a circle on the grid layer with the grid's letter or number in it."""
     v.circle("grid", c, 3.5 * v.scale)
-    _ctext(v, c, label, 1.1)
+    _ctext(v, c, label, 1.2)
 
 
 def _arrow(v: View, a: tuple[float, float], b: tuple[float, float], layer: str = "dims") -> None:
@@ -960,9 +960,9 @@ def _table(
     h = TEXT_MM * size * s
     row_h = h + 2.6 * s
     pad = 1.5 * s
-    widths = [max(1.15 * _tw(v, str(r[i]), size) for r in [head, *rows]) + 2 * pad for i in range(len(head))]
+    widths = [max(1.2 * _tw(v, str(r[i]), size) for r in [head, *rows]) + 2 * pad for i in range(len(head))]
     x0, y0 = at
-    v.text((x0, y0 + 1.5 * s), title, 1.1)
+    v.text((x0, y0 + 1.5 * s), title, 1.2)
     total = sum(widths)
     n = len(rows) + 1
     for k in range(n + 1):
@@ -1130,16 +1130,17 @@ def _piles_under(b: dict[str, Any], piles: list[dict[str, Any]]) -> list[tuple[f
 
 
 def _beam_elevation_views(b: dict[str, Any], piles: list[dict[str, Any]], st: DrawingSettings) -> list[View]:
-    """The beam's elevation at 1:50, seen from the sea (or with the axis to the right): the outline, every
-    layer of top, bottom and side bars as a line with its laps (45ø, staggered, past the 12 m stock
-    length), the links at their spacing, the piles under it as stubs with their marks, construction
-    joints, leaders to the bars, the levels, the length and the section mark A. Past 30 m it is drawn in
-    parts with match lines."""
+    """The beam's elevation at 1:50, its axis (Y, or X) to the right (a beam in Y direction seen from the
+    sea, as the plans run): the outline, every layer of top, bottom and side bars as a line with its laps
+    (the lap factor x ø, staggered) past the 12 m stock bar, the links at their spacing over a typical
+    stretch at each end, the piles under it as stubs with their marks and spacings, rooms, construction
+    joints, leaders to the bars, the levels, the length and the section mark A. Past 30 m it is drawn
+    in parts with match lines (views "... - elevation part 1" ...)."""
     parts = _beam_parts(b)
     if not parts:
         return []
     el = b["element"]
-    W, H, cover = b["width_mm"], b["depth_mm"], b.get("cover_mm") or 0.0
+    W, H, cover = b.get("width_mm") or 0.0, b["depth_mm"], b.get("cover_mm") or 0.0
     length = parts[-1][1]
     s0 = min(b["start_m"], b["end_m"])
     along = b["along"]
@@ -1406,10 +1407,8 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
     )
     v.group = "layout"
     s = scale
-    h = TEXT_MM * 0.9 * s
-
-    def pt(x: float, y: float) -> tuple[float, float]:
-        return plan_pt(x, y)
+    h = TEXT_MM * s  # the plan's text: 2.5 mm on paper
+    pt = plan_pt
 
     left, right, top, bottom = Y0, Y1, -X0, -X1  # the plan's edges on the sheet
     # The deck: its edges where no beam stands on them (a beam's outline stands for it there; the ends
@@ -1496,7 +1495,7 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
         pos = p["positions"]
         key = (p["element"], p.get("part", "pile"))
         words = [marks[(*key, i)] for i in range(len(pos))]
-        w = _tw(v, words[0], 0.9)
+        w = _tw(v, words[0])
         ys = sorted(q["y"] * 1000 for q in pos)
         tight = min([b - a for a, b in zip(ys[:-1], ys[1:], strict=True) if b - a > 300] or [1e9])
         at_sea = p.get("part") == "infill" and all(X1 - q["x"] * 1000 < 2000 + r for q in pos)
@@ -1504,12 +1503,12 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
             cx, cy = pt(q["x"] * 1000, q["y"] * 1000)
             if at_sea:
                 ytop = min(bottom, cy - r) - 1.5 * s
-                v.text((cx + h / 2, ytop - w), m, 0.9, 90)
+                v.text((cx + h / 2, ytop - w), m, 1.0, 90)
                 low = min(low, ytop - w)
             elif tight < 0.75 * r + w + 2 * s:
-                v.text((cx + 0.7 * r + h, cy + 0.7 * r), m, 0.9, 90)
+                v.text((cx + 0.7 * r + h, cy + 0.7 * r), m, 1.0, 90)
             else:
-                v.text((cx + 0.8 * r + 0.5 * s, cy + 0.55 * r), m, 0.9)
+                v.text((cx + 0.8 * r + 0.5 * s, cy + 0.55 * r), m)
         if at_sea and len(ys) > 1:
             yd = low - 6 * s
             for a, b in zip(ys[:-1], ys[1:], strict=True):
@@ -1519,8 +1518,8 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
     o = (row_left - 2 * r_b, low - 8 * s)
     _arrow(v, o, (o[0] + 12 * s, o[1]))
     _arrow(v, o, (o[0], o[1] - 12 * s))
-    v.text((o[0] + 14 * s, o[1] - h / 2), "Y (ALONG THE BERTH)", 0.9)
-    v.text((o[0] + 2 * s, o[1] - 12 * s), "X (TO THE SEA)", 0.9)
+    v.text((o[0] + 14 * s, o[1] - h / 2), "Y (ALONG THE BERTH)")
+    v.text((o[0] + 2 * s, o[1] - 12 * s - h), "X (TO THE SEA)")
     _ctext(v, ((left + right) / 2, low - 6 * s), "SEA", 1.4)
     # What each outline is, right of the plan, level with it.
     tags: list[tuple[float, str]] = []
@@ -1534,7 +1533,7 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
                 (r0 + r1) / 2 for r0, r1 in zip(rows[:-1], rows[1:], strict=True) if x0 < (r0 + r1) / 2 < x1
             ]
             xm = min(mids, key=lambda x: abs(x - (x0 + x1) / 2)) if mids else (x0 + x1) / 2
-            v.text((y1 + 0.8 * s + h, -xm - _tw(v, words, 0.9) / 2), words, 0.9, 90)
+            v.text((y1 + 0.8 * s + h, -xm - _tw(v, words) / 2), words, 1.0, 90)
     for d in slabs:
         (x0, x1) = d["box_m"]["X"]
         tags.append((-(x0 + x1) * 500, d["element"].upper()))
@@ -1552,8 +1551,8 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
         if placed and placed[-1] - y < 1.8 * h:
             y = placed[-1] - 1.8 * h
         placed.append(y)
-        v.text((right + 5 * s, y - h / 2), words, 0.9)
-    tag_w = max([_tw(v, words, 0.9) for _, words in tags] or [0.0])
+        v.text((right + 5 * s, y - h / 2), words)
+    tag_w = max([_tw(v, words) for _, words in tags] or [0.0])
     # The tables: the pile types, then the setting-out of every pile in columns as tall as the plan.
     x_tab = right + 5 * s + tag_w + 10 * s
     y_tab = col_top + 2 * r_b
@@ -1575,7 +1574,7 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
             ]
         )
     head = ["TYPE", "MARK", "DIA.", "No.", "HEAD (m)", "TOE (m)", "CAGE"]
-    _, th = _table(v, (x_tab, y_tab), "PILE TYPES", head, types)
+    _, th = _table(v, (x_tab, y_tab), "PILE TYPES", head, types, 1.0)
     rows_out = []
     for p in piles:
         key = (p["element"], p.get("part", "pile"))
@@ -1590,7 +1589,9 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
     x = x_tab
     for k in range(0, len(rows_out), per):
         title = "SETTING OUT" + (" (CONT.)" if k else "")
-        w, _ = _table(v, (x, y_set), title, ["MARK", "X (m)", "Y (m)", "HEAD (m)"], rows_out[k : k + per])
+        w, _ = _table(
+            v, (x, y_set), title, ["MARK", "X (m)", "Y (m)", "HEAD (m)"], rows_out[k : k + per], 1.0
+        )
         x += w + 6 * s
     counts = ", ".join(f"{pre[(p['element'], p.get('part', 'pile'))]} {len(p['positions'])}" for p in piles)
     n = sum(len(p["positions"]) for p in piles)
