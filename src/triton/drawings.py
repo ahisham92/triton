@@ -3819,15 +3819,312 @@ def _add_length(span: float, phi: float, st: DrawingSettings) -> float:
     return math.ceil((span + 2 * st.lap_factor * phi) / 100.0 - 1e-9) * 100.0
 
 
+# --- a corner part's slab: drawn on its own side of the corner ------------------------------------------
+# A corner part's slab box runs past the corner; its drawings stop at the line halving the turn (its
+# ``corner``: each such line in the part's own axes, and the part past it, from ``_part_slabs``). The bars
+# that cross the line run the lap factor x Ø past it, into the next part, and stop there.
+
+
+def _plane_in(pl: Plane, frame: dict[str, Any] | None) -> Plane:
+    """A corner's line (plan mm, ``corner_planes``) in a part's own axes."""
+    if not frame:
+        return pl
+    (cx, cy), (nx, ny), keep = pl
+    a = math.radians(frame["rotation_deg"])
+    c, s = math.cos(a), math.sin(a)
+    return (turn_mm(frame, cx, cy), (c * nx - s * ny, s * nx + c * ny), keep)
+
+
+def _mitre(d: dict[str, Any]) -> list[Plane]:
+    """Where a corner part's slab stops (in its own axes, mm); empty for any other slab."""
+    return [c["plane"] for c in d.get("corner") or []]
+
+
+def _past(p: tuple[float, float], planes: list[Plane]) -> float:
+    """How far (mm) a point in a part's own axes lies past its corner's line (0 on its own side)."""
+    return max([-_side(p, pl) / (math.hypot(*pl[1]) or 1.0) for pl in planes] + [0.0])
+
+
+def _slab_outline(d: dict[str, Any]) -> list[tuple[float, float]]:
+    """The slab in its own axes (X, Y mm): its box, cut at a corner part's line."""
+    (x0, x1), (y0, y1) = ([v * 1000 for v in d["box_m"][k]] for k in ("X", "Y"))
+    pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    return clip_polygon(pts, _mitre(d)) if _mitre(d) else pts
+
+
+def _outline(v: View, pts: list[tuple[float, float]], layer: str = "concrete") -> None:
+    """A polygon (model mm) on a plan: a rectangle as one, else its edges."""
+    xs, ys = {round(p[0], 3) for p in pts}, {round(p[1], 3) for p in pts}
+    if len(pts) == 4 and len(xs) == 2 and len(ys) == 2:
+        v.rect(layer, plan_pt(min(xs), min(ys)), plan_pt(max(xs), max(ys)))
+        return
+    for i, a in enumerate(pts):
+        v.line(layer, plan_pt(*a), plan_pt(*pts[(i + 1) % len(pts)]))
+
+
+def _segment_boxes(
+    a: tuple[float, float] | list[float], b: tuple[float, float] | list[float], e: float
+) -> list[tuple[float, float, float, float]]:
+    """A line as boxes ``e`` about it (one if it is square to the sheet, else short pieces)."""
+    square = abs(a[0] - b[0]) < 1e-6 or abs(a[1] - b[1]) < 1e-6
+    n = 1 if square else max(int(math.dist(a, b) // (4 * e)), 1)
+    out = []
+    for i in range(n):
+        p = (a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n)
+        q = (a[0] + (b[0] - a[0]) * (i + 1) / n, a[1] + (b[1] - a[1]) * (i + 1) / n)
+        out.append((min(p[0], q[0]) - e, min(p[1], q[1]) - e, max(p[0], q[0]) + e, max(p[1], q[1]) + e))
+    return out
+
+
+def _slab_edges(v: View, d: dict[str, Any]) -> None:
+    """The slab's outline on its plan. A corner part's ends at the corner's line dash-dot (the slab goes on
+    into the next part there), named on the far side."""
+    corner = d.get("corner") or []
+    pts = _slab_outline(d)
+    if not corner:
+        _outline(v, pts)
+        return
+    s = v.scale
+    h = TEXT_MM * s
+    for i, a in enumerate(pts):
+        b = pts[(i + 1) % len(pts)]
+        c = next(
+            (
+                c
+                for c in corner
+                if max(abs(_side(p, c["plane"])) for p in (a, b)) <= math.hypot(*c["plane"][1])
+            ),
+            None,
+        )
+        p, q = plan_pt(*a), plan_pt(*b)
+        if c is None:
+            v.line("concrete", p, q)
+            continue
+        v.line("zones", p, q)
+        words = f"CORNER: {c['beyond'].upper()} PAST THIS LINE"
+        w = CHAR_W * h * len(words)
+        (nx, ny), keep = c["plane"][1], c["plane"][2]
+        away = (-keep * ny, keep * nx)  # past the line, on the sheet (plan_pt turns (x, y) to (y, -x))
+        m = ((p[0] + q[0]) / 2, (p[1] + q[1]) / 2)
+        dx, dy = abs(q[0] - p[0]), abs(q[1] - p[1])
+        if dx < dy:  # up the sheet: the words read upward beside it
+            off = w / 2 * dx / dy + 0.5 * h
+            x = m[0] - off if away[0] < 0 else m[0] + off + h
+            v.text((x, m[1] - w / 2), words, 1.0, 90)
+        else:
+            off = w / 2 * dy / max(dx, 1e-9) + 0.5 * h
+            y = m[1] - off - h if away[1] < 0 else m[1] + off
+            v.text((m[0] - w / 2, y), words, 1.0)
+
+
+def _past_boxes(d: dict[str, Any], step: float = 500.0) -> list[tuple[float, float, float, float]]:
+    """A corner part's plan past its corner's line as boxes on the sheet (rows ``step`` mm deep): where
+    the words and the mesh symbol do not go. Empty for any other slab."""
+    planes = _mitre(d)
+    if not planes:
+        return []
+    (x0, x1), (y0, y1) = ([v * 1000 for v in d["box_m"][k]] for k in ("X", "Y"))
+    out = []
+    x = x0
+    while x < x1 - 1e-6:
+        xb = min(x + step, x1)
+        lo, hi = y0, y1  # this part's own stretch along the row, at both its edges
+        for xx in (x, xb):
+            got = clip_segment((xx, y0), (xx, y1), planes)
+            if got is None:
+                lo, hi = y1, y0
+                break
+            lo, hi = max(lo, min(got[0][1], got[1][1])), min(hi, max(got[0][1], got[1][1]))
+        if lo >= hi:
+            out.append((y0, -xb, y1, -x))
+        else:
+            if lo > y0 + 1.0:
+                out.append((y0, -xb, lo, -x))
+            if hi < y1 - 1.0:
+                out.append((hi, -xb, y1, -x))
+        x = xb
+    return out
+
+
+def _cut_at_corner(
+    d: dict[str, Any], sets: list[dict[str, Any]], along: str, st: DrawingSettings
+) -> list[dict[str, Any]]:
+    """A corner part's sets of additional bars (``_bar_sets``) on its side of the corner's line: a set whose
+    zone lies past it is left off (the next part's own bars are there); in a set the line crosses, each
+    bar stops the lap factor x Ø past the line, into the next part, its length rounded up to 100 mm. Such
+    a set's bars vary in length (``L_min`` to ``L``; ``cuts``: each bar's place across and its ends),
+    ``across`` is spread over the bars left, ``strip_across`` the strip's, and its family's bar is the one
+    in the middle (``mid_bar``, ``L_bar``). The stock bars left of a run are numbered again. Any other
+    slab's sets as they are."""
+    planes = _mitre(d)
+    if not planes:
+        return sets
+    k = 0 if along == "X" else 1
+
+    def pt(u: float, w: float) -> tuple[float, float]:
+        return (u, w) if along == "X" else (w, u)
+
+    out = []
+    for x in sets:
+        (p0, p1), (b0, b1), (a0, a1), sp = x["span"], x["bar"], x["across"], x["sp"]
+        lap = st.lap_factor * x["phi"]
+        bars, cut = [], False
+        for w in _grid(a0, a1, sp, a0 + sp / 2):
+            got = clip_segment(pt(p0, w), pt(p1, w), planes)
+            if got is None or abs(got[1][k] - got[0][k]) < 1.0:
+                cut = True
+                continue
+            q0, q1 = sorted((got[0][k], got[1][k]))
+            lo, hi = q0 > p0 + 1.0, q1 < p1 - 1.0
+            if not (lo or hi):
+                bars.append((w, b0, b1, q0, q1))
+                continue
+            cut = True
+            s, e = (max(b0, q0 - lap) if lo else b0), (min(b1, q1 + lap) if hi else b1)
+            L = math.ceil((e - s) / 100.0 - 1e-9) * 100.0
+            s, e = (e - L, e) if lo and not hi else (s, s + L)
+            bars.append((w, s, e, q0, q1))
+        if not cut:
+            out.append(x)
+            continue
+        if not bars:
+            continue  # wholly past the corner
+        ws = [c[0] for c in bars]
+        lengths = [round(e - s, 1) for _, s, e, _, _ in bars]
+        n0, n1 = max(a0, min(ws) - sp / 2), min(a1, max(ws) + sp / 2)
+        mid = min(bars, key=lambda c: abs(c[0] - (n0 + n1) / 2))
+        out.append(
+            {
+                **x,
+                "span": [min(c[3] for c in bars), max(c[4] for c in bars)],
+                "bar": [min(c[1] for c in bars), max(c[2] for c in bars)],
+                "across": [n0, n1],
+                "strip_across": list(x["across"]),
+                "L": max(lengths),
+                "L_min": min(lengths),
+                "L_bar": round(mid[2] - mid[1], 1),
+                "mid_bar": [mid[1], mid[2]],
+                "cuts": [(w, s, e) for w, s, e, _, _ in bars],
+            }
+        )
+    runs: dict[int, list[dict[str, Any]]] = {}
+    for x in out:
+        runs.setdefault(x["run"], []).append(x)
+    for g in runs.values():
+        g.sort(key=lambda x: x["piece"])
+        for i, x in enumerate(g):
+            x["piece"], x["pieces"] = i, len(g)
+    return out
+
+
+def _cut_bar_at(x: dict[str, Any], w: float) -> tuple[float, float]:
+    """Where a bar of a set runs (mm along it) at ``w`` across it: a set cut at a corner's line has bars
+    of their own lengths (the nearest to ``w``); any other, its bar."""
+    if not x.get("cuts"):
+        return x["bar"][0], x["bar"][1]
+    _, s, e = min(x["cuts"], key=lambda c: abs(c[0] - w))
+    return s, e
+
+
+def _strip_bands(d: dict[str, Any]) -> dict[str, list[tuple[float, float]]]:
+    """The column and field strips (Y mm, each kind's strips that overlap or touch as one) of the slab's
+    bars in X direction: the strips run from the front beam to the rear beam."""
+    out: dict[str, list[tuple[float, float]]] = {"column": [], "field": []}
+    for f in d.get("faces") or []:
+        if f.get("bars_along") != "X":
+            continue
+        for z in f.get("zones") or []:
+            if z.get("strip") in out:
+                out[z["strip"]].append(tuple(sorted(v * 1000 for v in z["y_m"])))  # type: ignore[arg-type]
+    for kind, spans in out.items():
+        merged: list[tuple[float, float]] = []
+        for a, b in sorted(spans):
+            if merged and a <= merged[-1][1] + 1.0:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+            else:
+                merged.append((a, b))
+        out[kind] = merged
+    return out
+
+
+def _slab_heads(
+    d: dict[str, Any], piles: list[dict[str, Any]], beams: list[dict[str, Any]]
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """The heads of the piles built into the slab (pile and position, in the slab's axes): those under it,
+    on its own side of a corner, not under one of its beams (where they stand, not the connection the
+    results give them: on a corner those were found against the parts' boxes in the plan's axes)."""
+    pos = [(p, q) for p in piles if p.get("part") == "pile" for q in p.get("positions") or []]
+    (x0, x1), (y0, y1) = ([v * 1000 for v in d["box_m"][k]] for k in ("X", "Y"))
+    planes = _mitre(d)
+
+    def in_beam(x: float, y: float) -> bool:
+        for b in beams:
+            c, w = (b.get("centre_m") or 0.0) * 1000, b.get("width_mm") or 0.0
+            s0 = b["start_m"] * 1000 if b.get("start_m") is not None else -math.inf
+            s1 = b["end_m"] * 1000 if b.get("end_m") is not None else math.inf
+            u, t = (y, x) if b.get("along") == "Y" else (x, y)
+            if w and abs(t - c) <= w / 2 and min(s0, s1) <= u <= max(s0, s1):
+                return True
+        return False
+
+    out = []
+    for p, q in pos:
+        x, y = q["x"] * 1000, q["y"] * 1000
+        if x0 - 1 <= x <= x1 + 1 and y0 - 1 <= y <= y1 + 1 and _past((x, y), planes) <= 1.0:
+            if not in_beam(x, y):
+                out.append((p, q))
+    return out
+
+
+def _part_slabs(data: dict[str, Any], st: DrawingSettings) -> list[dict[str, Any]]:
+    """The bar file's slabs as their drawings take them: a corner part's with where it stops (``corner``:
+    each line halving the turn at its corners, in the part's own axes, and the part past it), and every
+    slab with where its bar marks start (``mark_from``: the numbers the slabs before it took, per face and
+    direction, "BX" ...), so that a mark names one set in the whole section."""
+    hosts = _hosts(data)
+    frames = {o: fr for _, fr, o in hosts if fr}
+    planes = corner_planes(frames)
+    order = sorted(planes)
+    out = [dict(d) for d in data.get("slabs") or []]
+    for d in out:
+        fr, o = d.get("frame"), _part_order(d)
+        if not fr or not planes.get(o):
+            continue
+        corner = []
+        for pl in planes[o]:
+            i = order.index(o) + (1 if pl[2] < 0 else -1)
+            beyond = (frames[order[i]].get("part") if 0 <= i < len(order) else None) or "the next part"
+            corner.append({"plane": _plane_in(pl, fr), "beyond": beyond})
+        d["corner"] = corner
+    start: dict[str, int] = {}
+    for d in sorted(out, key=_part_order):
+        bx = d.get("box_m") or {}
+        if not bx.get("X") or not bx.get("Y"):
+            continue
+        d["mark_from"] = dict(start)
+        beams = [b for b in data.get("beams") or [] if _part_name(b) == _part_name(d)]
+        for face, along in (("bottom", "X"), ("bottom", "Y"), ("top", "X"), ("top", "Y")):
+            faces = [f for f in d.get("faces") or [] if f["face"] == face and f["bars_along"] == along]
+            if faces:
+                key = face[:1].upper() + along
+                start[key] = start.get(key, 0) + len(_marked_sets(d, faces, along, beams, st))
+    return out
+
+
 def _free_edges(
     d: dict[str, Any], along: str, beams: list[dict[str, Any]]
 ) -> tuple[float | None, float | None]:
     """The slab's two ends in the bars' direction (mm), each None where a beam runs along it (the bars lap
-    into the beam there) and its place where nothing does: a free edge, where a bar stops at the cover."""
+    into the beam there) and its place where nothing does: a free edge, where a bar stops at the cover. A
+    corner part's end past its corner's line is no free edge: the slab goes on into the next part."""
     lo, hi = (v * 1000 for v in d["box_m"][along])
     other = "Y" if along == "X" else "X"
+    planes = _mitre(d)
+    a0, a1 = (v * 1000 for v in d["box_m"][other])
 
     def held(e: float) -> bool:
+        if planes and any(_past((e, a) if along == "X" else (a, e), planes) > 1.0 for a in (a0, a1)):
+            return True
         return any(
             b.get("along") == other
             and b.get("width_mm")
@@ -3997,17 +4294,25 @@ def _marked_sets(
 ) -> list[dict[str, Any]]:
     """The additional bars of a face and direction (``_bar_sets`` of each of its faces), each set with its
     mark: the face and direction and a number, in order across the slab, then along it, then by layer
-    ("BX01", "TY03"). The plans, the long sections and the bar marks table name a set by it."""
+    ("BX01", "TY03"), numbered on from the slabs before it in the section (``mark_from``, ``_part_slabs``):
+    a corner's Part 2 goes on from Part 1's last. A corner part's sets stop at its corner's line
+    (``_cut_at_corner``). The plans, the long sections and the bar marks table name a set by it."""
     sets: list[dict[str, Any]] = []
     free = _free_edges(d, along, beams)
     for f in faces:
-        sets += _bar_sets(
-            _drawn_zones(f["zones"]), along, st, _first_layer(f["zones"]), free, f.get("cover_mm") or 50.0
+        sets += _cut_at_corner(
+            d,
+            _bar_sets(
+                _drawn_zones(f["zones"]), along, st, _first_layer(f["zones"]), free, f.get("cover_mm") or 50.0
+            ),
+            along,
+            st,
         )
     face = (faces[0]["face"] if faces else "")[:1].upper()
+    first = (d.get("mark_from") or {}).get(f"{face}{along}", 0)
     order = sorted(sets, key=lambda x: (round(x["across"][0]), round(x["bar"][0]), x["layer"], x["phi"]))
     for i, x in enumerate(order):
-        x["mark"] = f"{face}{along}{i + 1:02d}"
+        x["mark"] = f"{face}{along}{first + i + 1:02d}"
     return sets
 
 
@@ -4016,6 +4321,7 @@ def _marks_view(d: dict[str, Any], beams: list[dict[str, Any]], st: DrawingSetti
     long sections mark, with its bars, length, layer, strip and where it runs (m, in the slab's axes), as
     the calculation's strips and zones give them. None without additional bars."""
     tables = []
+    cut = False
     for face, along in (("bottom", "X"), ("bottom", "Y"), ("top", "X"), ("top", "Y")):
         faces = [f for f in d["faces"] if f["face"] == face and f["bars_along"] == along]
         sets = _marked_sets(d, faces, along, beams, st) if faces else []
@@ -4026,11 +4332,13 @@ def _marks_view(d: dict[str, Any], beams: list[dict[str, Any]], st: DrawingSetti
             (b0, b1), (a0, a1) = x["bar"], x["across"]
             (xs, ys) = ((b0, b1), (a0, a1)) if along == "X" else ((a0, a1), (b0, b1))
             strip = {"column": "C.S.", "field": "F.S."}.get(x["strip"], "")
+            varies = x.get("L_min") is not None and x["L_min"] < x["L"] - 0.5
+            cut = cut or varies
             rows.append(
                 [
                     x["mark"],
                     f"ø{_mm(x['phi'])} @{_mm(x['sp'])}",
-                    _mm(x["L"]),
+                    f"{_mm(x['L_min'])}-{_mm(x['L'])}" if varies else _mm(x["L"]),
                     x["name"],
                     "PUNCHING" if x["punching"] else strip,
                     f"{xs[0] / 1000:+.2f} TO {xs[1] / 1000:+.2f}",
@@ -4056,6 +4364,11 @@ def _marks_view(d: dict[str, Any], beams: list[dict[str, Any]], st: DrawingSetti
         " or Y for the bars' direction, then a number; X and Y (m) where the bars run, laps included, to"
         " compare with the calculation's strips and zones"
     )
+    if cut:
+        v.caption.append(
+            "L shortest-longest: a set the corner's line crosses, its bars cut to stop "
+            f"{st.lap_factor:g}ø past the line (see the plans)"
+        )
     v.group = "slab"
     return v
 
@@ -4066,6 +4379,8 @@ def _add_words(s: dict[str, Any]) -> tuple[str, str, str]:
     (ADD.) L2")."""
     one = (f"{s['mark']} " if s.get("mark") else "") + f"ø{_mm(s['phi'])} @{_mm(s['sp'])}"
     two = f"L = {_mm(s['L'])} (ADD.)"
+    if s.get("L_min") is not None and s["L_min"] < s["L"] - 0.5:  # cut at a corner's line: lengths vary
+        two = f"L = {_mm(s['L_min'])}-{_mm(s['L'])} (ADD.)"
     tail = f" {s['suffix']}" if s["suffix"] else ""
     return one + tail, two, f"{one} {two}{tail}"
 
@@ -4075,12 +4390,16 @@ def _plan_context(
     box: tuple[float, float, float, float],
     piles: list[dict[str, Any]],
     beams: list[dict[str, Any]],
+    planes: list[Plane] | None = None,
 ) -> tuple[list[float], list[float]]:
     """What the office shows under the bars of a slab plan, drawn as every plan (``plan_pt``: the berth
     left to right, the sea at the bottom): the piles with their grid lines (dash-dot in the office; the
-    zones layer here) and the beams at the slab's edges, named. Returns the grid lines' X and Y (mm)."""
+    zones layer here) and the beams at the slab's edges (any whose face is near an edge, however wide),
+    named. A corner part's (``planes``: its corner's lines) stop at its corner. Returns the grid lines' X
+    and Y (mm)."""
     X0, Y0, X1, Y1 = box
     m, g = 1500.0, 1000.0  # piles this far past the slab are drawn; grid lines run this far past it
+    planes = planes or []
     at_x: list[float] = []
     at_y: list[float] = []
     for p in piles:
@@ -4088,6 +4407,8 @@ def _plan_context(
             continue
         for q in p.get("positions") or []:
             x, y = q["x"] * 1000, q["y"] * 1000
+            if planes and _past((x, y), planes) > p["diameter_mm"] / 2:
+                continue  # the next part's, past the corner
             if X0 - m <= x <= X1 + m and Y0 - m <= y <= Y1 + m:
                 v.circle("concrete", plan_pt(x, y), p["diameter_mm"] / 2)
                 at_x.append(x)
@@ -4097,9 +4418,13 @@ def _plan_context(
     xs = [round(x) for x in _grid_lines(at_x, GRID_TOL_MM)] if at_x else []
     ys = [round(y) for y in _grid_lines(at_y, GRID_TOL_MM)] if at_y else []
     for x in sorted(xs):  # a row of piles along the berth: across the sheet
-        v.line("zones", plan_pt(x, Y0 - g), plan_pt(x, Y1 + g))
+        got = clip_segment((x, Y0 - g), (x, Y1 + g), planes)  # (a corner part's: to its corner's line)
+        if got:
+            v.line("zones", plan_pt(*got[0]), plan_pt(*got[1]))
     for y in sorted(ys):  # a line of piles across the quay: up the sheet
-        v.line("zones", plan_pt(X0 - g, y), plan_pt(X1 + g, y))
+        got = clip_segment((X0 - g, y), (X1 + g, y), planes)
+        if got:
+            v.line("zones", plan_pt(*got[0]), plan_pt(*got[1]))
     s = v.scale
     for b in beams:
         c, w = (b.get("centre_m") or 0.0) * 1000, b.get("width_mm") or 0.0
@@ -4110,14 +4435,34 @@ def _plan_context(
         if not w or s1 <= s0:
             continue
         words = b["element"].upper()
-        if b.get("along") == "Y" and X0 - m <= c <= X1 + m:
-            v.rect("concrete", plan_pt(c - w / 2, s0), plan_pt(c + w / 2, s1))
+        # A beam whose nearer face is within m of the slab (its centre may be further: a wide edge beam).
+        t0, t1 = s0, s1  # where its name goes
+        if planes:  # a corner part's beam stops at the corner's line, as the slab: its name on its side
+
+            def on(u: float, b: dict[str, Any] = b, c: float = c) -> tuple[float, float]:
+                return (c, u) if b.get("along") == "Y" else (u, c)
+
+            k = 1 if b.get("along") == "Y" else 0
+            line = clip_segment(on(-1e7), on(1e7), planes)  # its centre line, to the corner's line
+            if line is None:
+                continue
+            u0, u1 = sorted((line[0][k], line[1][k]))
+            # An end by the corner's line (within the beam's width) runs to it.
+            s0 = u0 - w if u0 > -1e7 + 1 and abs(s0 - u0) <= w else s0
+            s1 = u1 + w if u1 < 1e7 - 1 and abs(s1 - u1) <= w else s1
+            t0, t1 = max(s0, u0), min(s1, u1)
+            if t1 <= t0:
+                continue
+        if b.get("along") == "Y" and c - w / 2 <= X1 + m and c + w / 2 >= X0 - m:
+            corners = [(c - w / 2, s0), (c + w / 2, s0), (c + w / 2, s1), (c - w / 2, s1)]
+            _outline(v, clip_polygon(corners, planes) if planes else corners)
             h = TEXT_MM * s
-            v.text((s0 + 0.2 * (s1 - s0), -c - h / 2), words, 1.0)
-        elif b.get("along") == "X" and Y0 - m <= c <= Y1 + m:
-            v.rect("concrete", plan_pt(s0, c - w / 2), plan_pt(s1, c + w / 2))
+            v.text((t0 + 0.2 * (t1 - t0), -c - h / 2), words, 1.0)
+        elif b.get("along") == "X" and c - w / 2 <= Y1 + m and c + w / 2 >= Y0 - m:
+            corners = [(s0, c - w / 2), (s1, c - w / 2), (s1, c + w / 2), (s0, c + w / 2)]
+            _outline(v, clip_polygon(corners, planes) if planes else corners)
             h = TEXT_MM * s
-            v.text((c + h / 2, -s1 + 0.2 * (s1 - s0)), words, 1.0, 90)
+            v.text((c + h / 2, -t1 + 0.2 * (t1 - t0)), words, 1.0, 90)
     return sorted(xs), sorted(ys)
 
 
@@ -4186,6 +4531,7 @@ def _place_sets(
     avoid: Collection[float] = (),
     avoid_u: Collection[float] = (),
     inside: tuple[float, float, float, float] | None = None,
+    clear: Collection[tuple[float, float, float, float]] = (),
 ) -> list[tuple[float, float, float, float]]:
     """The additional bars of a plan as the office's RFT_ADD family draws them: per set one bar of its
     length where it runs, the strip's width it is spread over (a black line with ticks at the strip's edges
@@ -4200,7 +4546,10 @@ def _place_sets(
     set's distribution line has a place of its own along the bars, off the other sets' and the grid lines
     across them (``avoid_u``). ``vertical``: the bars run up the sheet (in X direction); ``avoid``: grid
     lines along the bars (their place across), kept out of the words; ``inside``: the slab on the sheet,
-    where a leader's words would rather go. Returns the boxes the bars, lines and words take."""
+    where a leader's words would rather go; ``clear``: what else the words keep clear of (the piles, the
+    outlines, a corner part's plan past its corner). A leader's words stay in its own strip (on past the
+    slab's edge if they must), not in another strip's. A set cut at a corner's line (``_cut_at_corner``)
+    is drawn by its middle bar. Returns the boxes the bars, lines and words take."""
     s = v.scale
     h = TEXT_MM * LABEL * s
     g = 0.3 * h  # words off their bar
@@ -4236,7 +4585,7 @@ def _place_sets(
         return any(lo < a < hi and abs(a - wb) > 0.5 * g for a in avoid)
 
     for x in sets:
-        (s0, s1), (a0, a1), (b0, b1) = x["span"], x["across"], x["bar"]
+        (s0, s1), (a0, a1), (b0, b1) = x["span"], x["across"], x.get("mid_bar") or x["bar"]
         if vertical:
             x.update(u=(-s1, -s0), bu=(-b1, -b0), w=(a0, a1))
         else:
@@ -4338,7 +4687,7 @@ def _place_sets(
             dists.append(x["dist_u"])
     # What the words keep clear of: the words already on the plan, the bars (but those on the line of its
     # own bar: the words stand beside that line) and the spread lines.
-    taken = [b for b, _ in text_boxes(v.items, char=CHAR)]
+    taken = [b for b, _ in text_boxes(v.items, char=CHAR)] + list(clear)
     spreads = [thin(x["dist_u"], x["dist_u"], *x["w"]) for x in sets]
     bars = [(x["wbar"], thin(*x["bu"], x["wbar"], x["wbar"])) for x in sets]
     lines = spreads + [b for _, b in bars]
@@ -4400,8 +4749,24 @@ def _place_sets(
             bb = (-h, 0.0, g, tw) if vertical else (0.0, -g, tw, h)
             prefer = (tip[0] + 3 * s, tip[1] - tw / 2) if vertical else (tip[0] - tw / 2, tip[1] + 3 * s)
             move = None
+            # Its own strip across (the words between its spread line's ends), on the slab, then on past
+            # its edges; anywhere only if the strip has no room at all.
+            a0, a1 = x.get("strip_across") or x["across"]  # (a set cut at a corner: its whole strip)
+            w0, w1 = (a0, a1) if vertical else (-a1, -a0)
+            band = (w0, region[1], w1, region[3]) if vertical else (region[0], w0, region[2], w1)
+            slab = inside or region
+            mine = (
+                max(band[0], slab[0]),
+                max(band[1], slab[1]),
+                min(band[2], slab[2]),
+                min(band[3], slab[3]),
+            )
             for keep, r, within in (
-                (taken + lines, 30 * s, inside or region),
+                (taken + lines, 30 * s, mine),
+                (taken + lines, 60 * s, mine),
+                (taken + lines, 1e9, band),
+                (taken, 1e9, band),
+                (taken + lines, 30 * s, slab),
                 (taken + lines, 30 * s, region),
                 (taken + lines, 60 * s, region),
                 (taken, 30 * s, region),
@@ -4428,7 +4793,7 @@ def _place_sets(
     # Each set drawn as the family draws it (its fallback items), and the family for the first of a group.
     t = 0.6 * s
     for x in sets:
-        L, phi, du, wb = x["L"], x["phi"], x["dist_u"], x["wbar"]
+        L, phi, du, wb = x.get("L_bar", x["L"]), x["phi"], x["dist_u"], x["wbar"]
         (bu0, bu1), (w0, w1) = x["bu"], x["w"]
         k = bar_key(phi)
         fb = v.sub()
@@ -4448,6 +4813,8 @@ def _place_sets(
         a0, a1 = x["across"]
         count = len(_grid(a0, a1, x["sp"], a0 + x["sp"] / 2))
         piece = f", bar {x['piece'] + 1} of {x['pieces']}" if x["pieces"] > 1 else ""
+        if x.get("L_min") is not None and x["L_min"] < x["L"] - 0.5:
+            piece += f", cut at the corner: L {_mm(x['L_min'])} to {_mm(x['L'])}"
         params = [
             P("L", mm=L),
             P("Spacing", mm=x["sp"]),
@@ -4470,12 +4837,17 @@ def _place_sets(
             expect=(w1 - w0, L) if vertical else (L, w1 - w0),
         )
         # Stock bars of one run lapped end to end: their ends marked across the bar, in Revit too.
-        b0, b1 = x["bar"]
+        b0, b1 = x.get("mid_bar") or x["bar"]
         for e, on in ((b0, x["piece"] > 0), (b1, x["piece"] < x["pieces"] - 1)):
             if on:
                 u = -e if vertical else e
                 v.line(k, at(u, wb - t), at(u, wb + t))
-    return taken + lines
+    # (and the families' own words beside their bars in Revit)
+    return (
+        taken
+        + lines
+        + [thin(*x["bu"], x["wbar"] - room, x["wbar"] + room) for x in sets if x["lead"] and fam]
+    )
 
 
 def _slab_plan(
@@ -4505,8 +4877,8 @@ def _slab_plan(
         base_text,
     )
     s = v.scale
-    v.rect("concrete", plan_pt(X0, Y0), plan_pt(X1, Y1))
-    gx, gy = _plan_context(v, (X0, Y0, X1, Y1), piles, beams)
+    _slab_edges(v, d)
+    gx, gy = _plan_context(v, (X0, Y0, X1, Y1), piles, beams, _mitre(d))
     for j in d.get("construction_joints") or []:
         ln = j.get("line") or {}
         if ln.get("along") != along or ln.get("at_m") is None or not ln.get("range_m"):
@@ -4530,26 +4902,62 @@ def _slab_plan(
         v.text((p[0] + 2 * s, p[1] + 2 * s), f"Construction joint: {words}", 1.0)
     free = _free_edges(d, along, beams)
     sets = _marked_sets(d, faces, along, beams, st)
-    # The strips' widths along the plan's top edge (or its left edge for bars across the sheet), as SC-201.
-    strips = sorted({(round(x["across"][0]), round(x["across"][1]), x["strip"]) for x in sets if x["strip"]})
+    # The strips' widths along the plan's top edge (or its left edge for bars across the sheet), as SC-201
+    # (the strip's whole width where a corner's line cuts its bars short); strips that overlap (in an
+    # older bar file) on a row of their own, further out.
+    strips = sorted(
+        {
+            (round(a[0]), round(a[1]), x["strip"])
+            for x in sets
+            if x["strip"]
+            for a in [x.get("strip_across") or x["across"]]
+        }
+    )
     bx = box(v.items)
     hd = TEXT_MM * s
+    rows: list[list[tuple[float, float]]] = []
     for a0, a1, kind in strips:
+        k = next(
+            (i for i, r in enumerate(rows) if all(a1 <= b0 + 1 or a0 >= b1 - 1 for b0, b1 in r)), len(rows)
+        )
+        if k == len(rows):
+            rows.append([])
+        rows[k].append((a0, a1))
         tag = "C.S." if kind == "column" else "F.S."
         tw = CHAR * TEXT_MM * s * len(tag)
         if vertical:
-            y = bx[3] + 1 * s
+            y = bx[3] + 1 * s + k * 8 * s
             v.dim((a0, y), (a1, y), 3 * s, _mm(a1 - a0))
             v.text(((a0 + a1) / 2 - tw / 2, y + 3.6 * s + hd + 0.6 * s), tag, 1.0)
         else:
-            x0 = bx[0] - 1 * s
+            x0 = bx[0] - 1 * s - k * 22 * s
             v.dim((x0, -a1), (x0, -a0), 3 * s, _mm(a1 - a0))
             wd = CHAR * hd * len(_mm(a1 - a0))
             v.text((x0 - 3.8 * s - wd - 1.0 * s - tw, (-a1 - a0) / 2), tag, 1.0)
     fam = st.additional_bars_y_family if vertical else st.additional_bars_x_family
-    sx0, sy0 = plan_pt(X1, Y0)
-    sx1, sy1 = plan_pt(X0, Y1)
+    corners = [plan_pt(*p) for p in _slab_outline(d)]  # the slab on the sheet, to a corner part's line
+    sx0, sy0 = min(p[0] for p in corners), min(p[1] for p in corners)
+    sx1, sy1 = max(p[0] for p in corners), max(p[1] for p in corners)
     inside = (min(sx0, sx1) + s, min(sy0, sy1) + s, max(sx0, sx1) - s, max(sy0, sy1) - s)
+    # The words keep clear of the piles, the slab's and beams' outlines and a corner part's plan past its
+    # corner, as of each other.
+    e = 0.3 * TEXT_MM * s
+    clear = [tuple(box([it])) for it in v.items if it["type"] == "circle" and it["layer"] == "concrete"]
+    for it in v.items:
+        if it["layer"] != "concrete" or it["type"] not in ("line", "rect"):
+            continue
+        if it["type"] == "line":
+            clear += _segment_boxes(it["a"], it["b"], e)
+        else:
+            (ax, ay), (bx_, by_) = it["a"], it["b"]
+            for p, q in (
+                ((ax, ay), (bx_, ay)),
+                ((bx_, ay), (bx_, by_)),
+                ((bx_, by_), (ax, by_)),
+                ((ax, by_), (ax, ay)),
+            ):
+                clear += _segment_boxes(p, q, e)
+    clear += _past_boxes(d)
     taken = _place_sets(
         v,
         sets,
@@ -4559,6 +4967,7 @@ def _slab_plan(
         gy if vertical else [-x for x in gx],
         [-x for x in gx] if vertical else gy,
         inside,
+        clear,
     )
     taken += [tuple(box([it])) for it in v.items if it["type"] == "circle"]  # the piles
     e = 0.3 * TEXT_MM * s
@@ -4576,6 +4985,8 @@ def _slab_plan(
             along,
         )
         bb = tuple(box(sub.items))
+        for t, _ in text_boxes(sub.items, char=CHAR):  # its words as wide as the labels take them
+            bb = (min(bb[0], t[0]), min(bb[1], t[1]), max(bb[2], t[2]), max(bb[3], t[3]))
         centre = ((inside[0] + inside[2]) / 2, (inside[1] + inside[3]) / 2)
         move = _clear_spot(bb, taken, inside, centre, 2.5 * s, 1.0 * s)
         if move is None:
@@ -4602,6 +5013,13 @@ def _slab_plan(
         ),
         "Mesh drawn by hand to suit the plan. X towards the sea (down the sheet), Y to the right (the berth)",
     ]
+    for c in d.get("corner") or []:
+        v.caption += [
+            f"Corner: the part stops at the line halving the turn to {c['beyond']} (dash-dot); its bars and "
+            f"mesh that cross the line run {st.lap_factor:g}ø past it",
+            f"into {c['beyond']} and stop there (L shortest-longest where their lengths vary), lapping with "
+            f"{c['beyond']}'s bars (see its plans)",
+        ]
     return v
 
 
@@ -4621,8 +5039,11 @@ def _slab_views(
     Y0, Y1 = (v * 1000 for v in bx["Y"])
     fr = d.get("frame")
     inside = not fr and X0 <= 0 <= X1 and Y0 <= 0 <= Y1
-    base = (0.0, 0.0) if inside else plan_pt(X1, Y0)
-    gx, gy = turn_mm(fr, X1, Y0, back=True)  # a corner part's own axes: its corner in the model's
+    # The slab's corner on the sea side (a corner part's: where its sea edge meets the corner's line).
+    sea = [p for p in _slab_outline(d) if abs(p[0] - X1) < 1.0] or [(X1, Y0)]
+    cx, cy = min(sea, key=lambda p: p[1])
+    base = (0.0, 0.0) if inside else plan_pt(cx, cy)
+    gx, gy = turn_mm(fr, cx, cy, back=True)  # a corner part's own axes: its corner in the model's
     base_text = (
         "the model origin (X 0, Y 0)"
         if inside
@@ -4638,7 +5059,7 @@ def _slab_views(
     marks = _marks_view(d, beams, st)
     if marks:
         views.append(marks)
-    views += _slab_pile_section(d, piles, st)
+    views += _slab_pile_section(d, piles, st, beams)
     if d.get("links"):
         v = View(
             f"{d['element']} - shear links",
@@ -4648,13 +5069,22 @@ def _slab_views(
             base,
             base_text,
         )
-        v.rect("concrete", plan_pt(X0, Y0), plan_pt(X1, Y1))
-        _plan_context(v, (X0, Y0, X1, Y1), piles, beams)
+        _slab_edges(v, d)
+        _plan_context(v, (X0, Y0, X1, Y1), piles, beams, _mitre(d))
         for z in d["links"]:
             zx0, zx1 = (x * 1000 for x in z["x_m"])
             zy0, zy1 = (y * 1000 for y in z["y_m"])
             p, q = plan_pt(zx0, zy0), plan_pt(zx1, zy1)
-            v.rect(bar_key(z["diameter_mm"] or 10), p, q)
+            if _mitre(d):  # a corner part's zones to its corner's line
+                zone = clip_polygon([(zx0, zy0), (zx1, zy0), (zx1, zy1), (zx0, zy1)], _mitre(d))
+                if not zone:
+                    continue
+                _outline(v, zone, bar_key(z["diameter_mm"] or 10))
+                sheet = [plan_pt(*c) for c in zone]
+                p = (min(c[0] for c in sheet), min(c[1] for c in sheet))
+                q = (max(c[0] for c in sheet), max(c[1] for c in sheet))
+            else:
+                v.rect(bar_key(z["diameter_mm"] or 10), p, q)
             words = (
                 f"SHEAR LINKS ø{_mm(z['diameter_mm'] or 0)} @{_mm(z['sx_mm'] or 0)} (X)"
                 f" x {_mm(z['sy_mm'] or 0)} (Y)"
@@ -4840,11 +5270,24 @@ def _long_section(
         ends.setdefault(kind, (b, c, w, (blv[0] - soffit) * 1000, (blv[1] - soffit) * 1000))
     x_sea = ends["front"][1] - ends["front"][2] / 2 if "front" in ends else X1
     x_land = ends["rear"][1] + ends["rear"][2] / 2 if "rear" in ends else X0
+    # A corner part's cut that meets its corner's line ends there: the slab goes on into the next part.
+    mitred: dict[str, str] = {}
+    got = clip_segment((X0, yc), (X1, yc), _mitre(d)) if _mitre(d) else None
+    if got:
+        lo, hi = sorted((got[0][0], got[1][0]))
+        for kind, past, at in (("front", hi < x_sea - 1.0, hi), ("rear", lo > x_land + 1.0, lo)):
+            if past:
+                c = min(d["corner"], key=lambda c: abs(_side((at, yc), c["plane"])))
+                mitred[kind] = c["beyond"]
+                ends.pop(kind, None)
+                x_sea, x_land = (at, x_land) if kind == "front" else (x_sea, at)
     sx0, sx1 = -x_sea, -x_land  # the slab's ends on the sheet
     v.line("concrete", (sx0, 0.0), (sx1, 0.0))
     v.line("concrete", (sx0, h), (sx1, h))
     for kind, sx in (("front", sx0), ("rear", sx1)):
-        if kind not in ends:
+        if kind in mitred:  # dash-dot, beyond the bars' laps past it
+            v.line("zones", (sx, -4 * s), (sx, h + 4 * s))
+        elif kind not in ends:
             v.line("concrete", (sx, 0.0), (sx, h))
     for kind, (_, c, w, ys, yt) in ends.items():
         inner, outer = (-(c - w / 2), -(c + w / 2)) if kind == "front" else (-(c + w / 2), -(c - w / 2))
@@ -4898,7 +5341,10 @@ def _long_section(
     ]
 
     def reach(kind: str, phi: float) -> float:
-        """How far a slab bar runs on past the slab's end into the beam there (to 50 short of it if none)."""
+        """How far a slab bar runs on past the slab's end into the beam there (to 50 short of it if none;
+        the lap past a corner's line)."""
+        if kind in mitred:
+            return st.lap_factor * phi
         return min(st.lap_factor * phi, ends[kind][2] - 75.0) if kind in ends else -50.0
 
     length = sx1 - sx0
@@ -4941,9 +5387,11 @@ def _long_section(
         for group in groups.values():
             for j, x in enumerate(group):
                 tail = f" {x['suffix']}" if x["suffix"] else ""
-                words = [f"{x['mark']} ø{_mm(x['phi'])} mm @{_mm(x['sp'])}{tail}", f"L={_mm(x['L'])}mm"]
+                b0, b1 = _cut_bar_at(x, yc) if along_x else x["bar"]  # a set cut at a corner: the bar here
+                L = round(b1 - b0, 1) if x.get("cuts") and along_x else x["L"]
+                words = [f"{x['mark']} ø{_mm(x['phi'])} mm @{_mm(x['sp'])}{tail}", f"L={_mm(L)}mm"]
                 if along_x:  # along the cut: the bar at its length and place
-                    xa, xb = -x["bar"][1], -x["bar"][0]
+                    xa, xb = -b1, -b0
                     va, vb = max(xa, sx0), min(xb, sx1)
                     prefer = va + (j + 1) / (len(group) + 1) * (vb - va)
                     runs.append(_cut_bar(bottom, x["z"], x["phi"], xa, xb, words, prefer))
@@ -4953,6 +5401,12 @@ def _long_section(
                 else:  # across the cut: dots over the width the bars are spread
                     a0, a1 = x["across"]
                     xs = _grid(max(-a1, sx0 - 1000), min(-a0, sx1 + 1000), x["sp"], -a1 + x["sp"] / 2)
+                    if x.get("cuts"):  # cut at a corner's line: the bars that reach the cut
+                        xs = [
+                            -w
+                            for w, b0, b1 in x["cuts"]
+                            if b0 - 1 <= yc <= b1 + 1 and sx0 - 1000 <= -w <= sx1 + 1000
+                        ]
                     if xs:
                         prefer = xs[(j + 1) * len(xs) // (len(group) + 1)]
                         dots.append(_cut_bar(bottom, x["z"], x["phi"], 0, 0, words, prefer, xs))
@@ -5086,6 +5540,31 @@ def _long_section(
             if not any(abs(x - px) < half + 50 for px, half in heads):
                 v.line(bar_key(lz["diameter_mm"]), (x, zb + lift(x, zb)), (x, zt))
         links.append((xa, xb, lz))
+    # Bars in X and in Y direction of one face whose depths overlap as the calculation gives them (its
+    # directions' layers are stacked each on its own): they cannot both be built so, a CHECK each face.
+    clash: dict[tuple[bool, float, float, float, float], list[float]] = {}
+    for r in runs:
+        for t in dots:
+            o = min(r["z"] + r["phi"] / 2, t["z"] + t["phi"] / 2) - max(
+                r["z"] - r["phi"] / 2, t["z"] - t["phi"] / 2
+            )
+            xs = [x for x in t["xs"] if max(r["xa"], sx0) < x < min(r["xb"], sx1)]
+            if r["bottom"] == t["bottom"] and o > 1.0 and xs:
+                clash.setdefault((r["bottom"], r["z"], r["phi"], t["z"], t["phi"]), []).extend(xs)
+    check_notes: dict[bool, list[dict[str, Any]]] = {True: [], False: []}
+    for (bottom, *_, zd, _phid), xs in clash.items():
+        if check_notes[bottom]:
+            continue
+        flat = [x for x in xs if not (bottom and lift(x, zd) > 0)] or xs
+        xm = flat[len(flat) // 2]
+        check_notes[bottom].append(
+            _note(
+                ["CHECK: BARS IN X AND Y DIRECTION", "AT OVERLAPPING DEPTHS (SEE NOTE)"],
+                [xm],
+                xm,
+                zd + (lift(xm, zd) if bottom else 0.0),
+            )
+        )
     # The words: the top bars' above, the bottom bars' below, the links' spread under them, the beams' notes.
     top_y = max([h] + [e[4] for e in ends.values()]) + 4 * s
     _callouts(v, top_notes, top_y, True)
@@ -5128,6 +5607,21 @@ def _long_section(
             )
         )
     _callouts(v, beam_notes, box(v.items)[1] - 3 * s, False)
+    if check_notes[True]:
+        _callouts(v, check_notes[True], box(v.items)[1] - 3 * s, False, 1.0)
+    corner_notes = [
+        _note(
+            [f"CORNER: {mitred[kind].upper()} PAST THIS LINE"],
+            [sx],
+            sx,
+            h + 4 * s,
+            1 if kind == "front" else -1,
+        )
+        for kind, sx in (("front", sx0), ("rear", sx1))
+        if kind in mitred
+    ]
+    if check_notes[False] or corner_notes:
+        _callouts(v, check_notes[False] + corner_notes, box(v.items)[3] + 3 * s, True, 1.0)
     v.caption += [
         f"Cut in X direction {where}; front beam (sea side) on the left, rear beam on the right",
         f"{_mm(h)} slab, soffit {_f(lv[0])}, top {_f(lv[1])}; additional bars at their layers with "
@@ -5146,6 +5640,25 @@ def _long_section(
             "rearranged"
         )
     v.caption.append("Shear links drawn straight, no hooks: ø @ spacing in X (@ spacing in Y)")
+    for kind, beyond in mitred.items():
+        x = x_sea if kind == "front" else x_land
+        v.caption.append(
+            f"At X {x / 1000:+.2f} m the cut meets the line halving the corner's turn (dash-dot): the slab "
+            f"goes on into {beyond}; the bars run {st.lap_factor:g}ø past the line"
+        )
+    if clash:
+        v.caption.append(
+            "CHECK: bars in X and in Y direction at overlapping depths (above the soffit, as the calculation "
+            "gives their layers), which cannot both be built so:"
+        )
+    for (bottom, z, phi, zd, phid), _ in sorted(
+        clash.items(), key=lambda kv: (not kv[0][0], kv[0][1], kv[0][3])
+    ):
+        o = min(z + phi / 2, zd + phid / 2) - max(z - phi / 2, zd - phid / 2)
+        v.caption.append(
+            f"{'bottom' if bottom else 'top'}: in X direction ø{_mm(phi)} at {_mm(z)} and in Y direction "
+            f"ø{_mm(phid)} at {_mm(zd)}, {_mm(o)} mm overlap: the design's layer depths to be checked"
+        )
     return v
 
 
@@ -5156,30 +5669,37 @@ def _slab_cuts(
     st: DrawingSettings,
 ) -> list[View]:
     """The long sections of SC-201, cut in X direction from the front beam to the rear beam: "SLAB
-    REINFORCEMENT AT PILES STRIP" on the pile line nearest the middle of the slab and "SLAB REINFORCEMENT
-    BETWEEN PILES STRIPS" midway to the next line (one section in the middle if no piles are under it)."""
+    REINFORCEMENT AT PILES STRIP" on the line of the slab's own piles (``_slab_heads``: not a beam's, nor
+    the next part's) nearest the middle of the slab, in a column strip where the slab has them, and "SLAB
+    REINFORCEMENT BETWEEN PILES STRIPS" through the middle of the field strip next to it (midway to the
+    next line without strips); one section in the middle if no piles are built into the slab. The words
+    say a strip only where the cut is in one."""
     bx = d.get("box_m") or {}
     if not d.get("thickness_mm") or not bx.get("X") or not bx.get("Y"):
         return []
     Y0, Y1 = (y * 1000 for y in bx["Y"])
     X0, X1 = (x * 1000 for x in bx["X"])
-    lines = sorted(
-        {
-            round(q["y"] * 1000)
-            for p in piles
-            if p.get("part") == "pile"
-            for q in p.get("positions") or []
-            if Y0 <= q["y"] * 1000 <= Y1 and X0 - 1500 <= q["x"] * 1000 <= X1 + 1500
-        }
-    )
-    mid = (Y0 + Y1) / 2
+    planes = _mitre(d)
+
+    def meets(y: float) -> bool:
+        """The cut at Y = y runs through the slab (on a corner part's own side)."""
+        return Y0 - 1 <= y <= Y1 + 1 and (not planes or clip_segment((X0, y), (X1, y), planes) is not None)
+
+    lines = sorted({round(q["y"] * 1000) for _, q in _slab_heads(d, piles, beams) if meets(q["y"] * 1000)})
+    outline = _slab_outline(d)
+    mid = (min(p[1] for p in outline) + max(p[1] for p in outline)) / 2
     if not lines:
         return [
             _long_section(
                 d, piles, beams, st, mid, "slab reinforcement in X direction", f"at Y {mid / 1000:+.2f} m"
             )
         ]
-    at = min(lines, key=lambda y: abs(y - mid))
+    bands = _strip_bands(d)
+
+    def within(y: float, kind: str) -> bool:
+        return any(a - 1 <= y <= b + 1 for a, b in bands[kind])
+
+    at = min([y for y in lines if within(y, "column")] or lines, key=lambda y: abs(y - mid))
     out = [
         _long_section(
             d,
@@ -5188,14 +5708,29 @@ def _slab_cuts(
             st,
             at,
             "slab reinforcement at piles strip",
-            f"through the column strip on the pile line Y {at / 1000:+.2f} m",
+            ("through the column strip " if within(at, "column") else "")
+            + f"on the pile line Y {at / 1000:+.2f} m",
         )
     ]
-    i = lines.index(at)
-    near = [lines[j] for j in (i - 1, i + 1) if 0 <= j < len(lines)]
-    if near:
-        other = min(near, key=lambda y: abs((y + at) / 2 - mid))
-        yc = (at + other) / 2
+    yc = None
+    field = [(a + b) / 2 for a, b in bands["field"] if meets((a + b) / 2)]
+    if field:  # the middle of the field strip next to the cut at piles (the nearer the slab's middle)
+        yc = min(field, key=lambda y: (abs(y - at), abs(y - mid)))
+    else:
+        i = lines.index(at)
+        near = [lines[j] for j in (i - 1, i + 1) if 0 <= j < len(lines)]
+        if near:
+            other = min(near, key=lambda y: abs((y + at) / 2 - mid))
+            yc = (at + other) / 2
+    if yc is not None:
+        below = [y for y in lines if y < yc - 1]
+        above = [y for y in lines if y > yc + 1]
+        if below and above:
+            between = f", between the pile lines Y {max(below) / 1000:+.2f} and {min(above) / 1000:+.2f} m"
+        elif below or above:
+            between = f", beside the pile line Y {(max(below) if below else min(above)) / 1000:+.2f} m"
+        else:
+            between = ""
         v = _long_section(
             d,
             piles,
@@ -5203,24 +5738,42 @@ def _slab_cuts(
             st,
             yc,
             "slab reinforcement between piles strips",
-            f"through the field strip at Y {yc / 1000:+.2f} m, between the pile lines Y "
-            f"{min(at, other) / 1000:+.2f} and {max(at, other) / 1000:+.2f} m",
+            ("through the field strip " if within(yc, "field") else "") + f"at Y {yc / 1000:+.2f} m{between}",
         )
         v.stack = True
         out.append(v)
     return out
 
 
-def _slab_pile_section(d: dict[str, Any], piles: list[dict[str, Any]], st: DrawingSettings) -> list[View]:
+def _slab_pile_section(
+    d: dict[str, Any],
+    piles: list[dict[str, Any]],
+    st: DrawingSettings,
+    beams: list[dict[str, Any]] | None = None,
+) -> list[View]:
     """The office's typical connection between the slab and the piles: a section across X through the head
-    of the largest pile under the slab (x from the pile's axis, y up from the soffit): bottom bars cranked
-    over the pile head where it sits above them, top bars, bars in Y direction cut as dots, the slab's
-    shear links as lines, the pile's top bars into the slab and its spiral."""
+    of the largest pile built into the slab (``_slab_heads``; of those with a connection to it, the
+    largest), x from the pile's axis, y up from the soffit: bottom bars cranked over the pile head where it
+    sits above them, top bars, bars in Y direction cut as dots, the slab's shear links as lines, the
+    pile's top bars into the slab and its spiral. A pile with no connection to the slab in the bar file
+    is drawn without its bars, and said so."""
     h = d.get("thickness_mm") or 0
-    under = [p for p in piles if p.get("part") == "pile"]
+    hosted = _slab_heads(d, piles, beams or [])
+    under: list[dict[str, Any]] = []
+    for p, _ in hosted:
+        if not any(p is u for u in under):
+            under.append(p)
     if not h or not under:
         return []
-    pile = max(under, key=lambda p: p["diameter_mm"])
+
+    def joined(p: dict[str, Any]) -> bool:
+        return any(
+            ((q or {}).get("connection") or {}).get("host") == d["element"] and q["connection"].get("rows")
+            for pp, q in hosted
+            if pp is p
+        )
+
+    pile = max([p for p in under if joined(p)] or under, key=lambda p: p["diameter_mm"])
     D = pile["diameter_mm"]
     into = st.pile_into_slab
     half = D / 2 + 1500
@@ -5304,13 +5857,14 @@ def _slab_pile_section(d: dict[str, Any], piles: list[dict[str, Any]], st: Drawi
     conn = next(
         (
             q["connection"]
-            for q in pile.get("positions") or []
-            if (q or {}).get("connection") and q["connection"].get("host") == d["element"]
+            for pp, q in hosted
+            if pp is pile and (q or {}).get("connection") and q["connection"].get("host") == d["element"]
         ),
         None,
     )
     runs = pile.get("runs") or []
     rows = runs[0]["rows"] if runs else []
+    bars_shown = bool(conn and rows and conn.get("host_soffit_m") is not None and conn.get("rows"))
     if conn and rows and conn.get("host_soffit_m") is not None and conn.get("rows"):
         row, c = rows[0], conn["rows"][0]
         y_top = (c["bar_top_m"] - conn["host_soffit_m"]) * 1000
@@ -5340,11 +5894,7 @@ def _slab_pile_section(d: dict[str, Any], piles: list[dict[str, Any]], st: Drawi
                 y -= pitch
     # The shear links where this pile's heads are (the zone holding most of them; the heavier if even).
     links = [z for z in d.get("links") or [] if z.get("diameter_mm") and z.get("sx_mm")]
-    heads = [
-        (q["x"], q["y"])
-        for q in pile.get("positions") or []
-        if ((q or {}).get("connection") or {}).get("host", d["element"]) == d["element"]
-    ]
+    heads = [(q["x"], q["y"]) for pp, q in hosted if pp is pile]
 
     def holds(z: dict[str, Any]) -> int:
         return sum(
@@ -5389,6 +5939,25 @@ def _slab_pile_section(d: dict[str, Any], piles: list[dict[str, Any]], st: Drawi
             xc = -x_crank - run / 2
             notes.append(_note([f"SLOPE 1:{CRANK_SLOPE:g} MAX"], [xc], xc, zb + shift / 2, -1))
         _callouts(v, notes, -4 * s, False)
+    if not bars_shown:  # no pile of this slab has its connection in the bar file: no bars made up
+        _callouts(
+            v,
+            [
+                _note(
+                    ["CHECK: NO CONNECTION OF THE PILES TO", "THIS SLAB: PILE BARS NOT SHOWN"],
+                    [D / 4],
+                    D / 4,
+                    -600.0,
+                )
+            ],
+            box(v.items)[1] - 3 * s,
+            False,
+            1.0,
+        )
+        v.caption.append(
+            f"CHECK: no pile under {d['element']} has its connection to it in the results (the Clashes "
+            f"check finds the slab or beam over each head): {pile['element']}'s bars into the slab not shown"
+        )
     if shift > 0:
         v.caption.append(
             f"Pile head {_mm(into)} into the slab: bottom bars cranked up {_mm(shift)} over it "
@@ -5738,13 +6307,6 @@ def drawings(
     )
 
 
-# Until the corner deck plans are cut at the mitre and their bar marks numbered across the parts.
-CORNER_SLAB_CHECK = (
-    "CHECK: draft for a corner part: the plan is not yet cut at the corner's mitre and the bar marks may"
-    " repeat in the other part; not for issue"
-)
-
-
 def from_cages(
     data: dict[str, Any],
     settings: DrawingSettings,
@@ -5774,7 +6336,7 @@ def from_cages(
             for v in own:
                 v.caption.append(_frame_words(b["frame"]))
         views += own
-    for d in data["slabs"]:
+    for d in _part_slabs(data, settings):  # (a corner part's with where it stops; marks numbered on)
         local = piles_in(data["piles"], d.get("frame"))
         slab = _flagged(
             _slab_views(d, local, settings, [b for b in data["beams"] if _part_name(b) == _part_name(d)]), d
@@ -5782,7 +6344,6 @@ def from_cages(
         if d.get("frame"):
             for v in slab:
                 v.caption.append(_frame_words(d["frame"]))
-                v.caption.append(CORNER_SLAB_CHECK)
         slab += [_manhole_view(d, m) for m in d.get("manholes") or []]
         slab += [
             _room_view(
