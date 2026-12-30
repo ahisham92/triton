@@ -14,7 +14,16 @@ from collections.abc import Iterable
 from typing import Any
 
 from .furniture_inputs import costing_left_out
-from .project import BeamInput, CombiWallInput, DiaphragmWallInput, PileInput, Project, Section, SlabInput
+from .project import (
+    BeamInput,
+    CombiWallInput,
+    DiaphragmWallInput,
+    PileInput,
+    Project,
+    Section,
+    SheetPileInput,
+    SlabInput,
+)
 
 _SECTION_OWN = {
     "id",
@@ -98,6 +107,10 @@ PLATE_CHECK_RULE = (
 JOINT_CHECK_RULE = "independent check: every pile at a joint, the largest shear shown, torsion in beam joints"
 WALL_CHECK_RULE = "independent check: horizontal bars and shared nodes counted in the result"
 MATCHING_RULE = "N, V, M and T checked together act at one place in one combination"
+SPW_SHARED_NODE_RULE = (
+    "sheet pile walls: a node shared by two plates keeps each plate's result; a lone node's moment slope "
+    "from its nearest neighbour; k2 1.11 for class 1 and 2 Z-piles"
+)
 BEAM_N_RULE = "beam N: the peak node's own N x the design width, as the office sheets"
 
 
@@ -181,8 +194,7 @@ def fingerprint(project: Project, section: Section, workbook: dict[str, Any] | N
         if own.get("beta_b") == 0.8 and own.get("beta_d") == 0.55:
             own.pop("beta_b")  # the defaults (U-piles only): walls designed before them keep their hash
             own.pop("beta_d")
-        if own.get("tube_forces") == "largest_together":
-            own.pop("tube_forces")  # the default: combi walls designed before it keep their hash
+        # tube_forces stays in the hash: corresponding values (2026-12-30) redesign every combi wall once.
         if own.get("punching_fix") == "bars":
             own.pop("punching_fix")  # the default: designs made before it keep their hash
         if own.get("punching_per") == "type":
@@ -231,6 +243,10 @@ def fingerprint(project: Project, section: Section, workbook: dict[str, Any] | N
         openings = isinstance(element, SlabInput) and (element.manholes or element.channels)
         if isinstance(element, BeamInput | DiaphragmWallInput) or openings:
             value = [value, MATCHING_RULE]
+        if isinstance(element, SheetPileInput):
+            # Results at nodes shared by neighbouring plates were cut to the first plate's (2026-12-30):
+            # walls designed before ask for a redesign.
+            value = [value, SPW_SHARED_NODE_RULE]
         parts[name] = _hash([value, sorted(each.items())] if each else value)
     if project.approach is not None:
         rear = _rear_beam(section)

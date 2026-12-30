@@ -335,3 +335,44 @@ def test_a_u_pile_wall_takes_its_beta_factors():
     z1 = design_spw("SPW", SheetPileInput(), 355.0, _sheets(), uf_summary=False)
     z2 = design_spw("SPW", SheetPileInput(beta_b=0.5), 355.0, _sheets(), uf_summary=False)
     assert z1["uf"] == z2["uf"]
+
+
+def test_a_node_shared_by_two_plates_keeps_each_plates_result():
+    # Plaxis gives a node between two plates once per plate, with each plate's own values: the second
+    # plate's larger moment must not be dropped as a repeat.
+    base = _sheets(n=0.0)
+    sheets = {}
+    for c, sh in base.items():
+        f = sh.frame
+        twin = f.iloc[[20]].assign(M_11=f["M_11"].abs().max() * 3)
+        sheets[c] = SheetData(sh.name, None, pd.concat([f, twin], ignore_index=True))
+    one = design_spw("SPW", SheetPileInput(), 355.0, base, uf_summary=False)
+    two = design_spw("SPW", SheetPileInput(), 355.0, sheets, uf_summary=False)
+    assert two["uf"] > one["uf"] * 1.15
+
+
+def test_bending_with_n_is_continuous_at_k1_for_z_piles():
+    # EN 1993-5 5.2.3 (11): class 1 and 2 Z-piles MN,Rd = 1.11 Mc,Rd (1 - NEd / Npl,Rd), so just over
+    # k1 = 0.10 the resistance is still about Mc,Rd.
+    p = reduced("AZ 26-700", 0.0)
+    o = Options(fy=355, buckling_length=0.1)
+    r0 = evaluate(p, 700, o, [800.0], [0.0], [0.0])
+    npl = float(r0["Npl"][0])
+    r = evaluate(p, 700, o, [800.0], [0.0], [0.101 * npl])
+    assert r["class"][0] <= 2
+    assert r["bending_axial"][0] == pytest.approx(r0["bending"][0], rel=0.003)
+
+
+def test_a_lone_node_takes_its_neighbours_moment_slope():
+    from triton.design.spw_design import moment_slope
+
+    f = pd.DataFrame(
+        {
+            "combination": "C",
+            "X": [0.0, 0.0, 0.0, 0.3],
+            "Y": 0.0,
+            "Z": [0.0, -1.0, -2.0, -1.0],
+            "M_11": [0.0, 50.0, 100.0, 70.0],
+        }
+    )
+    assert moment_slope(f).tolist() == [50.0, 50.0, 50.0, 50.0]
