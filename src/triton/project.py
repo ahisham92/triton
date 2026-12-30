@@ -618,6 +618,14 @@ _MAIN_BARS = (
     "Tick the sizes this element may use, e.g. only 25 and 32. None ticked: the project's bars "
     "(Design settings)."
 )
+_TOP_OF_CONCRETE = (
+    "Empty: from the Plaxis plate level and the Clashes setting (top of concrete or mid-depth)."
+)
+
+
+def _top_of_concrete() -> Field:
+    """A beam's or slab's own top of concrete (m): its soffit is this less its depth or thickness."""
+    return _m("Top of concrete level", None, description=_TOP_OF_CONCRETE)
 
 
 class _ConcreteSection(_Model):
@@ -1420,6 +1428,7 @@ class SlabInput(_ConcreteSection):
         json_schema_extra={"unit": "mm"},
     )
     thickness: float = _mm("Slab thickness", 700.0, gt=0)
+    top_level: float | None = _top_of_concrete()
     positive_moment: Literal["project", "sagging", "hogging"] = Field(
         "project",
         title="Positive plate moments (this element)",
@@ -1865,6 +1874,7 @@ class BeamInput(_ConcreteSection):
         "Beam width", None, gt=0, description="Empty: the beam's width in the Plaxis model."
     )
     depth: float = _mm("Beam depth", 2000.0, gt=0)
+    top_level: float | None = _top_of_concrete()
     cover: float | None = _mm("Cover to links", None, gt=0, description=_PROJECT_VALUE)
     positive_moment: Literal["project", "sagging", "hogging"] = Field(
         "project",

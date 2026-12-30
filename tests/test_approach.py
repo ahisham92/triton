@@ -252,7 +252,7 @@ def test_later_beam_options_at_their_defaults_keep_the_approach_slab_current():
     s.elements = {"Rear Beam": BeamInput(kind="rear_beam", width=2000, depth=2000)}
     p.approach = ApproachSlabInput()
     rear = s.elements["Rear Beam"].model_dump(mode="json")
-    for key in ("target_utilisation", "link_utilisation", "main_bars"):
+    for key in ("target_utilisation", "link_utilisation", "main_bars", "top_level"):
         rear.pop(key)
     # The hash approach slabs had before these beam options existed.
     assert fresh.fingerprint(p, s, None)[fresh.APPROACH] == fresh._hash(

@@ -207,7 +207,9 @@ export async function renderSequence(host, h) {
         const mid = { [along]: cut, [across]: (b[across][0] + b[across][1]) / 2 };
         const [s0, d0] = sdOf(mid.X, mid.Y);
         const ends = [b[across][0], b[across][1]].map((v) => sdOf(along === "X" ? cut : v, along === "X" ? v : cut)[1]);
-        spots[work] = { s: s0, d: d0, top: b.Z[1], rear: Math.max(...ends) };
+        // On the concrete: the top of concrete level set on the element (site3d.sizes own_top), else the
+        // plate, as before (a top level given on the Clashes tab does not move the plant).
+        spots[work] = { s: s0, d: d0, top: site?.sizes?.[e.element]?.own_top ?? b.Z[1], rear: Math.max(...ends) };
       }
     }
     const L = site?.levels || {};

@@ -85,6 +85,17 @@ def _rear_beam(section: Section) -> Any:
     return next((e for e in section.elements.values() if getattr(e, "kind", None) == "rear_beam"), None)
 
 
+def _plate_tops(section: Section) -> dict[str, list[float]]:
+    """The decks and beams with their own top of concrete level, with their thickness or depth: a pile with
+    no top level of its own takes its top level from the one over it, that level less that thickness or
+    depth (design/pile_heads.py), so a change in either moves the pile head."""
+    return {
+        n: [e.top_level, e.thickness if isinstance(e, SlabInput) else e.depth]
+        for n, e in section.elements.items()
+        if isinstance(e, BeamInput | SlabInput) and e.top_level is not None
+    }
+
+
 def _settings_left_out(project: Project) -> dict:
     """Design settings the fingerprint leaves out: joints (their own part), and settings added later
     while they are empty, so designs run before they existed stay fresh."""
@@ -163,9 +174,12 @@ def fingerprint(project: Project, section: Section, workbook: dict[str, Any] | N
             # Only when the Furniture tab places something, so earlier designs keep their hash.
             + ([spots] if (spots := _furniture_spots(project, section)) else [])
         )
+    tops = _plate_tops(section)
     for name, element in section.elements.items():
         cage = section.user_cages.get(name) or section.beam_cages.get(name) or section.slab_strips.get(name)
         own = element.model_dump(mode="json")
+        if own.get("top_level") is None and isinstance(element, BeamInput | SlabInput):
+            own.pop("top_level", None)  # from the plate: designs made before it keep their hash
         own_keys = ("rooms", "manholes", "channels", "construction_joints", "punching_piles")
         for key in own_keys + ("link_size", "link_spacing", "station_thicknesses"):
             if not own.get(key):
@@ -231,6 +245,8 @@ def fingerprint(project: Project, section: Section, workbook: dict[str, Any] | N
             # Link pitches of 100, 150 or 200 mm only, and the size with the least link steel
             # (Ahmed, 2026-09-27): piles designed before ask for a redesign.
             value = [value, PILE_LINKS_RULE]
+            if element.head_level is None and tops:
+                value = [value, {"plate tops": tops}]  # its top level from the deck or beam over it
         top = "head_level" if isinstance(element, PileInput) else "top_level_to_ignore"
         if isinstance(element, (PileInput, CombiWallInput)) and getattr(element, top) is not None:
             # A pile with no Plaxis point at its top level is read there, between the points below and
@@ -286,6 +302,7 @@ def _rear_for_approach(rear: BeamInput) -> dict:
             d.pop(key)
     if not d.get("main_bars"):
         d.pop("main_bars", None)
+    d.pop("top_level", None)  # the beam's levels: the approach slab does not read them
     return d
 
 
@@ -297,6 +314,7 @@ def supports(section: Section) -> dict[str, str]:
     """What each beam and slab takes from the other elements: the piles' and king piles' sizes and
     head levels (supports, punching) and which elements the section has. A change there redesigns
     the beams and slabs, as their own inputs do."""
+    tops = _plate_tops(section)
     under = [
         [name, type(e).__name__]
         + (
@@ -306,6 +324,8 @@ def supports(section: Section) -> dict[str, str]:
             if isinstance(e, CombiWallInput)
             else []
         )
+        # A pile with no top level takes it from the deck or beam over it, when that has its own.
+        + ([tops] if isinstance(e, PileInput) and e.head_level is None and tops else [])
         for name, e in section.elements.items()
     ]
     h = _hash(under)

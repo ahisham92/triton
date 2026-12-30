@@ -52,7 +52,7 @@ from .edges import leave_out_outside
 from .edges import note as edge_note
 from .governing import steel_sets, uls_frame
 from .peaks import treat_peaks
-from .pile_heads import assumed_heads
+from .pile_heads import assumed_heads, plate_outside
 from .piles import design_pile
 from .slabs import design_slab_meshes
 from .spw_design import design_spw
@@ -647,12 +647,22 @@ def _design(
             else:
                 b = design_beam(*args, section.beam_cages.get(key), **more)
             b["notes"][:0] = [n for n in (_multiplier_note(section, own), _zone_note(section)) if n]
+            if element.top_level is not None:
+                b["top_level_m"] = element.top_level  # its own top of concrete: drawings, bar file, clashes
+                if (outside := plate_outside(b.get("level_m"), element.top_level, element.depth)) is not None:
+                    b["notes"].append(outside)
             if lengths and element.restraint_factor is None:
                 b["notes"].append(joint_note(element, placed.joint_spacing))
             if lengths and isinstance(b.get("restraint"), dict):  # none: no ULS results, or no bars fit
                 b["restraint"]["length_from"] = "expansion joints"
             if element.construction_joints and not standard:
-                top = beam_top(section.clashes, name, b.get("level_m") or 0.0, float(b.get("depth_mm") or 0))
+                top = beam_top(
+                    section.clashes,
+                    name,
+                    b.get("level_m") or 0.0,
+                    float(b.get("depth_mm") or 0),
+                    element.top_level,
+                )
                 b["construction_joints"] = add_weights(
                     for_beam(
                         name,
@@ -723,6 +733,12 @@ def _design(
                 in_use(section.drawn, key, name),
             )
             d["notes"][:0] = [n for n in (_multiplier_note(section, own), _zone_note(section)) if n]
+            if element.top_level is not None:
+                d["top_level_m"] = element.top_level  # its own top of concrete: drawings, bar file, clashes
+                if (
+                    outside := plate_outside(d.get("level_m"), element.top_level, element.thickness)
+                ) is not None:
+                    d["notes"].append(outside)
             sd = d.get("strip_design") or {}
             if i == ref and shared is None and sd.get("stations"):
                 shared = ([float(b) for b in sd["stations"][1:-1]], part.name, False)

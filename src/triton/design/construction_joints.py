@@ -949,8 +949,12 @@ def for_beam(
     return beam_joints(name, beam, settings, design, uls, top_level)
 
 
-def beam_top(rule: Any, name: str, level: float, depth_mm: float) -> float:
-    """The beam's top level (m): the plate is at mid-depth unless the Clashes tab says otherwise."""
+def beam_top(rule: Any, name: str, level: float, depth_mm: float, own: float | None = None) -> float:
+    """A beam's or deck's top of concrete (m): ``own``, the top of concrete level set on the element,
+    when there is one; else a top level given for it on the Clashes tab; else from its Plaxis plate
+    level ``level`` with the Clashes tab's plate level (the top of the concrete, or its mid-depth)."""
+    if own is not None:
+        return float(own)
     if name in rule.top_levels:
         return float(rule.top_levels[name])
     return level if rule.plate_level == "top" else level + depth_mm / 2e3

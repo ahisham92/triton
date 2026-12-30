@@ -173,8 +173,8 @@ def _extent(g: dict[str, Any]) -> dict[str, list[float]] | None:
 def sizes(section: Section, geometry: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Each element's real size for drawing it extruded (m): ``round`` for piles and king piles (the
     diameter), else ``t`` (the thickness or depth across its plate), ``w`` (a beam's width, when given),
-    ``at`` (the Plaxis plate at mid-depth or at the top) and ``top`` (a top of concrete given on the
-    Clashes tab)."""
+    ``at`` (the Plaxis plate at mid-depth or at the top), ``top`` (the top of concrete level set on the
+    element, else one given on the Clashes tab) and ``own_top`` (only the one set on the element)."""
     top = section.clashes.plate_level
     out: dict[str, dict[str, Any]] = {}
     for g in geometry:
@@ -197,20 +197,25 @@ def sizes(section: Section, geometry: list[dict[str, Any]]) -> dict[str, dict[st
             item: dict[str, Any] = {"t": depth / 1000, "at": top}
             if isinstance(el, BeamInput) and el.width:
                 item["w"] = el.width / 1000
-            if name in section.clashes.top_levels:
+            if el.top_level is not None:
+                item["top"] = item["own_top"] = float(el.top_level)
+            elif name in section.clashes.top_levels:
                 item["top"] = float(section.clashes.top_levels[name])
             out[name] = item
     return out
 
 
 def _soffit(section: Section, geometry: list[dict[str, Any]]) -> float | None:
-    """Underside of the deck: the slab's plate level less its thickness (plates at mid-depth, or at
-    the top when the Clashes tab says so)."""
+    """Underside of the deck: the slab's top of concrete level less its thickness, where it is set on the
+    slab; else its plate level less its thickness (plates at mid-depth, or at the top when the Clashes tab
+    says so)."""
     top = section.clashes.plate_level == "top"
     out = []
     for g in geometry:
         el = section.elements.get(g["element"])
-        if isinstance(el, SlabInput) and g.get("box"):
+        if isinstance(el, SlabInput) and el.top_level is not None:
+            out.append(el.top_level - el.thickness / 1000)
+        elif isinstance(el, SlabInput) and g.get("box"):
             z = g["box"]["Z"][0]
             out.append(z - el.thickness / 1000 * (1.0 if top else 0.5))
     return min(out) if out else None

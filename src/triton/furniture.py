@@ -110,7 +110,9 @@ def berth_frame(project: Project, section: Section, geometry: list[dict[str, Any
     concrete_grade = (fb_el.concrete if fb_el else None) or project.design.materials.concrete
     plate = fbox["Z"][1]
     cope = plate if section.clashes.plate_level == "top" else plate + fdepth / 2e3
-    if fb and fb[0] in section.clashes.top_levels:
+    if fb and fb[1].top_level is not None:  # the front beam's own top of concrete level
+        cope = float(fb[1].top_level)
+    elif fb and fb[0] in section.clashes.top_levels:
         cope = float(section.clashes.top_levels[fb[0]])
     rear = None
     if rb and rb[0] in by and (rbox := extent(by[rb[0]])):

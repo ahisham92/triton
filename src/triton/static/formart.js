@@ -202,6 +202,9 @@ const pileArt = (e, h) => {
     <text x="200" y="90" class="pa-s">top level ${e.head_level == null ? "not set: every result is used" : `${n(e.head_level, 2)} m (slab soffit)`}</text>
     <text x="200" y="110" class="pa-s">crack width limit ${n(e.crack_width_limit, 2)} mm (QP)</text>`, "Pile section");
 };
+// The element's own top of concrete level and the soffit under it, or where the levels come from.
+const topWords = (top, depth) => top == null ? "top of concrete from the Plaxis plate (Clashes setting)"
+  : `top of concrete ${n(top, 2)} m · soffit ${n(top - depth / 1000, 2)} m`;
 const beamArt = (e, h) => {
   const b = e.width || 2000, d = e.depth || 2000, cov = e.cover ?? h.design?.durability?.covers?.beams ?? 50;
   const s = 120 / Math.max(b, d), W = b * s, H = d * s;
@@ -212,7 +215,8 @@ const beamArt = (e, h) => {
     <text x="${100 + W}" y="30" class="pa-t">Beam cross-section</text>
     <text x="${100 + W}" y="50" class="pa-s">cover ${n(cov)} mm${e.cover == null ? " (project value)" : ""} · links Ø${n(e.link_diameter)}</text>
     <text x="${100 + W}" y="70" class="pa-s">crack limits: top ${n(e.crack_width_limit, 2)} · bottom ${n(e.crack_width_limit_bottom, 2)} mm</text>
-    <text x="${100 + W}" y="90" class="pa-s">joints every ${n(e.joint_spacing, 1)} m · restraint R ${e.restraint_factor == null ? "ACI (empty)" : n(e.restraint_factor, 2)}</text>`, "Beam section");
+    <text x="${100 + W}" y="90" class="pa-s">joints every ${n(e.joint_spacing, 1)} m · restraint R ${e.restraint_factor == null ? "ACI (empty)" : n(e.restraint_factor, 2)}</text>
+    <text x="${100 + W}" y="110" class="pa-s">${topWords(e.top_level, d)}</text>`, "Beam section");
 };
 const slabArt = (e, h) => {
   const t = e.thickness || 700, cv = h.design?.durability?.covers || {};
@@ -220,12 +224,14 @@ const slabArt = (e, h) => {
   const s = 0.12, H = t * s;
   const cs = e.column_strip_width || 2.2, fs = e.field_strip_width || 2;
   const strips = e.strips === "column_and_field";
-  return svg(620, 180, defs + `<rect x="20" y="20" width="260" height="${H}" fill="url(#pa-conc)" stroke="${C.concrete}"/>
+  const ty = Math.max(176, 86 + H); // the levels line under the pile blocks (down to 70 + H), however thick
+  return svg(620, Math.max(180, ty + 4), defs + `<rect x="20" y="20" width="260" height="${H}" fill="url(#pa-conc)" stroke="${C.concrete}"/>
     <line x1="20" x2="280" y1="${20 + ct * s + 3}" y2="${20 + ct * s + 3}" stroke="${C.bar}" stroke-width="3"/>
     <line x1="20" x2="280" y1="${20 + H - cb * s - 3}" y2="${20 + H - cb * s - 3}" stroke="${C.bar}" stroke-width="3"/>
     ${dim(292, 20, 292, 20 + H, `${n(t)} mm`, { side: 1 })}
     <rect x="80" y="${20 + H}" width="40" height="50" fill="url(#pa-conc)" stroke="${C.concrete}"/><rect x="200" y="${20 + H}" width="40" height="50" fill="url(#pa-conc)" stroke="${C.concrete}"/>
     <text x="20" y="14" class="pa-t">Slab: covers ${n(ct)} top / ${n(cb)} bottom mm</text>
+    <text x="20" y="${ty}" class="pa-s">${topWords(e.top_level, t)}</text>
     <text x="360" y="14" class="pa-t">${strips ? "Column and field strips (plan)" : "One uniform slab (plan)"}</text>
     ${strips ? [0, 1, 2, 3, 4].map((i) => {
       const col = i % 2 === 0, w = (col ? cs : fs) * 22, x = 360 + [0, cs, cs + fs, 2 * cs + fs, 2 * cs + 2 * fs].map((v) => v * 22)[i];
@@ -259,7 +265,7 @@ const dwallArt = (e) => svg(620, 130, defs + `<rect x="40" y="14" width="46" hei
   <text x="120" y="94" class="pa-s">top level ${e.top_level == null ? "not set" : `${n(e.top_level, 2)} m`} · crack limits ${n(e.crack_width_limit, 2)} front / ${n(e.crack_width_limit_back, 2)} back mm</text>`, "Diaphragm wall section");
 
 const BEAM_PAGES = [
-  { title: "Size and cover", keys: ["width", "depth", "cover", "link_diameter", "concrete"], intro: "The beam's cross-section, its concrete and cover. Empty values use the project's.", art: beamArt },
+  { title: "Size and cover", keys: ["width", "depth", "top_level", "cover", "link_diameter", "concrete"], intro: "The beam's cross-section, its top of concrete, its concrete and cover. Empty values use the project's.", art: beamArt },
   { title: "Plaxis results", keys: ["positive_moment", "spikes", "spike_ratio"], intro: "How the Plaxis plate results are read: the moment sign, and whether spikes are kept or removed." },
   { title: "Cracking", keys: ["crack_width_limit", "crack_width_limit_bottom", "joint_spacing", "restraint_factor"], intro: "Crack width limits on each face and the restraint check along the beam." },
   { title: "Spare capacity and bars", keys: ["target_utilisation", "link_utilisation", "main_bars"], intro: "Spare capacity to keep in the main bars and in the links, and the bar sizes this element may use." },
@@ -271,7 +277,7 @@ export const ELEMENT_PAGES = {
   rear_beam: BEAM_PAGES,
   transverse_beam: BEAM_PAGES,
   slab: [
-    { title: "Thickness and covers", keys: ["concrete", "thickness", "cover_top", "cover_bottom", "crack_width_limit", "crack_width_limit_bottom"], intro: "The slab section. Empty values use the project's.", art: slabArt },
+    { title: "Thickness and covers", keys: ["concrete", "thickness", "top_level", "cover_top", "cover_bottom", "crack_width_limit", "crack_width_limit_bottom"], intro: "The slab section and its top of concrete. Empty values use the project's.", art: slabArt },
     { title: "Strips and stations", keys: ["strips", "strip_direction", "column_strip_width", "field_strip_width", "stations", "station_thicknesses", "positive_moment", "zone_size", "peaks", "twisting", "min_zone_length", "corner_zone", "corner_zone_length"], intro: "How the slab is cut into column and field strips and design stations." },
     { title: "Bar layout", keys: ["target_utilisation", "main_bars", "layout_bottom_x", "layout_bottom_y", "layout_top_x", "layout_top_y", "mesh_bottom_x", "mesh_bottom_y", "mesh_top_x", "mesh_top_y"], intro: "The basic mesh on each face and whether additional bars go on top of it." },
     { title: "Punching and shear", keys: ["link_utilisation", "punching_thickness", "punching_piles", "punching_per", "punching_fix", "punching_depths", "punching_face_beta", "shear_links", "shear_in_tension"], intro: "Punching round the pile heads and one-way shear." },

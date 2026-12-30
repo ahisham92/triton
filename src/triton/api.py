@@ -2823,7 +2823,7 @@ def clash_calc(
     if head is None:
         raise HTTPException(404, "No such pile head.")
     entry = _clean(c.entry(head))
-    notes = c.notes + assumptions(c.ctx.rule, c.ctx.settings)
+    notes = c.notes + assumptions(c.ctx.rule, c.ctx.settings, c.drawing)
     rep = clash_report.build_calc(project, section, entry, notes, w)
     render, media = RENDERERS[fmt]
     name = clash_report.filename(project, section, entry, w)

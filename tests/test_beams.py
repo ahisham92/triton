@@ -565,7 +565,7 @@ def test_the_beam_bar_rule_puts_only_beams_out_of_date():
         ):
             if not o.get(key):
                 o.pop(key, None)
-        for key in ("link_size", "link_spacing"):
+        for key in ("link_size", "link_spacing", "top_level"):  # the top of concrete: from the plate
             if o.get(key) is None:
                 o.pop(key, None)
         if o.get("positive_moment") == "project":

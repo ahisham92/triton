@@ -2387,8 +2387,9 @@ def _host_top(element: str, piles: list[dict[str, Any]]) -> float | None:
 
 
 def _beam_top(b: dict[str, Any], piles: list[dict[str, Any]]) -> float | None:
-    """The beam's top level (m): from a pile's connection to it, else as the export placed it with the
-    section's Clashes settings (``top_m``), else its plate level plus half its depth (an older file)."""
+    """The beam's top level (m): from a pile's connection to it, else as the export placed it (``top_m``:
+    the top of concrete level set on the beam, or from its plate with the section's Clashes settings), else
+    its plate level plus half its depth (an older file)."""
     top = _host_top(b["element"], piles)
     if top is not None:
         return top
@@ -3629,10 +3630,24 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
         " TABLE. LEVELS IN m. EACH PART'S DECK AND BEAM DRAWINGS ARE IN THAT PART'S OWN AXES, AS IN THE KEY."
     ]
     if data.get("plate_level") in ("top", "mid"):
+        own = list(
+            dict.fromkeys(
+                (e["element"], float(e["top_level_m"]))
+                for e in beams + slabs
+                if e.get("top_level_m") is not None
+            )
+        )
         notes.append(
             "DECK AND BEAM LEVELS WITH THE PLAXIS PLATES AT THEIR "
             + ("TOP OF CONCRETE" if data["plate_level"] == "top" else "MID-DEPTH")
             + " (CLASHES TAB SETTING, UNLESS A TOP LEVEL IS GIVEN THERE FOR THE ELEMENT)."
+            + (
+                " TOP OF CONCRETE SET ON THE ELEMENT: "
+                + ", ".join(f"{name.upper()} {top:+.2f}" for name, top in own)
+                + "."
+                if own
+                else ""
+            )
         )
     if grid_words:
         notes.append(
@@ -5534,6 +5549,8 @@ def _long_section(
     el, h = d["element"], d["thickness_mm"]
     X0, X1 = (x * 1000 for x in d["box_m"]["X"])
     lv = _host_levels(piles, el)
+    if lv is None and d.get("top_level_m") is not None:  # its own top of concrete level
+        lv = (d["top_level_m"] - h / 1000, d["top_level_m"])
     if lv is None:
         lm = d.get("level_m")
         lv = (lm - h / 2000, lm + h / 2000) if lm is not None else (0.0, h / 1000)
@@ -5569,6 +5586,8 @@ def _long_section(
             continue
         depth = b.get("depth_mm") or h
         blv = _host_levels(piles, b["element"])
+        if blv is None and b.get("top_level_m") is not None:  # its own top of concrete level
+            blv = (b["top_level_m"] - depth / 1000, b["top_level_m"])
         if blv is None:
             lm = b.get("level_m") if b.get("level_m") is not None else d.get("level_m")
             blv = (lm - depth / 2000, lm + depth / 2000) if lm is not None else (lv[1] - depth / 1000, lv[1])

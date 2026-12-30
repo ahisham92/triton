@@ -31,15 +31,18 @@ pile, its wall and grade.
 Beams (``beams``): the straight cage between the beam's ends along global X or
 Y, each longitudinal bar at its place in the section (y across from the
 centreline, z up from mid-depth, mm), the links, and the transverse bars of the
-top and bottom faces per metre. ``level_m`` is the plate's level in the model. Rooms cut into the
-beam (``rooms``) give their hole in the section and the bars over their length.
+top and bottom faces per metre. ``level_m`` is the plate's level in the model; ``top_m`` the beam's
+top of concrete: the top of concrete level set on the beam (``top_level_m``, only when it is set), else
+from the plate as the Clashes tab places it (``plate_level``). Rooms cut into the beam (``rooms``) give
+their hole in the section and the bars over their length.
 
 Diaphragm walls (``diaphragm_walls``, only when the section has one): one panel's cage zone by zone
 down the wall, both faces' vertical bars, the horizontal bars and the links, and the wall's line in plan.
 
 Slabs (``slabs``): per face and direction, the basic mesh and each zone of
 added bars (a plan rectangle), layer by layer with the distance of each layer
-from its face (mm), and the shear link zones.
+from its face (mm), and the shear link zones; their ``level_m``, ``top_m`` and
+``top_level_m`` as the beams'.
 
 Each pile, king pile tube, beam, slab and approach slab says whether its design
 passed (``passed``, ``utilisation``) and, where it did not or lacks bars, why
@@ -191,13 +194,16 @@ def pile_cages(
         for x, y in (what or {}).get("piles") or []
     ]
     out["end_trim_m"] = (results.get("end_trim") or {}).get("trim_m") or 0.0
-    # Each deck and beam's top of concrete as the Clashes tab places the plates (the drawings' levels).
+    # Each deck and beam's top of concrete (the drawings' levels): the level set on the element, else as
+    # the Clashes tab places the plates.
     out["plate_level"] = rule.plate_level
     for e, depth in [(b, b.get("depth_mm")) for b in out["beams"]] + [
         (d, d.get("thickness_mm")) for d in out["slabs"]
     ]:
-        if e.get("level_m") is not None:
-            e["top_m"] = round(beam_top(rule, e["element"], float(e["level_m"]), float(depth or 0.0)), 3)
+        if e.get("level_m") is not None or e.get("top_level_m") is not None:
+            level = float(e["level_m"]) if e.get("level_m") is not None else 0.0
+            own = e.get("top_level_m")
+            e["top_m"] = round(beam_top(rule, e["element"], level, float(depth or 0.0), own), 3)
     _connections(out, results, stored, rule)
     return out
 
@@ -612,6 +618,12 @@ def _frame(d: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _own_top(e: dict[str, Any]) -> dict[str, Any]:
+    """The top of concrete level set on the beam or deck (``top_level_m``), only when it is set: files of
+    elements without one stay as they were."""
+    return {} if e.get("top_level_m") is None else {"top_level_m": e["top_level_m"]}
+
+
 def _beam(b: dict[str, Any]) -> dict[str, Any]:
     cage = b["cage"]
     link = (b.get("shear") or {}).get("link") or {}
@@ -625,6 +637,7 @@ def _beam(b: dict[str, Any]) -> dict[str, Any]:
         "end_m": b.get("end_m"),
         "centre_m": b.get("centre_m"),
         "level_m": b.get("level_m"),
+        **_own_top(b),
         "width_mm": b.get("width_mm"),
         "depth_mm": b.get("depth_mm"),
         "cover_mm": b.get("cover_mm"),
@@ -745,6 +758,7 @@ def _slab(d: dict[str, Any], piles: bool = True) -> dict[str, Any]:
         **_frame(d),
         "thickness_mm": d.get("thickness_mm"),
         "level_m": d.get("level_m"),
+        **_own_top(d),
         "box_m": d.get("box"),
         "voids": _voids(d.get("voids")),
         "construction_joints": joints_for_drawing(d),
