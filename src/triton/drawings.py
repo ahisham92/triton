@@ -42,6 +42,21 @@ CRANK_SLOPE = 6.0  # cranked bars rise 1 in this
 BAR_PARAM = "DAR_BAR DIAMETER|Bar Diameter|Diameter"  # the cut bar family's size
 
 
+# Sheet groups (View.group): the views of one group share sheets, under this sheet title.
+GROUPS = {
+    "layout": "PILE LAYOUT PLAN",
+    "piles": "PILES DETAILS",
+    "beams": "BEAMS REINFORCEMENT DETAILS",
+    "slab": "SLAB REINFORCEMENT DETAILS",
+}
+
+
+def plan_pt(x: float, y: float) -> tuple[float, float]:
+    """A plan point (model X across the quay, seaward positive; Y along the berth; mm) as it is drawn on
+    every plan, as the office draws them: the berth left to right, the sea at the bottom."""
+    return (y, -x)
+
+
 def _f(v: float | None, n: int = 2) -> str:
     return "" if v is None else f"{v:+.{n}f}"
 
