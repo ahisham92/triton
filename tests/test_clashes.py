@@ -240,6 +240,100 @@ def test_bars_end_straight_in_a_beam_and_as_an_l_in_a_slab():
     assert C.bar_ends(ClashSettings(), slab, 100.0, rows)[0]["leg_m"] == 0.616
 
 
+def _rings(*rows: tuple[int, float, float], top: float = 3.5) -> list[dict]:
+    """Rows of a top run (count, Ø, radius), outer first, each with its anchorage up to ``top``."""
+    return [{"count": n, "diameter_mm": d, "radius_mm": r, "bar_top_m": top} for n, d, r in rows]
+
+
+def test_inner_rows_turn_their_l_legs_out_lower_under_the_outer_legs():
+    """Rows of L bars further in turn out under the legs outside them, by one bar and the clear gap between
+    the rows (the design's row gap, here 32 mm), as the office details them: each leg longer by what its bar
+    loses in height, so every row keeps its anchorage."""
+    slab = C.Host("Deck", "slab", 2.0, 3.0, {}, {})
+    rows = _rings((22, 32.0, 499.0), (22, 32.0, 435.0), (11, 32.0, 371.0))
+    assert C.row_gap(rows) == 32.0 and C.leg_drop(rows[0], rows[1], 32.0) == 64.0
+    ends = C.bar_ends(ClashSettings(), slab, 100.0, rows, floor_m=2.15)
+    assert [e["end_m"] for e in ends] == [2.884, 2.82, 2.756]
+    assert [e["leg_m"] for e in ends] == [0.616, 0.68, 0.744]
+    assert all(e["end_m"] + e["leg_m"] == pytest.approx(3.5) and e["short_m"] == 0 for e in ends)
+    # Rows given inner first: the same, row by row.
+    back = C.bar_ends(ClashSettings(), slab, 100.0, rows[::-1], floor_m=2.15)
+    assert back == ends[::-1]
+    # A smaller inner bar: one bar (the larger) and the gap, the rows' own gap where it is wider.
+    mixed = _rings((26, 25.0, 502.5), (26, 16.0, 437.0))
+    assert C.row_gap(mixed) == 45.0
+    low = C.bar_ends(ClashSettings(), slab, 100.0, mixed, floor_m=2.15)
+    assert low[0]["end_m"] - low[1]["end_m"] == pytest.approx(0.070, abs=1.5e-3)  # 25 + 45
+
+
+def test_inner_legs_already_clear_or_straight_are_left_where_they_are():
+    slab = C.Host("Deck", "slab", 2.0, 3.0, {}, {})
+    # The inner row's anchorage is reached under the top bars: a straight bar, nothing to turn out.
+    rows = _rings((22, 32.0, 499.0), (22, 32.0, 435.0))
+    rows[1]["bar_top_m"] = 2.8
+    ends = C.bar_ends(ClashSettings(), slab, 100.0, rows, floor_m=2.15)
+    assert ends[1] == {"end_m": 2.8, "leg_m": 0.0, "short_m": 0.0} and ends[0]["end_m"] == 2.884
+    # The outer row stops well under the inner row's leg (its anchorage reached): the leg passes over it.
+    rows = _rings((22, 32.0, 499.0), (22, 32.0, 435.0))
+    rows[0]["bar_top_m"] = 2.6
+    ends = C.bar_ends(ClashSettings(), slab, 100.0, rows, floor_m=2.15)
+    assert ends[0]["end_m"] == 2.6 and ends[1] == {"end_m": 2.884, "leg_m": 0.616, "short_m": 0.0}
+    # A short leg that does not reach the row outside it.
+    rows = _rings((22, 32.0, 499.0), (22, 32.0, 300.0), top=2.95)
+    assert C.bar_ends(ClashSettings(), slab, 100.0, rows)[1]["end_m"] == 2.884
+    # Straight bars into a beam stop under its top bars, every row at its own level, as before.
+    beam = C.Host("Rear Beam", "beam", 1.0, 3.0, {}, {})
+    rows = _rings((22, 32.0, 499.0), (22, 32.0, 435.0))
+    assert [e["end_m"] for e in C.bar_ends(ClashSettings(), beam, 100.0, rows)] == [2.884, 2.884]
+
+
+def test_inner_legs_stop_over_the_bottom_bars_in_a_thin_slab():
+    """No leg goes down into the bottom bars (or the pile head): one with no room stays there, still in the
+    way of the outer legs (the drawing flags it)."""
+    slab = C.Host("Deck", "slab", 2.0, 2.4, {}, {})
+    rows = _rings((22, 32.0, 499.0), (22, 32.0, 435.0), (11, 32.0, 371.0))
+    ends = C.bar_ends(ClashSettings(), slab, 100.0, rows, floor_m=2.15)
+    assert [e["end_m"] for e in ends] == [2.284, 2.22, 2.198]  # 2.15 + (16 + 32) mm at the lowest
+    assert all(e["end_m"] + e["leg_m"] == pytest.approx(3.5) for e in ends)
+
+
+def test_the_connection_and_the_clash_check_take_the_lower_legs():
+    """The bar file's connection, the heads the Clashes tab checks and its words agree on the levels."""
+    deck = {
+        "element": "Deck",
+        "box_m": {"X": [-5.0, 5.0], "Y": [-5.0, 5.0]},
+        "thickness_mm": 1000.0,
+        "level_m": 3.0,
+        "faces": [],
+    }
+    rows = [
+        {**r, "bar_bottom_m": -5.0, "bar_length_m": 8.5, "first_bar_angle_deg": 0.0}
+        for r in _rings((22, 32.0, 499.0), (22, 32.0, 435.0))
+    ]
+    drawing = {
+        "piles": [
+            {
+                "element": "Pile(1)",
+                "part": "pile",
+                "diameter_mm": 1200.0,
+                "head_level_m": 2.1,
+                "positions": [{"x": 0.0, "y": 0.0}],
+                "runs": [{"top_m": 2.1, "bottom_m": -5.0, "rows": rows}],
+            }
+        ],
+        "slabs": [deck],
+        "beams": [],
+    }
+    (conn,) = C.pile_connections(ClashSettings(), drawing, {})[("Pile(1)", "pile")]
+    assert [(r["bar_top_m"], r["leg_m"]) for r in conn["rows"]] == [(2.984, 0.516), (2.92, 0.58)]
+    assert [r["bar_length_m"] for r in conn["rows"]] == [8.5, 8.5]  # the same bar, its leg longer
+    (head,), _ = C.heads(ClashSettings(), DesignSettings(), drawing, {})
+    assert head.z1 == [2.984, 2.92] and head.legs_m == [0.516, 0.58]
+    text = C.connection(head)["text"]
+    assert "row 1 22Ø32 up 0.98 m, then an L leg of 0.52 m outwards under the top bars" in text
+    assert "row 2 22Ø32 up 0.92 m, then an L leg of 0.58 m outwards lower, under the legs outside it" in text
+
+
 def test_each_pile_keeps_its_connection_and_real_bar_lengths(designed):
     from copy import deepcopy
 
@@ -281,6 +375,26 @@ def test_kept_connections_from_other_settings_are_worked_out_again(designed):
     assert pile_cages("x", r, clashes=mid)["piles"][0]["positions"][0]["connection"] == kept
     now = pile_cages("x", r, clashes=ClashSettings())["piles"][0]["positions"][0]["connection"]
     assert now["host_top_m"] == pytest.approx(kept["host_top_m"] - 0.4)  # the 800 deck's top at its plate
+
+
+def test_a_kept_connection_is_dropped_where_the_model_has_nothing_over_the_head_now(designed):
+    """Kept for a deck or beam left out of the results (a pick of elements), not for one in them that is no
+    longer over the head: that one is stale (kept by an earlier design)."""
+    from copy import deepcopy
+
+    from triton.design.export import pile_cages
+
+    _, section, results = designed
+    r = deepcopy(results)
+    C.apply_connections(r, section.clashes)
+    x, y = r["piles"][0]["positions"][0]
+    r["piles"][0]["positions"][0] = [x + 1000.0, y]  # far off the deck, its kept connection still there
+    assert r["piles"][0]["connections"][0]["host"] == "Deck"
+    (p,) = pile_cages("x", r, clashes=section.clashes)["piles"]
+    assert "connection" not in p["positions"][0] and not p["connections"]
+    # Only the pile picked: its deck is not in these results, so the kept connection stands.
+    (p,) = pile_cages("x", {**r, "slabs": []}, clashes=section.clashes)["piles"]
+    assert p["positions"][0]["connection"]["host"] == "Deck"
 
 
 def test_the_front_beam_is_checked_against_the_water():
