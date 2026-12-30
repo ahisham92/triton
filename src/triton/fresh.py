@@ -227,10 +227,22 @@ def fingerprint(project: Project, section: Section, workbook: dict[str, Any] | N
         parts[APPROACH] = _hash(
             [
                 project.approach.model_dump(mode="json"),
-                rear.model_dump(mode="json") if rear is not None else None,
+                _rear_for_approach(rear) if rear is not None else None,
             ]
         )
     return parts
+
+
+def _rear_for_approach(rear: BeamInput) -> dict:
+    """The rear beam as the approach slab's part reads it. Beam options added later are left out at
+    their defaults, so approach slabs designed before them keep their hash."""
+    d = rear.model_dump(mode="json")
+    for key in ("target_utilisation", "link_utilisation"):
+        if d.get(key) == 1.0:
+            d.pop(key)
+    if not d.get("main_bars"):
+        d.pop("main_bars", None)
+    return d
 
 
 SUPPORTS = "piles and walls under it"

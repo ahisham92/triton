@@ -3905,7 +3905,12 @@ function drawCards(res, full = res, withBars = full) {
   // One card that cannot be drawn shows why in its place; the others and the tiles still show.
   const put = (box, x, make) => {
     try {
-      box.append(make(x));
+      const card = make(x);
+      if (x.where?.length && card instanceof Element) {
+        card.insertAdjacentHTML("beforeend", whereHtml(x));
+        wireIssued(card, x.element);
+      }
+      box.append(card);
     } catch (e) {
       console.error(e);
       const card = document.createElement("div");
@@ -6511,6 +6516,63 @@ function wireFailure(card) {
     if (state.errors?.length) return (b.textContent = state.errors.map((e) => e.msg).join(" "));
     state.runDesign?.(null);
   };
+}
+
+// Where each governing load was taken: the node's place (X, Y, Z), its combination and the sheet's
+// multiplier, and the width a beam's per-metre results were integrated over (design/runner.py _where).
+function whereHtml(x) {
+  const rows = x.where.filter((w) => !/AdSec set/.test(w.check));
+  if (!rows.length) return "";
+  return `<details class="where" style="margin-top:12px"><summary>Where each governing load comes from (${rows.length})</summary>
+    <div class="scroll"><table><tr><th>Check</th><th>Combination</th><th>Forces</th><th>X</th><th>Y</th><th>Z</th>${rows.some((w) => w.width_mm != null) ? "<th>Width</th>" : ""}</tr>
+    ${rows.map((w) => `<tr><td>${esc(w.check)}</td><td>${esc(w.combination || "–")}${w.factor && Math.abs(w.factor - 1) > 1e-9 ? ` × ${fmt(w.factor, 2)}` : ""}</td>
+      <td>${esc(w.forces.split(": ").slice(1).join(": ") || w.forces)}</td><td>${fmt(w.x, 2)}</td><td>${fmt(w.y, 2)}</td><td>${fmt(w.z, 2)}</td>
+      ${rows.some((q) => q.width_mm != null) ? `<td>${w.width_mm == null ? "–" : `${fmt(w.width_mm)} mm`}</td>` : ""}</tr>`).join("")}</table></div>
+    <p class="status">X, Y, Z of the Plaxis node the load was taken at (model axes). Every pile, king pile and point along the element is checked; each row names the one that governs.${rows.some((w) => w.width_mm != null) ? " Beam results are per metre × the width shown." : ""}</p>
+    <h4>Check loads from another calculation</h4>
+    <p class="status">Paste the loads a calculation used for this element: a first line naming the Plaxis columns (for example <code>N M_2 M_3</code> for a pile, <code>N_1 M_11 M_22</code> for a plate, add <code>combination</code> to look in one combination only), then one load per line. Each is looked for among this element's results, as typed and once scaled by one factor (a width or multiplier left in or out).</p>
+    <textarea class="issued-in" rows="4" style="width:100%;font-family:monospace" placeholder="N M_2 M_3&#10;1013 3553 1358"></textarea>
+    <button type="button" class="issued-go">Check these loads</button>
+    <div class="issued-out"></div></details>`;
+}
+
+function parseIssued(text) {
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length < 2) return [];
+  const head = lines[0].split(/[\s,;]+/);
+  return lines.slice(1).map((l) => {
+    const cells = l.split(/[\s,;]+/);
+    const row = {};
+    head.forEach((h, i) => {
+      if (cells[i] == null) return;
+      if (h.toLowerCase() === "combination") row.combination = cells[i];
+      else if (Number.isFinite(Number(cells[i]))) row[h] = Number(cells[i]);
+    });
+    return row;
+  });
+}
+
+function wireIssued(card, element) {
+  const go = card.querySelector(".issued-go");
+  if (!go) return;
+  go.addEventListener("click", async () => {
+    const out = card.querySelector(".issued-out");
+    const rows = parseIssued(card.querySelector(".issued-in").value);
+    if (!rows.length) {
+      out.innerHTML = `<p class="error">Paste a line of column names, then at least one line of loads.</p>`;
+      return;
+    }
+    out.innerHTML = `<p class="status">Looking through the results…</p>`;
+    try {
+      const r = await api(`${secUrl()}/issued-check`, { method: "POST", body: JSON.stringify({ element, rows }) });
+      const at = (b) => (b ? `${esc(b.combination)}, node ${b.node ?? "–"} at X ${fmt(b.x, 2)}, Y ${fmt(b.y, 2)}, Z ${fmt(b.z, 2)}: ${Object.entries(b.values).map(([k, v]) => `${esc(k)} ${fmt(v)}`).join(", ")} (${fmt(b.misfit_pct, 1)}% off${b.factor != null ? `, × ${fmt(b.factor, 2)}` : ""})` : "–");
+      out.innerHTML = `<div class="scroll"><table><tr><th>Typed</th><th>Closest as typed</th><th>Closest once scaled</th><th>Reading</th></tr>
+        ${r.rows.map((q) => `<tr><td>${Object.entries(q.row).map(([k, v]) => `${esc(k)} ${esc(String(v))}`).join(", ")}</td>
+          ${q.error ? `<td colspan="3" class="error">${esc(q.error)}</td>` : `<td>${at(q.as_typed)}</td><td>${at(q.scaled)}</td><td>${esc(q.verdict)}${q.ignored?.length ? ` (not in the results: ${esc(q.ignored.join(", "))})` : ""}</td>`}</tr>`).join("")}</table></div>`;
+    } catch (e) {
+      out.innerHTML = `<p class="error">${esc(e.message)}</p>`;
+    }
+  });
 }
 
 function pileCard(p) {
