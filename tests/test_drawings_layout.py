@@ -261,3 +261,23 @@ def test_beam_section_office_style_and_the_link_family():
         if t["text"].endswith(("(TOP)", "LAYERS)", "(SIDES)", "LEGS)")):
             assert t["at"][0] > w / 2
     assert all(i["layer"] != "grid" for i in flat(v["items"]))
+
+
+def test_rooms_on_the_elevation_and_the_section_mark_clear_of_them():
+    data = section()
+    rear = data["beams"][1]
+    rear["rooms"] = [
+        {
+            "name": "Room 1",
+            "start_m": -2.0,
+            "end_m": 2.0,
+            "void_mm": [-500.0, 500.0, -500.0, 800.0],
+            "bars": [],
+        }
+    ]
+    vs = views(data)
+    v = vs["Rear Beam - elevation"]
+    assert "ROOM 1" in [t["text"] for t in texts(v)]
+    a = [t for t in texts(v) if t["text"] == "A"]
+    assert a and all(not 4000 <= t["at"][0] <= 8000 for t in a)  # room from 4 to 8 m along the beam
+    assert vs["Rear Beam - Room 1"]["group"] == "beams" and vs["Rear Beam - Room 1"]["scale"] == 25

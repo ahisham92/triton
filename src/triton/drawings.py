@@ -794,7 +794,7 @@ def _room_view(b: dict[str, Any], rm: dict[str, Any]) -> View:
     v = View(
         f"{b['element']} - {rm['name']}",
         f"{b['element']}: section through {rm['name']}",
-        20,
+        25,
         b["element"],
         (0.0, H / 2),
         "the top of the beam on its centre line",
@@ -830,7 +830,7 @@ def _room_view(b: dict[str, Any], rm: dict[str, Any]) -> View:
         v.bar(bar["diameter_mm"], (bar["y_mm"], bar["z_mm"]))
     v.caption.append(f"{_mm(u1 - u0)} x {_mm(v1 - v0)} room from {rm['start_m']:g} to {rm['end_m']:g} m")
     links = [
-        f"{k} wall Ø{_mm(lk['diameter_mm'])} @ {_mm(lk['spacing_mm'] or 0)}"
+        f"{k} wall ø{_mm(lk['diameter_mm'])} @{_mm(lk['spacing_mm'] or 0)}"
         for k, lk in sorted((rm.get("wall_links") or {}).items())
         if lk.get("diameter_mm")
     ]
@@ -839,12 +839,12 @@ def _room_view(b: dict[str, Any], rm: dict[str, Any]) -> View:
     fl = rm.get("floor_per_metre") or {}
     wl = rm.get("walls_per_metre") or {}
     parts = [
-        f"floor {f} Ø{_mm(t['diameter_mm'])} @ {_mm(t['spacing_mm'] or 0)}"
+        f"floor {f} ø{_mm(t['diameter_mm'])} @{_mm(t['spacing_mm'] or 0)}"
         for f, t in fl.items()
         if t.get("diameter_mm")
     ]
     if wl.get("diameter_mm"):
-        parts.append(f"walls Ø{_mm(wl['diameter_mm'])} @ {_mm(wl['spacing_mm'] or 0)} each face")
+        parts.append(f"walls ø{_mm(wl['diameter_mm'])} @{_mm(wl['spacing_mm'] or 0)} each face")
     if parts:
         v.caption.append("Across: " + ", ".join(parts))
     if rm.get("diagonals"):
@@ -1161,13 +1161,19 @@ def _beam_elevation_views(b: dict[str, Any], piles: list[dict[str, Any]], st: Dr
             if u1 - u0 > STOCK_MM:  # one stock bar does not reach: lapped, half the bars staggered
                 zones = _lap_zones(u0, u1, lap, STOCK_MM) + _lap_zones(u0, u1, lap, STOCK_MM / 2)
             layers.append((g, float(z), d, -1.0 if z > 0 else 1.0, sorted(zones), lap))
-    # The section mark: halfway between the two piles nearest the middle of the first part (or in it).
+    # The section mark: in the middle of the widest stretch of the first part clear of piles and rooms
+    # (section A-A is the full section), the one nearest the part's middle of those alike.
     a0, a1 = parts[0]
-    stops = [a0] + [u for u, _, _ in under if a0 < u < a1] + [a1]
-    gaps = sorted(
-        zip(stops[:-1], stops[1:], strict=True),
-        key=lambda g: (-round((g[1] - g[0]) / 100), abs(g[0] + g[1] - a0 - a1)),
+    rooms = [((r["start_m"] - s0) * 1000, (r["end_m"] - s0) * 1000) for r in b.get("rooms") or []]
+    stops = sorted(
+        {a0, a1} | {u for u, _, _ in under if a0 < u < a1} | {e for r in rooms for e in r if a0 < e < a1}
     )
+    gaps = [
+        g
+        for g in zip(stops[:-1], stops[1:], strict=True)
+        if not any(r0 - 1.0 <= (g[0] + g[1]) / 2 <= r1 + 1.0 for r0, r1 in rooms)
+    ] or [(a0, a1)]
+    gaps.sort(key=lambda g: (-round((g[1] - g[0]) / 100), abs(g[0] + g[1] - a0 - a1)))
     cut = (gaps[0][0] + gaps[0][1]) / 2
     out = []
     n = len(parts)
@@ -1242,10 +1248,25 @@ def _beam_elevation_views(b: dict[str, Any], piles: list[dict[str, Any]], st: Dr
         ys = below - 9 * s
         pts = [pa] + [u for u, _, _ in under if pa + 1.0 < u < pb - 1.0] + [pb]
         for q0, q1 in zip(pts[:-1], pts[1:], strict=True) if len(pts) > 2 else []:
-            v.dim((q0, ys), (q1, ys), 0.0)
+            v.dim((q0, ys + 3 * s), (q1, ys + 3 * s), -3 * s)  # an offset: a real Revit dimension
         v.dim(
             (pa, H / 2), (pb, H / 2), 16 * s, f"{_mm(pb - pa)}" + ("" if n == 1 else f" (OF {_mm(length)})")
         )
+        # Rooms cut into the beam: hidden behind its side, dashed, named over the beam (their own sections).
+        for rm in b.get("rooms") or []:
+            ra, rb = (rm["start_m"] - s0) * 1000, (rm["end_m"] - s0) * 1000
+            ra, rb = max(ra, pa), min(rb, pb)
+            if rb - ra < 1.0 or len(rm.get("void_mm") or []) < 4:
+                continue
+            z0, z1 = rm["void_mm"][2], min(rm["void_mm"][3], H / 2)
+            for q0, q1 in (
+                ((ra, z0), (rb, z0)),
+                ((ra, z0), (ra, z1)),
+                ((rb, z0), (rb, z1)),
+                ((ra, z1), (rb, z1)),
+            ):
+                _dashed(v, "concrete", q0, q1)
+            _ctext(v, ((ra + rb) / 2, H / 2 + 4 * s), rm["name"].upper(), 0.9)
         # Construction joints: a stop end across the beam, a level joint along it.
         for j in b.get("construction_joints") or []:
             if j.get("at_m") is not None:
@@ -1488,7 +1509,7 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
         if at_sea and len(ys) > 1:
             yd = low - 6 * s
             for a, b in zip(ys[:-1], ys[1:], strict=True):
-                v.dim((a, yd), (b, yd), 0.0)
+                v.dim((a, yd + 3 * s), (b, yd + 3 * s), -3 * s)
             low = yd - 2 * s
     # The axes and the sea.
     o = (row_left - 2 * r_b, low - 8 * s)
