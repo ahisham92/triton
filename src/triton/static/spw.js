@@ -76,7 +76,7 @@ export function spwCard(w, h) {
     <h3 style="margin-top:18px">By combination: leave out N or Q</h3>
     <p class="status">Where a Plaxis value is suspect (the plate smears the wall), leave N or Q out for that combination and design again. The check with every action stays on this card.</p>
     <div class="scroll" data-spw="combos"></div>
-    <details style="margin-top:12px"><summary>Uf of every AZ section and grade (Durability's Uf summary)</summary><div class="scroll" data-spw="summary"></div></details>`;
+    <details style="margin-top:12px"><summary>Uf of every AZ, AU and PU section and grade (Durability's Uf summary)</summary><div class="scroll" data-spw="summary"></div></details>`;
 
   const zonesBox = card.querySelector('[data-spw="zones"]');
   const checksBox = card.querySelector('[data-spw="checks"]');
@@ -158,10 +158,10 @@ export function spwCard(w, h) {
     }
   };
 
-  // Durability's Uf summary: every AZ section and grade for the same actions and corrosion.
+  // Durability's Uf summary: every AZ, AU and PU section and grade for the same actions and corrosion.
   const sum = d.uf_summary;
   if (sum) {
-    card.querySelector('[data-spw="summary"]').innerHTML = `<p class="status">Actions as designed, the element's corrosion zones, buckling length and settings; flange width and web angle as Triton holds them (real for AZ 14-770, estimated for the rest). Sorted by mass.</p>
+    card.querySelector('[data-spw="summary"]').innerHTML = `<p class="status">Actions as designed, the element's corrosion zones, buckling length and settings; flange width and web angle as Triton holds them (real for AZ 14-770, AU 14 and AU 25, estimated for the rest; U-piles with βB and βD as set). Sorted by mass.</p>
       <table><tr><th>Section</th><th>kg/m²</th>${sum.grades.map((gr) => `<th>${esc(gr)}</th>`).join("")}</tr>
       ${[...sum.rows].sort((a, b) => a.mass - b.mass).map((r) => `<tr${r.section === d.section ? ' class="hl"' : ""}><td>${r.section === d.section ? `<b>${esc(r.section)}</b>` : esc(r.section)}</td><td>${fmt(r.mass, 1)}</td>
         ${sum.grades.map((gr) => ufCell(r.uf[gr])).join("")}</tr>`).join("")}</table>`;

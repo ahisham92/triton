@@ -91,10 +91,39 @@ AZ 18-10/10      630 381 10.0 10.0 157 35540 1870 2189 3
 AZ 26            630 427 13.0 12.2 198 55510 2600 3059 2
 """
 
+# ArcelorMittal AU and PU sections (U-type), the same columns. Source: ArcelorMittal Steel Foundation
+# Solutions general catalogue 2019, U-sections (class for S355GP).
+_U = """
+AU 14  750 408 10.0 8.3  132 28680 1405 1663 3
+AU 16  750 411 11.5 9.3  147 32850 1600 1891 2
+AU 18  750 441 10.5 9.1  150 39300 1780 2082 3
+AU 20  750 444 12.0 10.0 165 44440 2000 2339 3
+AU 23  750 447 13.0 9.5  173 50700 2270 2600 3
+AU 25  750 450 14.5 10.2 188 56240 2500 2866 2
+PU 12  600 360 9.8 9.0   140 21600 1200 1457 2
+PU 12S 600 360 10.0 10.0 151 22660 1260 1543 2
+PU 18-1 600 430 10.2 8.4 154 35950 1670 1988 2
+PU 18  600 430 11.2 9.0  163 38650 1800 2134 2
+PU 18+1 600 430 12.2 9.5 172 41320 1920 2280 2
+PU 22-1 600 450 11.1 9.0 174 46380 2060 2422 2
+PU 22  600 450 12.1 9.5  183 49460 2200 2580 2
+PU 22+1 600 450 13.1 10.0 192 52510 2335 2735 2
+PU 28-1 600 452 14.2 9.7 207 60580 2680 3087 2
+PU 28  600 454 15.2 10.1 216 64460 2840 3269 2
+PU 28+1 600 456 16.2 10.5 226 68380 3000 3450 2
+PU 32-1 600 452 18.5 10.6 233 69210 3065 3525 2
+PU 32  600 452 19.5 11.0 242 72320 3200 3687 2
+PU 32+1 600 452 20.5 11.4 251 75410 3340 3845 2
+"""
+
 DEFAULT_SECTION = "AZ 14-770"
 
 # Real flange width and web angle, where known (the office's Durability 4.2.1 Sheet pile tab).
 _GEOMETRY = {"AZ 14-770": (351.0, 39.5)}
+# U sections: the flange width b Durability classifies with and the web angle it shows (its AU 14 and
+# AU 25 examples). The idealised U (interlocks on the centre line, flange fitted to A and I) lands within
+# about 1° of the angles printed on the catalogue drawings, so the rest are estimated that way.
+_GEOMETRY |= {"AU 14": (327.2, 47.8), "AU 25": (406.0, 59.6)}
 
 
 @dataclass(frozen=True)
@@ -111,6 +140,7 @@ class Section:
     catalogue_class: int
     b: float | None = None  # flange width that classifies, mm, where Triton has the real one
     alpha: float | None = None  # web angle, degrees, likewise
+    kind: str = "Z"  # "Z" (AZ) or "U" (AU, PU: interlocks on the wall's centre line)
 
     @property
     def mass(self) -> float:
@@ -120,10 +150,12 @@ class Section:
 
 def _parse() -> dict[str, Section]:
     out = {}
-    for line in _AZ.strip().splitlines():
-        *name, b, h, tf, tw, a, i, wel, wpl, cls = line.split()
-        n = " ".join(name)
-        out[n] = Section(n, *map(float, (b, h, tf, tw, a, i, wel, wpl)), int(cls), *_GEOMETRY.get(n, ()))
+    for kind, table in (("Z", _AZ), ("U", _U)):
+        for line in table.strip().splitlines():
+            *name, b, h, tf, tw, a, i, wel, wpl, cls = line.split()
+            n = " ".join(name)
+            geo = _GEOMETRY.get(n, (None, None))
+            out[n] = Section(n, *map(float, (b, h, tf, tw, a, i, wel, wpl)), int(cls), *geo, kind=kind)
     return out
 
 
@@ -146,7 +178,7 @@ def section(name: str) -> Section:
     try:
         return SECTIONS[normalise(name)]
     except KeyError:
-        raise ValueError(f"'{name}' is not an AZ section Triton knows.") from None
+        raise ValueError(f"'{name}' is not an AZ, AU or PU section Triton knows.") from None
 
 
 # --- The idealised thin-walled section -------------------------------------------------------
@@ -169,10 +201,20 @@ def _thin(s: Section, bf: float, ai: float, loss: np.ndarray | float, lever: flo
     tf, tw, h = s.tf - loss, s.tw - loss, s.h - loss
     w = s.width - bf  # horizontal run of a web
     rise = h - tf
-    web = np.hypot(rise, w)
     lump_a = np.maximum(ai - LUMP_LOSS_AREA * loss, 0.0)
     lump_i = np.maximum(ai - LUMP_LOSS_LEVER * loss, 0.0)
     d = rise / 2
+    if s.kind == "U":
+        # Per double pile: two flanges and four half-webs, each from a flange to the interlock on the
+        # wall's centre line (run w / 2, rise d).
+        web = np.hypot(d, w / 2)
+        area = (2 * bf * tf + 4 * web * tw + 2 * lump_a) / p
+        inertia = (
+            2 * bf * tf * d**2 + 2 * lump_i * (lever * d) ** 2 + 2 * bf * tf**3 / 12 + 4 * tw * web * d**2 / 3
+        ) / p
+        wpl = (2 * bf * tf * d + 2 * lump_i * lever * d + 4 * tw * web * d / 2) / p
+        return {"area": area, "inertia": inertia, "wpl": wpl, "h": h}
+    web = np.hypot(rise, w)
     area = (2 * bf * tf + 2 * web * tw + 2 * lump_a) / p
     inertia = (
         2 * bf * tf * d**2 + 2 * lump_i * (lever * d) ** 2 + 2 * bf * tf**3 / 12 + 2 * tw * web * rise**2 / 12
@@ -202,23 +244,28 @@ def idealised(
     (given, or the real one Triton holds), the flange follows from it and the lever is fitted;
     with the flange given, only the interlock area is fitted; otherwise the flange is fitted."""
     s = section(name)
-    angle = angle or s.alpha
+    # A U-pile's shape comes from the fit (its interlocks sit on the centre line); a given angle still counts.
+    angle = angle or (s.alpha if s.kind == "Z" else None)
+    lever0 = 0.0 if s.kind == "U" else 1.0
 
     def lump(bf: float) -> float:
-        web = math.hypot(s.h - s.tf, s.width - bf)
-        return (s.area * 0.1 * 2 * s.width - 2 * bf * s.tf - 2 * web * s.tw) / 2
+        if s.kind == "U":
+            webs = 4 * math.hypot((s.h - s.tf) / 2, (s.width - bf) / 2) * s.tw
+        else:
+            webs = 2 * math.hypot(s.h - s.tf, s.width - bf) * s.tw
+        return (s.area * 0.1 * 2 * s.width - 2 * bf * s.tf - webs) / 2
 
-    def inertia(bf: float, lever: float = 1.0) -> float:
+    def inertia(bf: float, lever: float = lever0) -> float:
         return float(_thin(s, bf, lump(bf), 0.0, lever)["inertia"]) * 0.1 - s.inertia
 
     if flange is not None:
-        return float(flange), max(lump(float(flange)), 0.0), 1.0
+        return float(flange), max(lump(float(flange)), 0.0), lever0
     if angle:
         bf = s.width - (s.h - s.tf) / math.tan(math.radians(angle))
-        lever = _bisect(lambda k: inertia(bf, k), 0.3, 1.5)
+        lever = _bisect(lambda k: inertia(bf, k), 0.0 if s.kind == "U" else 0.3, 1.5)
         return round(bf, 1), round(lump(bf), 1), round(lever, 4)
     bf = _bisect(inertia, 50.0, s.width - 50.0)
-    return round(bf, 1), round(lump(bf), 1), 1.0
+    return round(bf, 1), round(lump(bf), 1), lever0
 
 
 def web_angle(name: str, flange: float | None = None) -> float:
@@ -249,7 +296,9 @@ def reduced(
         # The flange width that classifies: given, the catalogue's, or the idealised centre line.
         "b": flange or s.b or bf,
         "alpha": math.degrees(alpha),
-        "c": (s.h - s.tf) / math.sin(alpha),  # slant height of the web (Z-piles), as Durability
+        # Slant height of the web, as Durability: the whole web of a Z-pile, half of it on a U-pile (to the
+        # interlock on the centre line).
+        "c": (s.h - s.tf) / math.sin(alpha) / (2 if s.kind == "U" else 1),
         "area": s.area * now["area"] / base["area"],
         "inertia": inertia,
         # Wel in proportion to I, as Durability's reduced sections.
@@ -329,7 +378,10 @@ def check(
     the intermediate values the report prints."""
     loss = np.asarray(loss, float)
     p = reduced(name, loss, opts.flange, opts.angle)
-    return evaluate(p, section(name).width, opts, M, V, N)
+    s = section(name)
+    if s.kind != opts.kind:
+        opts = Options(**{**opts.__dict__, "kind": s.kind})
+    return evaluate(p, s.width, opts, M, V, N)
 
 
 def evaluate(
@@ -354,8 +406,11 @@ def evaluate(
     # Class 4: Durability takes class 3 with fy,red = 235 (k + 0.5)² tf² / b² (k = 66 for Z-piles),
     # the fy that brings (b / tf) / ε down to the class 3 limit as it rounds.
     fy_cls = np.where(cls == 4, np.minimum(fy, 235.0 * (k + 0.5) ** 2 * p["tf"] ** 2 / p["b"] ** 2), fy)
+    # EN 1993-5 5.2.4 and Table 5.2 are for Z-piles; U-piles take no reduction for the water head.
     rho_water = (
-        1.0 if opts.welded else rho_p(opts.head, float(np.max(p["b"] / np.minimum(p["tf"], p["tw"]) / eps)))
+        1.0
+        if opts.welded or u
+        else rho_p(opts.head, float(np.max(p["b"] / np.minimum(p["tf"], p["tw"]) / eps)))
     )
     plastic = (cls <= 2) & (not opts.wel_only)
     W = opts.beta_b * np.where(plastic, p["wpl"], p["wel"])  # cm³/m
