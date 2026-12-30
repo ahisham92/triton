@@ -682,6 +682,414 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
     return [v]
 
 
+# --- combi wall king pile ----------------------------------------------------------------------------
+
+COMBI_KEEP_BELOW_INFILL = 3.0  # m of the steel-only tube drawn under the infill before a break
+COMBI_KEEP_ABOVE_TOE = 2.0  # m drawn over the toe after it
+COMBI_BREAK_GAP = 1.0  # m the break takes on the drawing
+COMBI_MAX_HEIGHT_MM = 720.0  # on paper at 1:50 (an A0 sheet's height less its frame); taller: 1:100
+
+
+def _combi_wide(v: View, words: str, size: float = 1.0) -> float:
+    """The length of a text on the view (mm), as ``box`` estimates it."""
+    return 0.8 * TEXT_MM * size * v.scale * len(words)
+
+
+def _combi_dashed(v: View, layer: str, a: tuple[float, float], b: tuple[float, float]) -> None:
+    """A hidden line as dashes, 3 mm on paper with 1.5 mm gaps (the drawings carry no line types)."""
+    s = v.scale
+    length = math.dist(a, b)
+    if length < 1.0:
+        return
+    ux, uy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
+    t = 0.0
+    while t < length - 1e-6:
+        e = min(t + 3.0 * s, length)
+        v.line(layer, (a[0] + ux * t, a[1] + uy * t), (a[0] + ux * e, a[1] + uy * e))
+        t = e + 1.5 * s
+
+
+def _combi_break(v: View, x0: float, x1: float, y: float) -> None:
+    """A break line across from x0 to x1 at y, its zigzag in the middle."""
+    s = v.scale
+    xm = (x0 + x1) / 2
+    pts = [(x0, y), (xm - 0.6 * s, y), (xm - 0.2 * s, y + 1.0 * s), (xm + 0.2 * s, y - 1.0 * s)]
+    pts += [(xm + 0.6 * s, y), (x1, y)]
+    for a, b in zip(pts[:-1], pts[1:], strict=True):
+        v.line("concrete", a, b)
+
+
+def _combi_zone_words(z: dict[str, Any], k: int) -> str:
+    """A corrosion zone as the drawing names it: "SPLASH ZONE 4.5 mm", "SOIL ZONE (STEEL ONLY) 1.75 mm
+    + 1.75 mm INSIDE"."""
+    name = str(z.get("name") or "").strip()
+    m = re.fullmatch(r"(.*?)\s*(\(.*\))?", name)
+    base, paren = (m.group(1), m.group(2) or "") if m else (name, "")
+    if not base:
+        label = f"ZONE {k + 1}"
+    elif base.lower().endswith("zone"):
+        label = base.upper()
+    else:
+        label = f"{base.upper()} ZONE"
+    label += f" {paren.upper()}" if paren else ""
+    out, ins = z.get("outside_mm"), z.get("inside_mm")
+    if out is None:
+        return f"{label} (LOSS NOT GIVEN)"
+    return f"{label} {out:g} mm" + (f" + {ins:g} mm INSIDE" if ins else "")
+
+
+def _combi_views(p: dict[str, Any]) -> list[View]:
+    """A combi wall's king pile in elevation along the wall, as the office's SC-401 draws its front king
+    pile: the steel tube (outside diameter, its wall a double line) from the front beam soffit to its
+    toe, broken where the steel-only length is long; the front beam over it, broken off at mid-span, with
+    the infill bars running straight up into it; the infill cage to its bottom (each run's bars with
+    "34ø32 L= ..." marks reading up beside them), the spiral; level marks; the corrosion zones as bands
+    beside it with their losses; the sheet piles between the king piles dashed behind. Nothing for a pile
+    that is not a combi wall's infill with its tube (``design.export.pile_cages``)."""
+    t = p.get("tube") if p.get("part") == "infill" else None
+    if not t or not t.get("diameter_mm") or not p.get("runs"):
+        return []
+    D = float(t["diameter_mm"])
+    wall = float(t.get("thickness_mm") or 0.0)
+    R, Ri = D / 2, D / 2 - wall
+    Di, cover, link = p["diameter_mm"], p["cover_mm"], p["link_diameter_mm"]
+    head = p.get("head_level_m")
+    notes: list[str] = []  # what the results do not give, said on the drawing
+    # The top bars as they really end in the front beam (the Clashes thread's connection), as the pile
+    # sheet draws them.
+    runs = p["runs"]
+    groups = p.get("connections") or []
+    conn = None
+    if groups and groups[0].get("positions"):
+        i = groups[0]["positions"][0]
+        conn = (p["positions"][i] or {}).get("connection") if i < len(p["positions"]) else None
+    if conn and len(conn.get("rows") or []) == len(runs[0]["rows"]):
+        top_rows = [
+            {**r, "bar_top_m": c["bar_top_m"], "bar_length_m": c["bar_length_m"]}
+            for r, c in zip(runs[0]["rows"], conn["rows"], strict=True)
+        ]
+        runs = [{**runs[0], "rows": top_rows}] + runs[1:]
+    soffit = (conn or {}).get("host_soffit_m")
+    beam_top = (conn or {}).get("host_top_m")
+    host = str((conn or {}).get("host") or "front beam")
+    # The tube's top: the front beam soffit (the king pile top level when it is set on the element).
+    if t.get("top_level_set") and head is not None:
+        top = head
+    elif soffit is not None:
+        top = soffit
+    elif head is not None:
+        top = head
+        notes.append("Front beam soffit not in the results: the tube is drawn up to the pile head")
+    else:
+        return []
+    bottom = t.get("infill_bottom_m")
+    if bottom is None:
+        bottom = min(r["bottom_m"] for r in runs)
+    toe = t.get("toe_m")
+    if toe is not None and toe > bottom + 1e-6:
+        notes.append(
+            f"Tube toe {toe:+.2f} above the infill bottom in the results: drawn to the infill bottom"
+        )
+        toe = bottom
+    if toe is None:
+        notes.append("Tube toe level not in the results: the tube is drawn broken off below the infill")
+    elif "0.5 m" in str(t.get("toe_from") or ""):
+        notes.append(f"Tube toe {toe:+.2f} from the tube's results in 0.5 m bands")
+    toe_draw = toe if toe is not None else bottom - COMBI_KEEP_BELOW_INFILL
+    sp = t.get("sheet_piles") or None
+    sp_toe = (sp or {}).get("toe_m")
+    if sp and sp_toe is None:
+        notes.append(f"Sheet pile toe not in the results ({sp.get('element') or 'sheet piles'})")
+    zones = [z for z in t.get("zones") or [] if isinstance(z, dict)]
+
+    # A break in the steel-only length where it is long: the widest stretch with nothing marked in it.
+    keep = sorted(
+        {bottom, toe_draw}
+        | {
+            z["bottom_m"]
+            for z in zones
+            if z.get("bottom_m") is not None and toe_draw < z["bottom_m"] < bottom
+        }
+        | ({sp_toe} if sp_toe is not None and toe_draw < sp_toe < bottom else set()),
+        reverse=True,
+    )
+    brk = None
+    for hi, lo in zip(keep[:-1], keep[1:], strict=True):
+        b0, b1 = hi - COMBI_KEEP_BELOW_INFILL, lo + COMBI_KEEP_ABOVE_TOE
+        if b0 - b1 > 4.0 and (brk is None or b0 - b1 > brk[0] - brk[1]):
+            brk = (b0, b1)
+
+    def Y(level: float) -> float:
+        """A level (m) on the drawing (mm): true over the break, moved up by what it leaves out under it."""
+        if brk is None or level >= brk[0]:
+            return level * 1000
+        if level <= brk[1]:
+            return (level + brk[0] - brk[1] - COMBI_BREAK_GAP) * 1000
+        return (brk[0] - (brk[0] - level) / (brk[0] - brk[1]) * COMBI_BREAK_GAP) * 1000
+
+    def pieces(hi: float, lo: float) -> list[tuple[float, float]]:
+        """hi..lo (m) as drawn: in two where the break cuts it."""
+        if brk is None or lo >= brk[0] or hi <= brk[1]:
+            return [(hi, lo)] if hi > lo else []
+        return [(a, b) for a, b in ((hi, max(lo, brk[0])), (min(hi, brk[1]), lo)) if a > b]
+
+    def vline(layer: str, x: float, hi: float, lo: float, dashed: bool = False) -> None:
+        for a, b in pieces(hi, lo):
+            (_combi_dashed if dashed else View.line)(v, layer, (x, Y(a)), (x, Y(b)))
+
+    bar_top = max((r["bar_top_m"] for run in runs for r in run["rows"]), default=top)
+    if beam_top is None or beam_top <= top:
+        beam_top = None
+    cap_top = beam_top if beam_top is not None else max(bar_top + 0.15, top + 1.5)
+    height = (Y(cap_top) - Y(toe_draw)) / 50
+    scale = 50 if height <= COMBI_MAX_HEIGHT_MM else 100
+    el = p["element"]
+    v = View(
+        f"{el} - elevation",
+        f"{el} - king pile elevation",
+        scale,
+        el,
+        (0.0, Y(top)),
+        f"the king pile's axis at the top of the tube ({_f(top)})",
+    )
+    v.group = "piles"  # beside the piles on the piles sheets, as the office's SC-401
+    s = v.scale
+    h = TEXT_MM * s  # a text's height
+    spacing = t.get("spacing_m")
+    # Drawn to mid-way to the next king pile (no further than 2 m past the tube).
+    half = min(max(R + 300.0, spacing * 500 if spacing else R + 900.0), R + 2000.0)
+
+    # The front beam over the tube, broken off at mid-span each side.
+    yb, yt = Y(top), Y(cap_top)
+    v.line("concrete", (-half, yb), (-R, yb))
+    v.line("concrete", (R, yb), (half, yb))
+    v.line("concrete", (-half, yt), (half, yt))
+    for sx in (-1, 1):
+        x, ym = sx * half, (yb + yt) / 2
+        v.line("concrete", (x, yb), (x, ym - 150))
+        v.line("concrete", (x, ym - 150), (x + sx * 120, ym - 50))
+        v.line("concrete", (x + sx * 120, ym - 50), (x - sx * 120, ym + 50))
+        v.line("concrete", (x - sx * 120, ym + 50), (x, ym + 150))
+        v.line("concrete", (x, ym + 150), (x, yt))
+    v.text((-half, yt + 1.0 * s), f"{host.upper()} (SEE ITS SECTION)", 0.8)
+    # The tube: both faces of its wall each side, from the soffit to the toe.
+    for x in sorted({-R, -Ri, Ri, R}):
+        if x:
+            vline("concrete", x, top, toe_draw)
+    if toe is not None:
+        v.line("concrete", (-R, Y(toe)), (R, Y(toe)))
+    else:
+        _combi_break(v, -R - 2 * s, R + 2 * s, Y(toe_draw))
+        v.text((R + 3 * s, Y(toe_draw) - 0.5 * h), "TUBE TOE: NOT IN THE RESULTS", 0.9)
+    if brk is not None:
+        for lv in brk:
+            _combi_break(v, -R - 2 * s, R + 2 * s, Y(lv))
+    v.line("concrete", (-Ri, Y(bottom)), (Ri, Y(bottom)))  # the infill's bottom
+    # The sheet piles between the king piles, dashed behind: to their toe, up to the beam soffit.
+    sp_top = top if (sp or {}).get("top_m") is None else min(sp["top_m"], top)
+    if sp and sp_toe is not None and sp_toe < top:
+        for sx in (-1, 1):
+            vline("concrete", sx * half, sp_top, sp_toe, dashed=True)
+            _combi_dashed(v, "concrete", (sx * R, Y(sp_toe)), (sx * half, Y(sp_toe)))
+
+    # The infill bars as seen, every bar of a ring on the plane of the drawing; alternate cages set in by
+    # two bar sizes so the laps show side by side. Each run's bars of a size marked on the right.
+    marks_x = half + 4 * s
+    reach = marks_x
+    for j, run in enumerate(runs):
+        shift = (j % 2) * 2 * max((r["diameter_mm"] for r in run["rows"]), default=0)
+        for row in run["rows"]:
+            n = max(int(row["count"]), 1)
+            xs = sorted(
+                {
+                    round(
+                        (row["radius_mm"] - shift)
+                        * math.cos(math.radians(row["first_bar_angle_deg"] + 360.0 * i / n))
+                    )
+                    for i in range(n)
+                }
+            )
+            for x in xs:
+                v.line(bar_key(row["diameter_mm"]), (x, Y(row["bar_bottom_m"])), (x, Y(row["bar_top_m"])))
+        by_d: dict[float, list[dict[str, Any]]] = {}
+        for row in run["rows"]:
+            by_d.setdefault(row["diameter_mm"], []).append(row)
+        for k, (d, rs) in enumerate(sorted(by_d.items(), reverse=True)):
+            x = marks_x + ((j % 2) * len(by_d) + k) * 7 * s
+            y0, y1 = Y(min(r["bar_bottom_m"] for r in rs)), Y(max(r["bar_top_m"] for r in rs))
+            v.line(bar_key(d), (x, y0), (x, y1))
+            count = f"{sum(r['count'] for r in rs)}ø{_mm(d)}"
+            lengths = [r["bar_length_m"] for r in rs if r.get("bar_length_m") is not None]
+            words = f"L= {_mm(max(lengths) * 1000)}" if lengths else ""
+            ym = (y0 + y1) / 2 - 0.5 * _combi_wide(v, max(count, words, key=len), 0.7)
+            v.text((x - 0.4 * s, ym), count, 0.7, 90)
+            if words:
+                v.text((x + 2.2 * s, ym), words, 0.7, 90)
+            reach = max(reach, x + 2.2 * s)
+    # The spiral, drawn light: its front half, one line a pitch, from the soffit (where it stops with the
+    # tube) down the infill.
+    r_link = Di / 2 - cover - link / 2
+    spirals = []
+    lines = 0
+    for zn in p.get("link_zones") or []:
+        pitch, zt, zb = zn.get("spacing_mm"), zn.get("top_m"), zn.get("bottom_m")
+        if not pitch or zt is None or zb is None:
+            continue
+        zt, zb = min(zt, top), max(zb, bottom)
+        if zt <= zb:
+            continue
+        spirals.append((pitch, zt, zb))
+        y = zt * 1000
+        while y - pitch / 2 >= zb * 1000 - 1e-6 and lines < 4000:
+            v.line(bar_key(link), (-r_link, Y(y / 1000)), (r_link, Y((y - pitch / 2) / 1000)))
+            y -= pitch
+            lines += 1
+
+    # Level marks on the left, as the pile sheets: a filled triangle on a line to the king pile, the level
+    # over it ("+1.90 CD") and what it is under it.
+    marks: dict[float, tuple[list[str], float]] = {}
+
+    def mark(level: float, words: list[str], x_to: float) -> None:
+        ws, x0 = marks.get(round(level, 3), ([], -1e12))
+        marks[round(level, 3)] = (ws + words, max(x0, x_to))  # the line on to the nearer of the two
+
+    if beam_top is not None:
+        mark(beam_top, ["TOP OF " + host.upper()], -half)
+    mark(top, ["TOP OF TUBE", f"{host.upper()} SOFFIT"], -half)
+    if sp and sp_toe is not None and sp_toe < top:
+        mark(sp_toe, ["TOE OF SHEET PILES"], -half)
+    mark(bottom, ["BOTTOM OF CONCRETE INFILL"], -R)
+    if toe is not None:
+        mark(toe, ["TOE OF TUBE"], -R)
+    words_w = max(_combi_wide(v, w) for lv, (ws, _) in marks.items() for w in [f"{lv:+.2f} CD", *ws])
+    x_t = -half - 4 * s - words_w - 1.6 * s  # the triangles' tips
+    busy: list[tuple[float, float]] = [(Y(top) - 2 * s, Y(cap_top) + 3 * s)]  # heights taken on the left
+    low = math.inf  # the foot of the mark above
+    for lv in sorted(marks, reverse=True):
+        ws, x_to = marks[lv]
+        y = Y(lv)
+        y_text = min(y, low - 1.0 * s - 0.5 * s - h)  # under the mark above where they would meet
+        low = y_text - 0.5 * s - len(ws) * 1.4 * h
+        v.line("dims", (x_t - 1.2 * s, y), (x_to, y))
+        for k in range(9):  # the triangle, filled with lines
+            f = k / 8
+            v.line("dims", (x_t - 0.9 * s * f, y + 1.6 * s * f), (x_t + 0.9 * s * f, y + 1.6 * s * f))
+        v.line("dims", (x_t, y), (x_t - 0.9 * s, y + 1.6 * s))
+        v.line("dims", (x_t, y), (x_t + 0.9 * s, y + 1.6 * s))
+        v.text((x_t + 1.6 * s, y_text + 0.5 * s), f"{lv:+.2f} CD")
+        for i, wd in enumerate(ws):
+            v.text((x_t + 1.6 * s, y_text - 0.5 * s - (i + 1) * h - i * 0.4 * h), wd)
+        busy.append((low, max(y + 1.6 * s, y_text + 0.5 * s + h)))
+
+    def free(want: float, up: float, down: float) -> float:
+        """The height nearest ``want`` whose band (up above it, down below) meets nothing on the left."""
+        for k in range(400):
+            for y in (want - k * 0.5 * s, want + k * 0.5 * s):
+                if all(y + up < b0 or y - down > b1 for b0, b1 in busy):
+                    busy.append((y - down, y + up))
+                    return y
+        return want
+
+    x_r = x_t - 1.6 * s  # the labels on the left end here
+    lefts = [x_t - 1.2 * s]
+
+    def label(tip: tuple[float, float], want: float, words: str) -> None:
+        y = free(want, h + 0.8 * s, 1.2 * s)
+        at = (x_r - _combi_wide(v, words, 0.9), y)
+        v.leader(tip, at, words, 0.9)
+        lefts.append(at[0])
+
+    weld = _combi_weld()
+    if weld:
+        y = Y(top - 0.4)
+        label((-Ri, y), y - 2 * s - h, f"WELD {weld[0]} {weld[1]:g} mm FILLET (BARS TO TUBE)")
+    for pitch, zt, zb in spirals:
+        y = Y(max(zt - 2.5, (zt + zb) / 2))
+        label((-r_link * 0.6, y), y - h, _spiral_label(link, pitch))
+    if sp and sp_toe is not None and sp_toe < top:
+        y = Y((sp_top + sp_toe) / 2)
+        words = " ".join(f"{sp.get('section') or ''} SHEET PILES (BEHIND)".split())
+        label((-(R + half) / 2, y - 2 * s), y, words)
+    y = Y(bottom + 1.5)
+    label((-Ri * 0.5, y), y + 2 * s, f"CONCRETE INFILL TO {bottom:+.2f}")
+    grade = f" {t['grade']}" if t.get("grade") else ""
+    lv = bottom - min(1.5, (bottom - toe_draw) / 2) if bottom - toe_draw > 0.5 else (top + bottom) / 2
+    label((-R, Y(lv)), Y(lv) + 2 * s, f"STEEL TUBE ø{_mm(D)} x {wall:g}{grade}")
+
+    # The corrosion zones as bands on the right, each with its loss and levels beside it.
+    x_b = reach + 8 * s
+    bands = []
+    for k, z in enumerate(zones):
+        hi = top if z.get("top_m") is None else min(z["top_m"], top)
+        last_zone = z.get("bottom_m") is None or k == len(zones) - 1  # it runs on to the toe
+        lo = toe_draw if last_zone else max(z["bottom_m"], toe_draw)
+        if hi > lo + 1e-6:
+            bands.append((hi, lo, z, k))
+    if bands:
+        v.text((x_b, Y(top) + 2 * s), "CORROSION ZONES (LOSS OF TUBE WALL)", 0.8)
+        low = Y(top) + 1.0 * s
+        for hi, lo, z, k in bands:
+            for a, b in pieces(hi, lo):
+                v.rect("zones", (x_b, Y(a)), (x_b + 3 * s, Y(b)))
+            ym = (Y(hi) + Y(lo)) / 2
+            y = min(ym + 0.1 * h, low - 1.0 * s - 0.9 * h)  # the first line's foot, under the one above
+            v.text((x_b + 5 * s, y), _combi_zone_words(z, k), 0.9)
+            v.text((x_b + 5 * s, y - 0.7 * h - 0.6 * s), f"{hi:+.2f} TO {lo:+.2f} CD", 0.7)
+            if ym - y > 3 * s:  # pushed down from its band: a line to it
+                v.line("dims", (x_b + 3 * s, ym), (x_b + 4.6 * s, y + 0.3 * h))
+            low = y - 0.7 * h - 0.6 * s
+
+    # Lengths on the far left: the filled length and the tube alone under it (its own length written where
+    # it is broken); the tube's diameter at the toe.
+    x_d = min(lefts) - 4 * s
+    v.dim((x_d + 2 * s, Y(top)), (x_d + 2 * s, Y(bottom)), -2 * s)
+    if toe is not None and bottom - toe > 0.01:
+        v.dim((x_d + 2 * s, Y(bottom)), (x_d + 2 * s, Y(toe)), -2 * s, _mm((bottom - toe) * 1000))
+    v.dim((-R, Y(toe_draw)), (R, Y(toe_draw)), -4 * s, f"ø {_mm(D)}")
+
+    n = p.get("count") or 1
+    v.caption.append(
+        f"{n} No. king piles: steel tube ø{_mm(D)} x {wall:g}{grade}, top {_f(top)} "
+        + ("(the king pile top level set on the element)" if t.get("top_level_set") else f"({host} soffit)")
+        + (f", toe {_f(toe)} CD" if toe is not None else ", toe not given")
+        + (f", {spacing:.2f} m apart" if spacing else "")
+    )
+    v.caption.append(
+        f"Concrete infill ø{_mm(Di)} (designed as a pile) from the top down to {_f(bottom)}, the tube alone "
+        f"below; cage sections: see the {el} infill pile sheet"
+    )
+    v.caption.append(
+        f"Infill bars straight up into the {host}; the spiral and the tube stop at its soffit"
+        + (f"; bars welded to the tube, {weld[0]} {weld[1]:g} mm fillet welds" if weld else "")
+    )
+    if bands:
+        v.caption.append(
+            "Corrosion: loss of the tube wall over the design life, outside (and inside where it is empty)"
+        )
+    if sp:
+        levels = [f"{w} {_f(x)}" for w, x in (("top", sp.get("top_m")), ("toe", sp_toe)) if x is not None]
+        v.caption.append(
+            " ".join(f"Sheet piles {sp.get('section') or ''}".split())
+            + f" ({sp.get('element') or 'sheet pile wall'}) between the king piles, dashed"
+            + (f": {', '.join(levels)} CD in the results" if levels else "")
+        )
+    if t.get("corroded_through"):
+        notes.append("The tube is corroded through over the design life (see the combi wall's design)")
+    v.caption += [f"Note: {x}" for x in notes]
+    return [v]
+
+
+def _combi_weld() -> tuple[str, float] | None:
+    """The weld of the infill bars to the tube (electrode, fillet leg in mm), from the Clashes settings'
+    defaults (the office's E70XX filler, a 16 mm leg); None when the bars are not welded."""
+    from .project import WeldSettings
+
+    w = WeldSettings()
+    if not w.welded:
+        return None
+    return f"E{round(w.filler_fu / 6.894757):d}XX", w.leg  # the filler's strength in ksi
+
+
 # --- beams -------------------------------------------------------------------------------------------
 
 
@@ -1616,6 +2024,7 @@ def from_cages(
     views: list[View] = []
     for p in data["piles"]:
         views += _pile_views(p, settings)
+        views += _combi_views(p)  # a combi wall's king pile, after its infill's sheet (none for a pile)
     for w in data.get("diaphragm_walls") or []:
         views += _dwall_views(w, settings)
     for b in data["beams"]:

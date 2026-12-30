@@ -18,6 +18,11 @@ have to repeat any design logic:
   real top-run bar length (``bar_length_m``, the "L="). ``connections`` groups
   the positions that share one.
 
+A combi wall's infill also carries its king pile (``tube``): the steel tube as
+rolled, its toe level, the corrosion zones down it with their losses, the
+infill bottom, the king pile spacing and the sheet piles between the king
+piles. A value the results do not give is None.
+
 Beams (``beams``): the straight cage between the beam's ends along global X or
 Y, each longitudinal bar at its place in the section (y across from the
 centreline, z up from mid-depth, mm), the links, and the transverse bars of the
@@ -37,6 +42,8 @@ Revit project base point.
 
 from __future__ import annotations
 
+import math
+import re
 from typing import Any
 
 from ..alignment import named_parts
@@ -50,12 +57,17 @@ def pile_cages(project_name: str, results: dict[str, Any], section: str = "") ->
     cages = [(p, "pile") for p in results.get("piles", [])]
     cages += [(w["infill"], "infill") for w in results.get("combi_walls", [])]
     stored = {(p["element"], part): p.get("connections") for p, part in cages}
+    walls = {w["element"]: w for w in results.get("combi_walls", [])}
     for p, part in cages:
         c = p.get("curtailment") or {}
         link = (p.get("shear") or {}).get("link_diameter_mm") or p["section"]["link_diameter_mm"]
         a = p.get("arrangement")
         if a is None:
             continue
+        if part == "infill" and p["element"] in walls:
+            tube = _tube(walls[p["element"]], results)
+        else:
+            tube = None
         runs = c.get("runs") or [_single_run(p)]
         piles.append(
             {
@@ -114,6 +126,8 @@ def pile_cages(project_name: str, results: dict[str, Any], section: str = "") ->
                 ],
             }
         )
+        if tube:
+            piles[-1]["tube"] = tube
     out = {
         "format": FORMAT,
         "project": project_name,
@@ -187,6 +201,102 @@ def _dwall(w: dict[str, Any]) -> dict[str, Any]:
         "line_m": d.get("line"),
         "front_face": d.get("front_sign"),
         "zones": zones,
+    }
+
+
+def _tube(w: dict[str, Any], results: dict[str, Any]) -> dict[str, Any]:
+    """A combi wall's king pile for the drawings: the tube as rolled (diameter, wall, grade), its toe,
+    the corrosion zones from the top down (name, levels, losses outside and inside), the infill bottom,
+    the king pile spacing and the sheet piles between the king piles. None where the results lack it."""
+    t = w.get("tube") or {}
+    sec = t.get("section") or {}
+    sheet = _tube_sheet_levels(t)
+    toe, toe_from = None, ""
+    bands = [p["z"] for p in t.get("profile") or [] if isinstance(p, dict) and p.get("z") is not None]
+    if sheet:  # the office sheet's segments run down to the lowest tube result: the toe, exactly
+        toe, toe_from = sheet[-1][2], "results"
+    elif bands:  # the check's profile, in 0.5 m bands
+        toe, toe_from = min(bands), "results (to 0.5 m)"
+    shares = {s.get("bottom"): s.get("zone") or "" for s in w.get("steel_shares") or []}
+    zones = []
+    for z in t.get("zones") or []:
+        top, bottom = z.get("top"), z.get("bottom")
+        hi = math.inf if top is None else top
+        lo = -math.inf if bottom is None else bottom
+        # Named as the office sheet's column for a length inside the zone, or the filled zone's share.
+        name = next((n for n, a, b in sheet if n and a <= hi + 1e-6 and b >= lo - 1e-6), "")
+        zones.append(
+            {
+                "name": name or shares.get(bottom, ""),
+                "top_m": top,
+                "bottom_m": bottom,
+                "outside_mm": z.get("outside_mm"),
+                "inside_mm": z.get("inside_mm"),
+            }
+        )
+    return {
+        "diameter_mm": sec.get("diameter_mm"),
+        "thickness_mm": sec.get("thickness_mm"),
+        "grade": sec.get("grade"),
+        "corroded_through": bool(w.get("tube_gone")),
+        "top_level_set": bool(w.get("top_level_set")),
+        "infill_bottom_m": w.get("infill_bottom_level"),
+        "toe_m": toe,
+        "toe_from": toe_from,
+        "zones": zones,
+        "spacing_m": _spacing(w.get("positions") or []),
+        "sheet_piles": _sheet_piles(results),
+    }
+
+
+def _tube_sheet_levels(t: dict[str, Any]) -> list[tuple[str, float, float]]:
+    """(name, top, bottom) of each column of the office king pile sheet, from its Levels row ("+2.7 to
+    -0.5"); the names without "(filled)" / "(steel only)", or "" where the column is named by its levels."""
+    sheet = t.get("sheet") or {}
+    names = sheet.get("columns") or []
+    row = next(
+        (r for g in sheet.get("groups") or [] for r in g.get("rows") or [] if r.get("item") == "Levels"), None
+    )
+    if not row or len(row.get("values") or []) != len(names):
+        return []
+    out = []
+    for name, text in zip(names, row["values"], strict=True):
+        m = re.fullmatch(r"\s*([+-]?\d+(?:\.\d+)?)\s+to\s+([+-]?\d+(?:\.\d+)?)\s*", str(text))
+        if not m:
+            return []
+        name = str(name)
+        # A zone the infill bottom cuts is two columns, "<zone> (filled)" and "<zone> (steel only)".
+        base = re.sub(r" \((filled|steel only)\)$", "", name)
+        if base != name and {f"{base} (filled)", f"{base} (steel only)"} <= set(names):
+            name = base
+        out.append(("" if re.match(r"[+-]?\d", name) else name, float(m.group(1)), float(m.group(2))))
+    return out
+
+
+def _spacing(positions: list) -> float | None:
+    """The usual distance between neighbouring king piles (m), None with fewer than two."""
+    gaps = sorted(
+        round(math.dist(a, b), 3)
+        for a, b in zip(positions, positions[1:], strict=False)
+        if math.dist(a, b) > 0
+    )
+    return gaps[len(gaps) // 2] if gaps else None
+
+
+def _sheet_piles(results: dict[str, Any]) -> dict[str, Any] | None:
+    """The sheet piles between the king piles: the designed sheet pile wall that left the king piles out
+    of its results (the first designed one if none says so), its section and levels."""
+    walls = [s for s in results.get("sheet_pile_walls") or [] if (s.get("design") or {}).get("section")]
+    if not walls:
+        return None
+    s = next((x for x in walls if x["design"].get("left_out_king_piles")), walls[0])
+    d = s["design"]
+    return {
+        "element": s.get("element"),
+        "section": d.get("section"),
+        "width_mm": (d.get("properties") or {}).get("width"),
+        "top_m": d.get("top"),
+        "toe_m": d.get("toe"),
     }
 
 
