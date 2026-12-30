@@ -55,6 +55,7 @@ export async function projectsPage($app, { ROOT, api, when, wireOpenProject }) {
     <div class="start-cards">
       <div class="panel start-card"><h3>Start a new project</h3>
         <div class="row"><input id="new-name" placeholder="Project name, e.g. Container terminal quay"><button id="new">Create</button></div>
+        <label class="toggle" id="usual-row" hidden><input type="checkbox" id="usual" checked> <span id="usual-text"></span></label>
         <p class="hint">You set its sections, sites and settings next.</p></div>
       <div class="panel start-card"><h3>Open a project file</h3>
         <div class="row"><input type="file" id="trt" accept=".trt"><button id="open-trt" disabled>Open</button></div>
@@ -73,9 +74,15 @@ export async function projectsPage($app, { ROOT, api, when, wireOpenProject }) {
   wireOpenProject();
   const create = async () => {
     const name = document.getElementById("new-name").value.trim() || "New project";
-    const p = await api(ROOT + "/api/projects", { method: "POST", body: JSON.stringify({ info: { name } }) });
+    const p = await api(ROOT + "/api/projects", { method: "POST", body: JSON.stringify({ info: { name }, usual: !document.getElementById("usual-row").hidden && document.getElementById("usual").checked }) });
     location.hash = projectUrl(p.id);
   };
+  api(ROOT + "/api/usual-settings").then((u) => {
+    const row = document.getElementById("usual-row");
+    if (!u || !row) return;
+    document.getElementById("usual-text").textContent = `Start from the usual settings (saved from ${u.project}, ${when(u.saved_at)})`;
+    row.hidden = false;
+  }).catch(() => {}); // none offered: the project starts from Triton's own
   document.getElementById("new").onclick = create;
   document.getElementById("new-name").onkeydown = (e) => e.key === "Enter" && create();
 
