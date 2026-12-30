@@ -9,7 +9,8 @@ exact for them (a tip load on a cantilever gives P L³ / 3EI, a uniform moment M
   axis) and M2 along the quay (local 3), as the workbook check found the directions. Every pile of
   the element (every plan position) is worked out and the one that moves most is shown.
 * Sheet pile wall: M11 per metre down the wall, in 1 m strips along it (points inside the king
-  piles left out), with the AZ section's EI per metre; the strip that moves most is shown.
+  piles left out), with the AZ section's EI per metre; the strip that moves most is shown. M22 where
+  the element's vertical local axis is 2.
 * Diaphragm wall: as the sheet pile wall, M11 per metre in 1 m strips, with the concrete strip's
   Ec·h³/12 per metre (cracked: 7.4.3 with the designed bars of the face in tension).
 * Boundary conditions (Design tab). Tied at the deck (the default): the deck is stiff in its own plane,
@@ -595,6 +596,24 @@ def _combi(
 # --- Sheet pile wall ----------------------------------------------------------------------------------
 
 
+def _wall_strips(frame: pd.DataFrame, along: str) -> dict[tuple, tuple[pd.Series, float, float]]:
+    """A wall's 1 m strips: the mean M11 per level, the strip's centre along the wall and its line across.
+    A strip that holds a whole leg of a corner wall (the leg runs the other way in plan) is cut in 1 m
+    pieces along that leg, so the leg is not one average."""
+    other = "Y" if along == "X" else "X"
+    out = {}
+    for strip, g in frame.groupby(np.floor(frame[along] / STRIP)):
+        leg = np.ptp(g[other].to_numpy(float)) > 3 * STRIP
+        pieces = g.groupby(np.floor(g[other] / STRIP)) if leg else [(None, g)]
+        for piece, p in pieces:
+            out[(strip, piece)] = (
+                p.groupby((p["Z"] / LEVEL).round() * LEVEL)["M_11"].mean().sort_index(),
+                (strip + 0.5) * STRIP,
+                float(p[other].mean()),
+            )
+    return out
+
+
 def _spw(
     name: str,
     wall: SheetPileInput,
@@ -602,12 +621,14 @@ def _spw(
     sheets: dict[str, SheetData],
     king_piles: list[tuple[float, float, float]],
 ) -> _Tall | None:
-    combo, why = pick_combination(sheets, ["M_11"], ds.combination, ds.baseline)
+    # The moment down the wall: M22 where the element says its plates' local 2 is vertical.
+    col = "M_22" if wall.vertical_axis == "2" else "M_11"
+    combo, why = pick_combination(sheets, [col], ds.combination, ds.baseline)
     if combo is None:
         return None
 
     def moments(c: str) -> pd.DataFrame:
-        f = sheets[c].frame[["X", "Y", "Z", "M_11"]].dropna()
+        f = sheets[c].frame[["X", "Y", "Z", col]].dropna().rename(columns={col: "M_11"})
         for x, y, r in king_piles:
             f = f[np.hypot(f["X"] - x, f["Y"] - y) >= r - 1e-6]
         return f
@@ -615,37 +636,30 @@ def _spw(
     f = moments(combo)
     if f.empty:
         return None
-    base, base_note = pick_baseline(sheets, ["M_11"], ds.baseline, combo)
+    base, base_note = pick_baseline(sheets, [col], ds.baseline, combo)
     fb = moments(base) if base else None
     along = "X" if np.ptp(f["X"].to_numpy(float)) > np.ptp(f["Y"].to_numpy(float)) else "Y"
     sec = az_section(normalise(wall.section_name))
     ei = E_STEEL * sec.inertia * 1e-5  # kN·m² per m
     firm = wall.firm_soil_level if wall.firm_soil_level is not None else ds.firm_soil_level
 
-    def strips(frame: pd.DataFrame) -> dict[float, pd.Series]:
-        return {
-            strip: g.groupby((g["Z"] / LEVEL).round() * LEVEL)["M_11"].mean().sort_index()
-            for strip, g in frame.groupby(np.floor(frame[along] / STRIP))
-        }
-
-    based = strips(fb) if fb is not None else {}
+    based = _wall_strips(fb, along) if fb is not None else {}
     out, lost = [], 0
     full = np.ptp(f["Z"].to_numpy(float))
-    for strip, g in strips(f).items():
+    for strip, (g, centre, line) in _wall_strips(f, along).items():
         # Strips cut short by the king piles (a sliver beside one) are not the wall's own span.
         if len(g) < 4 or np.ptp(g.index.to_numpy(float)) < 0.9 * full:
             continue
         z, m = g.index.to_numpy(float), g.to_numpy(float)
         if base:
-            gb = based.get(strip)
+            gb = (based.get(strip) or (None,))[0]
             if gb is None or len(gb) < 2:
                 lost += 1
             else:
                 m = m - np.interp(z, gb.index.to_numpy(float), gb.to_numpy(float))
-        centre = (strip + 0.5) * STRIP
-        line = float(f["Y" if along == "X" else "X"].mean())
         xy = (centre, line) if along == "X" else (line, centre)
-        out.append(_Member(f"1 m strip at {along} {centre:g} m", z, {"M_11": m / ei}, firm, xy))
+        where = f"1 m strip at {along} {centre:g} m" + ("" if strip[1] is None else f", {line:.1f} m across")
+        out.append(_Member(where, z, {"M_11": m / ei}, firm, xy))
     if not out:
         return None
     return _Tall(
@@ -665,7 +679,7 @@ def _spw(
         },
         False,
         out,
-        {"M_11": "across the wall (from M11)"},
+        {"M_11": f"across the wall (from {col.replace('_', '')})"},
         {"M_11": "Y" if along == "X" else "X"},
     )
 
@@ -743,30 +757,23 @@ def _dwall(
         zeta = np.where(np.abs(m) > mcr, 1 - BETA * (mcr / np.maximum(np.abs(m), 1e-9)) ** 2, 0.0)
         return zeta * k2 + (1 - zeta) * k1
 
-    def strips(frame: pd.DataFrame) -> dict[float, pd.Series]:
-        return {
-            strip: g.groupby((g["Z"] / LEVEL).round() * LEVEL)["M_11"].mean().sort_index()
-            for strip, g in frame.groupby(np.floor(frame[along] / STRIP))
-        }
-
-    based = strips(fb) if fb is not None else {}
+    based = _wall_strips(fb, along) if fb is not None else {}
     out, lost = [], 0
     full = np.ptp(f["Z"].to_numpy(float))
     firm = ds.firm_soil_level
-    for strip, g in strips(f).items():
+    for strip, (g, centre, line) in _wall_strips(f, along).items():
         if len(g) < 4 or np.ptp(g.index.to_numpy(float)) < 0.9 * full:
             continue
         z, m = g.index.to_numpy(float), g.to_numpy(float)
         if base:
-            gb = based.get(strip)
+            gb = (based.get(strip) or (None,))[0]
             if gb is None or len(gb) < 2:
                 lost += 1
             else:
                 m = m - np.interp(z, gb.index.to_numpy(float), gb.to_numpy(float))
-        centre = (strip + 0.5) * STRIP
-        line = float(f["Y" if along == "X" else "X"].mean())
         xy = (centre, line) if along == "X" else (line, centre)
-        out.append(_Member(f"1 m strip at {along} {centre:g} m", z, {"M_11": kappa(z, m)}, firm, xy))
+        where = f"1 m strip at {along} {centre:g} m" + ("" if strip[1] is None else f", {line:.1f} m across")
+        out.append(_Member(where, z, {"M_11": kappa(z, m)}, firm, xy))
     if not out:
         return None
     stiff = f"{h:g} mm concrete strip, {e_words}: gross EI {ei:,.0f} kN·m² per metre."
