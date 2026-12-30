@@ -355,12 +355,13 @@ def test_the_ei_share_is_worked_out_zone_by_zone():
     assert g["M_kNm"] == pytest.approx(src[3] * (1 - zone_share(w, g["z"])), rel=1e-3)
 
 
-def test_tube_forces_largest_together_or_with_the_moment():
-    # The office pipe sheet checks each zone for its largest moment with the N acting with it (Section 1:
-    # N 6,466 with M 3,930), the zone's largest compression (9,433) only in column buckling.
+def test_tube_forces_are_always_corresponding_values():
+    # Ahmed (2026-12-30): N, V and M are corresponding values, never each one's largest from different
+    # results. Result 1: large M with small N; result 2: large N with small M.
     import pandas as pd
 
     from triton.design.tube import check_tube
+    from triton.project import CombiWallInput
 
     rows = [("A", 1, -30.0, -1000.0, 50.0, 6000.0, False), ("A", 2, -31.0, -7000.0, 50.0, 1000.0, False)]
     loads = pd.DataFrame(rows, columns=["combination", "Node", "Z", "N", "V", "M", "filled"]).assign(
@@ -378,12 +379,12 @@ def test_tube_forces_largest_together_or_with_the_moment():
         firm=None,
         column_ei=None,
     )
-    both = check_tube(TUBE, loads, column=column)
+    corr = check_tube(TUBE, loads, column=column)
+    g = corr["governing"]
+    assert (g["N_kN"], g["M_kNm"]) in ((-1000, 6000), (-7000, 1000))  # one result's own pair
+    one = [check_tube(TUBE, loads.iloc[[i]], column=column)["utilisation"] for i in (0, 1)]
+    assert corr["utilisation"] == pytest.approx(max(one), abs=0.002)  # the worst real set governs
     own = check_tube(TUBE, loads, column=column, forces="with_moment")
-    assert both["governing"]["N_kN"] == -7000 and both["governing"]["M_kNm"] == 6000  # from two results
-    assert own["utilisation"] < both["utilisation"]
-    assert (
-        own["governing"]["M_kNm"] in (1000, 6000)
-        and own["governing"].get("envelope") is not True
-        or ("largest moment with its own N" in own["governing"]["check"])
-    )
+    assert own["utilisation"] <= corr["utilisation"] + 1e-9
+    # Saved walls with the old "largest together" open on corresponding values.
+    assert CombiWallInput.model_validate({"tube_forces": "largest_together"}).tube_forces == "corresponding"

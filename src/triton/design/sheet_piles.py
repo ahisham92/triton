@@ -17,7 +17,8 @@ utilisation factor Uf and the level's Uf is the largest of them:
    NEd / (χ Npl,Rd) + 1.15 MEd / Mc,Rd ≤ γM0 / γM1, χ from curve d (α = 0.76),
    Ncr = E I βD π² / l².
 5. Bending and axial force, 5.2.3 (9)-(11): no interaction while NEd / Npl,Rd ≤ k1 (0.10 for
-   Z-piles), else MN,Rd = k2 Mc,Rd (1 − NEd / Npl,Rd) ≤ Mc,Rd with k2 = 1.
+   Z-piles), else MN,Rd = k2 Mc,Rd (1 − NEd / Npl,Rd) ≤ Mc,Rd with k2 = 1.11 for class 1 and 2
+   (5.2.3 (11), continuous at k1) and 1.0 for class 3.
 6. Bending, shear and axial force, 5.2.3 (12): when both N exceeds k1 Npl,Rd and VEd > 0.5 Vpl,Rd,
    fy is reduced to (1 − ρ) fy over the shear area.
 
@@ -456,7 +457,7 @@ def evaluate(
     # Bending and axial force (tension too: EN 1993-5 5.2.3 (9) speaks of any axial force).
     n_abs = np.abs(N)
     k1 = np.where(u & (cls <= 2), 0.25, 0.10)
-    k2 = np.where(u & (cls <= 2), 1.33, 1.0)
+    k2 = np.where(cls <= 2, np.where(u, 1.33, 1.11), 1.0)  # EN 1993-5 5.2.3 (11)
     Mn = np.minimum(k2 * Mc * (1 - n_abs / Npl), Mc)
     big_n = n_abs / Npl > k1
     # Once N reaches Npl,Rd there is no moment resistance left: Uf is N / Npl,Rd (≥ 1) then.
