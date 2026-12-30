@@ -249,6 +249,7 @@ class _Sheet:
         self.shelf_h = 0.0
         self.cursor = self.x0  # next column's left
         self.col: list[float] | None = None  # current column: left, bottom, width
+        self.members: list[tuple[int, float, float, bool]] = []  # view, w, h, stack: as added
 
     def put(self, i: int, x: float, top: float, w: float, h: float, new_col: bool) -> None:
         self.placed.append((i, x, top, w, h))
@@ -289,21 +290,39 @@ class _Sheet:
             return True
         return False
 
+    def add(self, i: int, w: float, h: float, stack: bool) -> bool:
+        """The view on this sheet where it goes next, if it fits there."""
+        if not self.placed:
+            if not _fits(w, h, (self.width, self.height)):
+                return False
+            self.put(i, self.x0, self.y1, w, h, True)
+        elif not (
+            (stack and self.stack(i, w, h)) or (not stack and self.beside(i, w, h)) or self.below(i, w, h)
+        ):
+            return False
+        self.members.append((i, w, h, stack))
+        return True
+
 
 def pack(sizes: list[tuple[float, float, bool]], ladder: list[str] | None = None) -> list[_Sheet]:
     """Views (paper width, height, stack) on sheets: shelves left to right, a stacked view under the one
-    before it. A sheet's size is the smallest in ``ladder`` its first view fits."""
+    before it. A sheet is the smallest in ``ladder`` its views fit: a view too big for the sheet being
+    filled makes it the size that view needs, when all of them fit on it; else it starts its own."""
     ladder = ladder or ["A1", "A0"]
     out: list[_Sheet] = []
     for i, (w, h, stack) in enumerate(sizes):
         cur = out[-1] if out else None
-        if cur is not None and (
-            (stack and cur.stack(i, w, h)) or (not stack and cur.beside(i, w, h)) or cur.below(i, w, h)
-        ):
+        if cur is not None and cur.add(i, w, h, stack):
             continue
-        cur = _Sheet(*_size_for(w, h, ladder))
-        cur.put(i, cur.x0, cur.y1, w, h, True)
-        out.append(cur)
+        size, dims = _size_for(w, h, ladder)
+        if cur is not None and dims[0] * dims[1] > cur.width * cur.height:
+            bigger = _Sheet(size, dims)
+            if all(bigger.add(*m) for m in [*cur.members, (i, w, h, stack)]):
+                out[-1] = bigger
+                continue
+        new = _Sheet(size, dims)
+        new.add(i, w, h, stack)
+        out.append(new)
     return out
 
 

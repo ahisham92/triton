@@ -91,17 +91,30 @@ def test_packing_honours_stack_and_never_shrinks():
 def test_a_view_too_big_gets_a0_then_a_longer_sheet():
     data = drawings_of(
         block("small", 100, 100, 20, "beams"),
-        block("wide", 800, 300, 100, "beams"),  # wider than A1's drawing area
-        block("berth", 3000, 250, 100, "beams"),  # wider than A0's
+        block("big", 640, 300, 50, "beams"),  # too wide for A1's drawing area: the sheet becomes A0
+        block("tall", 150, 700, 50, "beams"),  # A0 too, beside them
+        block("berth", 3000, 250, 100, "beams"),  # wider than A0's: a longer sheet of its own
+        block("after", 100, 100, 20, "beams"),  # fills the long sheet's rest
     )
     out = sheets.compose(data, INFO)
     check_layout(data, out)
-    assert [sh["size"] for sh in out] == ["A1", "A0", "custom"]
-    long = out[2]
+    assert [sh["size"] for sh in out] == ["A0", "custom"]
+    assert [[p["name"] for p in sh["views"]] for sh in out] == [["small", "big", "tall"], ["berth", "after"]]
+    long = out[1]
     assert long["width_mm"] >= 3000 + sheets.COLUMN_MM + 2 * sheets.PAD and long["height_mm"] == 594.0
-    assert out[2]["views"][0]["box"][2] - out[2]["views"][0]["box"][0] >= 3000.0  # not shrunk
+    assert long["views"][0]["box"][2] - long["views"][0]["box"][0] >= 3000.0  # not shrunk
+    # A view needing A0 after a full A1 sheet starts its own A0 sheet.
+    data = drawings_of(
+        *[block(f"p{i}", 180, 500, 50, "piles") for i in range(3)], block("big", 640, 450, 50, "piles")
+    )
+    out = sheets.compose(data, INFO)
+    check_layout(data, out)
+    assert [sh["size"] for sh in out] == ["A1", "A0"] and [p["name"] for p in out[1]["views"]] == ["big"]
     a0 = sheets.compose(data, INFO, DrawingSettings(sheet_size="A0"))
-    assert a0[0]["size"] == "A0" and len(a0) == 2  # small and wide share an A0
+    assert [sh["size"] for sh in a0] == ["A0", "A0"] and len(a0[0]["views"]) == 3
+    # One that fits beside the others on A0 takes them with it: the sheet becomes A0.
+    data["views"][-1] = block("big", 300, 600, 50, "piles")
+    assert [len(sh["views"]) for sh in sheets.compose(data, INFO) if sh["size"] == "A0"] == [4]
 
 
 def test_sample_drawings_on_sheets_without_overlaps():
