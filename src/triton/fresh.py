@@ -87,6 +87,7 @@ def _settings_left_out(project: Project) -> dict:
 SLAB_BARS_RULE = "additional bars inside the mesh"
 SLAB_ADSEC_RULE = "deck strength counts the compression bars; crack width by AdSec's outer-layer method"
 SLAB_SECOND_PASS_RULE = "deck strips failing the check with both faces' bars get more bars"
+SLAB_Y_DEPTH_RULE = "the Y bars sit inside the X layer's largest bar, not their own size"
 PILE_LINKS_RULE = "pile links: pitch 100, 150 or 200; least link steel of the sizes that pass"
 BEAM_BARS_RULE = "beam bars: even, top as many as bottom; layers behind: same count, half or 2"
 BEAM_N_RULE = "beam N: the peak node's own N x the design width, as the office sheets"
@@ -192,6 +193,9 @@ def fingerprint(project: Project, section: Section, workbook: dict[str, Any] | N
             # More bars where the check with both faces' own bars fails: decks designed before ask for
             # a redesign.
             value = [value, SLAB_SECOND_PASS_RULE]
+            # The Y bars' depth from the X bars they lie on, not their own size (2026-12-30): decks designed
+            # before ask for a redesign.
+            value = [value, SLAB_Y_DEPTH_RULE]
         if isinstance(element, PileInput):
             # Link pitches of 100, 150 or 200 mm only, and the size with the least link steel
             # (Ahmed, 2026-09-27): piles designed before ask for a redesign.

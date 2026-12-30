@@ -2266,11 +2266,20 @@ def design_slab(
     def depth(face: str, direction: str) -> float:
         return h - covers[face] - phi_est / 2 - (phi_est if direction == "y" else 0)
 
+    # The largest bar of each face's outer X layer, once that layer is designed: the Y bars sit inside it.
+    outer_x: dict[str, float] = {}
+
+    def y_under(face: str, f: float) -> float:
+        """How much deeper the Y bars of ``face`` sit than its X bars: the X layer's largest bar (``f``, the Y
+        option's own, until the X layer is designed)."""
+        return outer_x.get(face, f)
+
     def opt_depth(o: tuple, f: float, face: str, direction: str) -> float:
         """Effective depth of an option: bigger bars and more layers sit deeper in."""
+        under = y_under(face, f) if direction == "y" else 0
         if len(o) > 4:  # the user's layers: their centroid
-            return h - o[4] - (f if direction == "y" else 0)
-        return h - covers[face] - f / 2 - (f if direction == "y" else 0) - (o[3] - 1) * (f + 25) / 2
+            return h - o[4] - under
+        return h - covers[face] - f / 2 - under - (o[3] - 1) * (f + 25) / 2
 
     opt_parts: dict[tuple, tuple] = {}  # option -> (mesh, bar layers), for its layers of bars
 
@@ -2777,7 +2786,7 @@ def design_slab(
             """The layers of bars of an option, outermost first, with their distance from the face."""
             mesh_o = opts[oi] if mode == "mesh_only" else options[b]
             spec = [] if mode == "mesh_only" else specs[oi]
-            shift = dphis[oi] if direction == "y" else 0
+            shift = y_under(face, dphis[oi]) if direction == "y" else 0
             return [
                 {k: v for k, v in r.items() if k != "_area"}
                 for r in bar_layers(mesh_o, spec, covers[face], shift)
@@ -3015,7 +3024,7 @@ def design_slab(
         mesh_o = options[b] if mode != "mesh_only" else opts[int(chosen[0])]
         if mode != "mesh_only":
             # Each zone's bars layer by layer (for drawing tools): the mesh and the added bars.
-            shift = mesh_o[1] if direction == "y" else 0
+            shift = y_under(face, mesh_o[1]) if direction == "y" else 0
             for zz in z["zones"]:
                 if zz.get("label") in labels:
                     zz["bar_layers"] = [
@@ -3043,9 +3052,19 @@ def design_slab(
             "cover_mm": covers[face],
             "mesh_bar_layers": [
                 {k: v for k, v in r.items() if k != "_area"}
-                for r in bar_layers(mesh_o, [], covers[face], mesh_o[1] if direction == "y" else 0)
+                for r in bar_layers(
+                    mesh_o, [], covers[face], y_under(face, mesh_o[1]) if direction == "y" else 0
+                )
             ],
         }
+        if direction == "x":
+            # The largest bar in the outer layer anywhere: the Y mesh sits on it.
+            def first_layer(oi: int) -> float:
+                m = opts[oi] if mode == "mesh_only" else options[b]
+                sp = [] if mode == "mesh_only" else specs[oi]
+                return max([m[1]] + ([sp[0][0]] if sp and sp[0] is not None else []))
+
+            outer_x[face] = max(first_layer(int(oi)) for oi in np.unique(chosen))
         per_cell[layer] = pd.DataFrame(
             {
                 "i": cell["i"],
