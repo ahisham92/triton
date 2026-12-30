@@ -27,6 +27,7 @@ import pandas as pd
 from ..importer import SheetData
 from ..materials import SHEET_PILE_GRADES
 from ..project import SheetPileInput
+from .along import envelope
 from .governing import uls_frame
 from .sheet_piles import (
     CHECK_TITLES,
@@ -419,6 +420,10 @@ def design_spw(
         "ok": designed["ok"],
         "by_combination": by_combo,
         "check_titles": CHECK_TITLES,
+        # The actions as designed (those left out are 0) down the wall, N compression +.
+        "actions": envelope(
+            f.assign(N=N_des, V=np.where(ign_q, 0.0, q)), "Z", 0.5, {"N": "N", "M": "M_11", "V": "V"}
+        ),
         "notes": notes,
     }
     if uf_summary:

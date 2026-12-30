@@ -31,6 +31,7 @@ from ..project import (
     _office_tube_zones,
     with_project_grades,
 )
+from .along import envelope
 from .governing import placeholder_sets, steel_sets
 from .piles import design_pile
 from .sheet_piles import UF_CAP
@@ -232,6 +233,14 @@ def design_combi_wall(
             forces=wall.tube_forces,
         )
     steel["governing_sets"] = steel_sets(loads, "beam")
+    # The tube's own share of the actions down the king pile, N compression + as the infill's.
+    steel["actions"] = (
+        []
+        if loads.empty
+        else envelope(
+            loads.assign(Nc=-loads["N"]), "Z", 0.5, {"N": "Nc", "M2": "M_2", "M3": "M_3", "M": "M", "V": "V"}
+        )
+    )
 
     filled = [(s[3], s[2].steel_share) for s in split if s[3] is not None]
     by_zone = len(filled) > 1 and len({round(v, 4) for _, v in filled}) > 1

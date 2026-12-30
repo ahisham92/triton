@@ -20,6 +20,7 @@ from ..forces import design_forces
 from ..importer import SheetData
 from ..materials import REINFORCEMENT_GRADES, STEEL_DENSITY, concrete
 from ..project import DesignSettings, PileInput, UserCage, pile_cover, with_project_grades
+from .along import envelope, thin_curve
 from .circular import CircularSection, ConcreteLaw, Ring, SteelLaw, hull_indices
 from .governing import qp_loads, station_sets
 from .pile_cracks import pile_crack_widths
@@ -166,6 +167,7 @@ class PileDesign:
     curve: list[list[float]] = field(default_factory=list)
     profile: list[dict] = field(default_factory=list)
     points: list[list] = field(default_factory=list)
+    actions: list[dict] = field(default_factory=list)  # design actions along the pile (``along``)
     user_set: bool = False  # the cage was set by the user and checked, not chosen
     head_utilisation: float | None = None  # the head cage over every result (the N–M diagram)
     failure: list[str] = field(default_factory=list)  # why it fails, plainly
@@ -202,6 +204,7 @@ class PileDesign:
             "curve": self.curve,
             "profile": self.profile,
             "points": self.points,
+            "actions": self.actions,
             "user_set": self.user_set,
             "head_utilisation": None
             if self.head_utilisation is None or not math.isfinite(self.head_utilisation)
@@ -738,6 +741,8 @@ def design_pile(
     }
     if zone_cage[i] is not chosen:
         governing["cage"] = zone_cage[i].label
+    for r in (curtailment or {}).get("runs") or []:  # each zone's own N–M curve, for the report
+        r["curve"] = thin_curve(_section(pile, _run_cage(r), settings, False).interaction())
     loads = loads.assign(util=zoned_util)
     profile = (
         loads.groupby(loads["Z"].round(1))["util"].max().sort_index(ascending=False).reset_index().round(3)
@@ -816,11 +821,23 @@ def design_pile(
             .assign(head=chosen_util)[["combination", "N", "M", "head", "M_2", "M_3"]]
             .itertuples(index=False)
         ],
+        actions=envelope(
+            loads.assign(V=np.hypot(loads["Q_12"], loads["Q_13"])),
+            "Z",
+            0.5,
+            {"N": "N", "M2": "M_2", "M3": "M_3", "M": "M", "V": "V"},
+        ),
         user_set=cage is not None,
         head_utilisation=float(chosen_util.max()),
         failure=[] if passed else failure,
         with_couplers=None if passed else with_couplers,
     )
+
+
+def _run_cage(r: dict) -> Arrangement:
+    """The cage of one bar run of the curtailment, for its section."""
+    rings = tuple(RingSpec(g["count"], g["diameter"], g["radius"], 0.0) for g in r["cage"]["rings"])
+    return Arrangement(rings, r["cage"]["rows"], 0.0, 0.0)
 
 
 def _zoned_utilisation(
@@ -832,8 +849,7 @@ def _zoned_utilisation(
     cages: list[Arrangement | None] = [None] * len(loads)
     for k, r in enumerate(runs):
         last = k == len(runs) - 1
-        rings = tuple(RingSpec(g["count"], g["diameter"], g["radius"], 0.0) for g in r["cage"]["rings"])
-        a = Arrangement(rings, r["cage"]["rows"], 0.0, 0.0)
+        a = _run_cage(r)
         mask = (z <= r["top"] + 1e-9) & ((z > r["bottom"] + 1e-9) | last)
         if k == 0:
             mask |= z > r["top"]  # nothing is above the head run; kept for safety

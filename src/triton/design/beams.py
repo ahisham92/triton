@@ -76,6 +76,7 @@ from ..importer import SheetData
 from ..materials import REINFORCEMENT_GRADES, STEEL_DENSITY, concrete
 from ..project import BeamCage, BeamInput, CombiWallInput, DesignSettings, PileInput, with_project_grades
 from . import ductility
+from .along import envelope, thin_curve, thin_points
 from .bollard import check_bollard
 from .circular import ConcreteLaw, SteelLaw
 from .crack import autogenous_shrinkage, crack_width, restraint_crack, restraint_factor
@@ -1780,6 +1781,24 @@ def design_beam(
             for k in ("N", "Mv", "Mh", "V", "Vh", "T")
         },
         "passed": bool(u_max <= 1 + 1e-6),
+        # For the report's N–M diagrams: the curve for each sense of each moment, and the results
+        # [combination, N, Mv, Mh, utilisation].
+        "curves": {
+            f"{a}{'+' if s > 0 else '-'}": [[q, s * m] for q, m in thin_curve(sec.curve(a, s))]
+            for a in ("v", "h")
+            for s in (1, -1)
+        },
+        "points": [
+            [
+                str(mom["combination"].iloc[k]),
+                round(float(n[k]), 1),
+                round(float(mv[k]), 1),
+                round(float(mh[k]), 1),
+                round(float(u[k]), 3) if math.isfinite(u[k]) else None,
+            ]
+            for k in thin_points(u, [n, mv, mh])
+        ],
+        "results": int(len(n)),
     }
     crack_out = {
         f: {**c, "limit": limits[f], "passed": c["wk"] <= limits[f] + 1e-9} for f, c in cracks.items()
@@ -1972,6 +1991,7 @@ def design_beam(
         "tension": beam_tension([mom, qp_all], lay.start, BAND, lambda i: _band_at(lay, i), g.b, g.h),
         "crack_bands": beam_crack_bands(crack_sec, g, cage, qp_all, e_eff, conc, limits, lay),
         "profile": _profile(mom, u),
+        "actions": envelope(mom, "s", 0.25, {k: k for k in ("N", "Mv", "Mh", "V", "Vh", "T")}),
         "profile_qp": _profile_qp(crack_sec, g, cage, qp_all, e_eff, conc, limits),
         "governing_sets": sets,
         "ductility": duct,
