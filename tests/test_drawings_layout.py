@@ -117,14 +117,14 @@ def test_layout_plan_grid_dimensions_and_tables():
     assert {"-12.800", "+12.600", "-15.000", "+2.70"} <= set(words)
     # The setting-out's axes on the sheet: each grid line's coordinate at its bubble, and a note.
     assert {"X = +0.000", "X = -7.500", "X = -15.000", "Y = -12.600", "Y = +12.600"} <= set(words)
-    assert "NOTES" in words and any("AS WRITTEN AT THE GRID" in w for w in words)
+    assert "NOTES" in words and "AS WRITTEN AT THE GRID" in " ".join(w.strip() for w in words)
     title = next(t for t in texts(v) if t["text"] == "PILE TYPES")
     plan_right = max(
         i["c"][0] + i["r"] for i in v["items"] if i["type"] == "circle" and i["layer"] == "concrete"
     )
     assert title["at"][0] > plan_right
     for t in texts(v):
-        assert t["h"] >= 0.7 * 2.5 * v["scale"]  # readable: 1.75 mm on paper or more
+        assert t["h"] >= 2.5 * v["scale"]  # readable: 2.5 mm on paper or more
     assert {"FRONT BEAM", "REAR BEAM", "DECK", "COMBI WALL"} <= set(words)
 
 

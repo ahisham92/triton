@@ -166,7 +166,9 @@ def test_slab_plans_bottom_and_top_with_the_additional_bar_family():
     (bar,) = [i for i in f["fallback"] if i["type"] == "line" and i["layer"] == f"bar-{phi}"]
     assert bar["a"][0] == bar["b"][0] and bar["b"][1] - bar["a"][1] == pytest.approx(p["L"]["mm"])
     words = [re.sub(r"^[BT][XY]\d{2} ", "", i["text"]) for i in f["fallback"] if i["type"] == "text"]
-    assert sorted(words) == sorted([f"ø{phi} @{extra['spacing_mm']:.0f}", f"L = {p['L']['mm']:.0f} (ADD.)"])
+    one, two = f"ø{phi} @{extra['spacing_mm']:.0f}", f"L = {p['L']['mm']:.0f} (ADD.)"
+    # Two lines beside its bar or, too long for this 3.8 m bar in 2.5 mm text, one line by a leader.
+    assert sorted(words) in (sorted([one, two]), [f"{one} {two}"])
     assert re.match(
         r"^BX\d{2} ø", next(i["text"] for i in f["fallback"] if i["type"] == "text" and "ø" in i["text"])
     )

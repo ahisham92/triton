@@ -303,10 +303,10 @@ class View:
         self.text(at, words, 1.6)
         length = 0.8 * TEXT_MM * 1.6 * s * len(words)
         self.line("dims", (at[0], at[1] - 0.8 * s), (at[0] + length, at[1] - 0.8 * s))
-        self.text((at[0], at[1] - 3.2 * s), f"SCALE: 1 : {scale or s}", 0.7)
+        self.text((at[0], at[1] - 4.0 * s), f"SCALE: 1 : {scale or s}", 1.0)
 
     def leader(
-        self, tip: tuple[float, float], at: tuple[float, float], words: str, size: float = 0.9
+        self, tip: tuple[float, float], at: tuple[float, float], words: str, size: float = 1.0
     ) -> None:
         """A label at ``at`` (its bottom left) with a line under it and on to ``tip``, what it names."""
         s = self.scale
@@ -374,7 +374,7 @@ class View:
                 (q[0] + t * (ux + nx), q[1] + t * (uy + ny)),
             )
         words = text or _mm(length)
-        h = TEXT_MM * 0.9 * self.scale
+        h = TEXT_MM * self.scale
         mx, my = (a2[0] + b2[0]) / 2, (a2[1] + b2[1]) / 2
         if abs(uy) > abs(ux):  # upright: the text beside the line, away from the drawing
             outward = nx * sgn
@@ -385,7 +385,7 @@ class View:
             )
         else:
             at = (mx - 0.4 * h * len(words), my + 0.6 * self.scale)
-        fb.text(at, words, 0.9)
+        fb.text(at, words, 1.0)
         self.items.append(
             {
                 "type": "dim",
@@ -411,7 +411,7 @@ class View:
             self.circle("zones", (bx, by), r)
             self.line("zones", (bx - 2 * r, by), (bx + 2 * r, by))
             self.line("zones", (bx, by - 2 * r), (bx, by + 2 * r))
-            self.text((bx + 2 * r, by + r), "BP", 0.8)
+            self.text((bx + 2 * r, by + r), "BP", 1.0)
         for it in self.items[n0:]:
             it["role"] = "bp"  # for copying in CAD; left off the sheets
         x0, y0, x1, y1 = box(self.items[:n0])
@@ -424,12 +424,14 @@ class View:
         for it in self.items[n1:]:
             it["role"] = "title"
         n1 = len(self.items)
-        lines = [(c, 0.9) for c in self.caption]
+        # Each caption line wrapped to the frame's width or the title's (40 characters at least).
+        room = max(x1 - x0, 0.8 * TEXT_MM * 1.6 * s * len(self.heading), 0.8 * TEXT_MM * s * 40)
+        lines = [(part, 1.0) for c in self.caption for part in _wrap(c, int(room / (0.8 * TEXT_MM * s)))]
         if self.base is not None:
             lines.append(
-                (f"BP = base point to copy from: {self.base_text or 'the origin of this drawing'}", 0.8)
+                (f"BP = base point to copy from: {self.base_text or 'the origin of this drawing'}", 1.0)
             )
-        y = y0 - 11 * s
+        y = y0 - 11.5 * s
         for words, size in lines:
             y -= TEXT_MM * size * s
             self.text((x0, y), words, size)
@@ -1076,7 +1078,7 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
     bx = box(v.items)
     room = max((bx[2] - bx[0]) / s + 10, 0.8 * TEXT_MM * 1.6 * len(v.heading))
     for line in caption:
-        v.caption += textwrap.wrap(line, max(30, int(room / (0.8 * TEXT_MM * 0.9))))
+        v.caption += textwrap.wrap(line, max(30, int(room / (0.8 * TEXT_MM))))
     out = [v]
     for j, run in enumerate(runs):
         cut = _letter(j)
@@ -1279,7 +1281,7 @@ def _combi_views(p: dict[str, Any]) -> list[View]:
         v.line("concrete", (x + sx * 120, ym - 50), (x - sx * 120, ym + 50))
         v.line("concrete", (x - sx * 120, ym + 50), (x, ym + 150))
         v.line("concrete", (x, ym + 150), (x, yt))
-    v.text((-half, yt + 1.0 * s), f"{host.upper()} (SEE ITS SECTION)", 0.8)
+    v.text((-half, yt + 1.0 * s), f"{host.upper()} (SEE ITS SECTION)", 1.0)
     # The tube: both faces of its wall each side, from the soffit to the toe.
     for x in sorted({-R, -Ri, Ri, R}):
         if x:
@@ -1288,7 +1290,7 @@ def _combi_views(p: dict[str, Any]) -> list[View]:
         v.line("concrete", (-R, Y(toe)), (R, Y(toe)))
     else:
         _combi_break(v, -R - 2 * s, R + 2 * s, Y(toe_draw))
-        v.text((R + 3 * s, Y(toe_draw) - 0.5 * h), "TUBE TOE: NOT IN THE RESULTS", 0.9)
+        v.text((R + 3 * s, Y(toe_draw) - 0.5 * h), "TUBE TOE: NOT IN THE RESULTS", 1.0)
     if brk is not None:
         for lv in brk:
             _combi_break(v, -R - 2 * s, R + 2 * s, Y(lv))
@@ -1302,7 +1304,7 @@ def _combi_views(p: dict[str, Any]) -> list[View]:
 
     # The infill bars as seen, every bar of a ring on the plane of the drawing; alternate cages set in by
     # two bar sizes so the laps show side by side. Each run's bars of a size marked on the right.
-    marks_x = half + 4 * s
+    marks_x = half + 5 * s
     reach = marks_x
     for j, run in enumerate(runs):
         shift = (j % 2) * 2 * max((r["diameter_mm"] for r in run["rows"]), default=0)
@@ -1323,17 +1325,17 @@ def _combi_views(p: dict[str, Any]) -> list[View]:
         for row in run["rows"]:
             by_d.setdefault(row["diameter_mm"], []).append(row)
         for k, (d, rs) in enumerate(sorted(by_d.items(), reverse=True)):
-            x = marks_x + ((j % 2) * len(by_d) + k) * 7 * s
+            x = marks_x + ((j % 2) * len(by_d) + k) * 9 * s
             y0, y1 = Y(min(r["bar_bottom_m"] for r in rs)), Y(max(r["bar_top_m"] for r in rs))
             v.line(bar_key(d), (x, y0), (x, y1))
             count = f"{sum(r['count'] for r in rs)}ø{_mm(d)}"
             lengths = [r["bar_length_m"] for r in rs if r.get("bar_length_m") is not None]
             words = f"L= {_mm(max(lengths) * 1000)}" if lengths else ""
-            ym = (y0 + y1) / 2 - 0.5 * _combi_wide(v, max(count, words, key=len), 0.7)
-            v.text((x - 0.4 * s, ym), count, 0.7, 90)
+            ym = (y0 + y1) / 2 - 0.5 * _combi_wide(v, max(count, words, key=len))
+            v.text((x - 0.4 * s, ym), count, 1.0, 90)
             if words:
-                v.text((x + 2.2 * s, ym), words, 0.7, 90)
-            reach = max(reach, x + 2.2 * s)
+                v.text((x + 0.5 * s + h, ym), words, 1.0, 90)
+            reach = max(reach, x + 0.5 * s + h)
     # The spiral, drawn light: its front half, one line a pitch, from the soffit (where it stops with the
     # tube) down the infill.
     r_link = Di / 2 - cover - link / 2
@@ -1403,8 +1405,8 @@ def _combi_views(p: dict[str, Any]) -> list[View]:
 
     def label(tip: tuple[float, float], want: float, words: str) -> None:
         y = free(want, h + 0.8 * s, 1.2 * s)
-        at = (x_r - _combi_wide(v, words, 0.9), y)
-        v.leader(tip, at, words, 0.9)
+        at = (x_r - _combi_wide(v, words), y)
+        v.leader(tip, at, words)
         lefts.append(at[0])
 
     weld = _combi_weld()
@@ -1434,18 +1436,18 @@ def _combi_views(p: dict[str, Any]) -> list[View]:
         if hi > lo + 1e-6:
             bands.append((hi, lo, z, k))
     if bands:
-        v.text((x_b, Y(top) + 2 * s), "CORROSION ZONES (LOSS OF TUBE WALL)", 0.8)
+        v.text((x_b, Y(top) + 2 * s), "CORROSION ZONES (LOSS OF TUBE WALL)", 1.0)
         low = Y(top) + 1.0 * s
         for hi, lo, z, k in bands:
             for a, b in pieces(hi, lo):
                 v.rect("zones", (x_b, Y(a)), (x_b + 3 * s, Y(b)))
             ym = (Y(hi) + Y(lo)) / 2
-            y = min(ym + 0.1 * h, low - 1.0 * s - 0.9 * h)  # the first line's foot, under the one above
-            v.text((x_b + 5 * s, y), _combi_zone_words(z, k), 0.9)
-            v.text((x_b + 5 * s, y - 0.7 * h - 0.6 * s), f"{hi:+.2f} TO {lo:+.2f} CD", 0.7)
+            y = min(ym + 0.1 * h, low - 1.0 * s - h)  # the first line's foot, under the one above
+            v.text((x_b + 5 * s, y), _combi_zone_words(z, k), 1.0)
+            v.text((x_b + 5 * s, y - h - 0.6 * s), f"{hi:+.2f} TO {lo:+.2f} CD", 1.0)
             if ym - y > 3 * s:  # pushed down from its band: a line to it
                 v.line("dims", (x_b + 3 * s, ym), (x_b + 4.6 * s, y + 0.3 * h))
-            low = y - 0.7 * h - 0.6 * s
+            low = y - h - 0.6 * s
 
     # Lengths on the far left: the filled length and the tube alone under it (its own length written where
     # it is broken); the tube's diameter at the toe.
@@ -1732,20 +1734,20 @@ def _level_tag(v: View, at: tuple[float, float], level: str, words: str = "", si
     v.line("zones", (x - 1.2 * s, y + 2.0 * s), (x + 1.2 * s, y + 2.0 * s))
     v.line("zones", (x - 1.2 * s, y + 2.0 * s), (x, y))
     v.line("zones", (x + 1.2 * s, y + 2.0 * s), (x, y))
-    w = max(_tw(v, level, 0.9), _tw(v, words, 0.7) if words else 0.0)
+    w = max(_tw(v, level), _tw(v, words) if words else 0.0)
     if side > 0:
         v.line("zones", (x - 1.5 * s, y), (x + 2.5 * s + w, y))
         tx = x + 2.0 * s
     else:
         v.line("zones", (x - 2.5 * s - w, y), (x + 1.5 * s, y))
         tx = x - 2.0 * s - w
-    v.text((tx, y + 0.6 * s), level, 0.9)
+    v.text((tx, y + 0.6 * s), level, 1.0)
     if words:
-        v.text((tx, y - 2.6 * s), words, 0.7)
+        v.text((tx, y - 3.2 * s), words, 1.0)
 
 
 def _table(
-    v: View, at: tuple[float, float], title: str, head: list[str], rows: list[list[str]], size: float = 0.9
+    v: View, at: tuple[float, float], title: str, head: list[str], rows: list[list[str]], size: float = 1.0
 ) -> tuple[float, float]:
     """A table drawn with lines and text, its top left at ``at``: the title over it, a heading row and
     the rows. Returns its width and height (mm on the view)."""
@@ -2166,8 +2168,8 @@ def _elevation_parts(
                 v.line("grid", (u, H / 2 + 8 * s), (u, below - 2 * s))
                 other = k + (2 if side > 0 else 0)
                 words = f"MATCH LINE - SEE PART {other}/{n}"
-                tx = u + 1.5 * s if side > 0 else u - 1.5 * s - _tw(v, words, 0.8)
-                v.text((tx, H / 2 + 9 * s), words, 0.8)
+                tx = u + 1.5 * s if side > 0 else u - 1.5 * s - _tw(v, words)
+                v.text((tx, H / 2 + 9 * s), words, 1.0)
         # The links at their spacing (the first 50 mm from the end) over a typical stretch at each end of
         # the part; the label says they run throughout.
         if sp:
@@ -2216,7 +2218,7 @@ def _elevation_parts(
                 v.line("hidden", (u - r, -H / 2), (u - r, zh))
                 v.line("hidden", (u + r, -H / 2), (u + r, zh))
                 v.line("hidden", (u - r, zh), (u + r, zh))
-            _ctext(v, (u, below - 3.5 * s), marks[(p["element"], p.get("part", "pile"), i)], 0.9)
+            _ctext(v, (u, below - 3.5 * s), marks[(p["element"], p.get("part", "pile"), i)], 1.0)
         # The distances along the beam: the ends (or match lines) and the piles, under the marks.
         ys = below - 9 * s
         pts = [pa] + [u for u, _, _ in under if pa + 1.0 < u < pb - 1.0] + [pb]
@@ -2239,18 +2241,18 @@ def _elevation_parts(
                 ((ra, z1), (rb, z1)),
             ):
                 v.line("hidden", q0, q1)
-            _ctext(v, ((ra + rb) / 2, H / 2 + 4 * s), rm["name"].upper(), 0.9)
+            _ctext(v, ((ra + rb) / 2, H / 2 + 4 * s), rm["name"].upper(), 1.0)
         # Construction joints: a stop end across the beam, a level joint along it.
         for j in b.get("construction_joints") or []:
             if j.get("at_m") is not None:
                 u = (j["at_m"] - s0) * 1000
                 if pa <= u <= pb:
                     v.line("zones", (u, H / 2 + 5 * s), (u, -H / 2 - 5 * s))
-                    _ctext(v, (u, H / 2 + 7 * s), "C.J.", 0.9)
+                    _ctext(v, (u, H / 2 + 7 * s), "C.J.", 1.0)
             h = j.get("height_above_soffit_mm")
             if h is not None and 0 < h < H:
                 v.line("zones", (pa, -H / 2 + h), (pb, -H / 2 + h))
-                v.text((pb + 2 * s, -H / 2 + h + 0.5 * s), "C.J.", 0.9)
+                v.text((pb + 2 * s, -H / 2 + h + 0.5 * s), "C.J.", 1.0)
         # Leaders: the labels in a column left of the part, top to bottom, each to its bars (or a link)
         # a little into the part; the laps (or "THROUGHOUT") on a second line under the label.
         rows: list[tuple[str, str, str]] = []
@@ -2262,18 +2264,20 @@ def _elevation_parts(
                 rows.append((g, groups[g]["label"], f"LAPS {_mm(_lap_mm(d, lap_factor))}" if lapped else ""))
         x_end = pa - 6 * s
         first = _first_link_after(pa + 300.0, links) if sp else pa + 300.0
+        # A label (and the line under it) clear of the next one down.
+        pitch = max((H - 2.0 * s) / max(len(rows) - 1, 1), (7.0 if any(m for *_, m in rows) else 4.0) * s)
         for i, (g, words, more) in enumerate(rows):
-            y = H / 2 - 1.0 * s - i * (H - 2.0 * s) / max(len(rows) - 1, 1)
+            y = H / 2 - 1.0 * s - i * pitch
             if g == "links":
                 tip = (first + 2 * sp, y - 3.0 * s)
             else:
                 zs = [z for z, _ in groups[g]["layers"]]
                 z = min(zs, key=lambda z: abs(z - y))
                 tip = (first + sp / 2 + (0 if g != "sides" else sp), z)
-            at = (x_end - _tw(v, words, 0.9), y)
+            at = (x_end - _tw(v, words), y)
             v.leader(tip, at, words)
             if more:
-                v.text((at[0], y - 3.2 * s), more, 0.8)
+                v.text((at[0], y - 3.6 * s), more, 1.0)
         # The levels, right of the part.
         if top is not None:
             x = pb + (6 if pb > length - 1.0 else 9) * s
@@ -2643,16 +2647,16 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
             v.line("grid", (row_left, y), (right + 3 * s, y))
             _bubble(v, (row_left - r_b, y), _letter(i))
             words = f"X = {x / 1000:+.3f}"
-            tx = row_left - 2 * r_b - 1.5 * s - _tw(v, words, 0.8)
-            v.text((tx, y - 0.4 * TEXT_MM * 0.8 * s), words, 0.8)
+            tx = row_left - 2 * r_b - 1.5 * s - _tw(v, words)
+            v.text((tx, y - 0.4 * TEXT_MM * s), words, 1.0)
             x_left = min(x_left, tx)
         coord_top = col_top + 2 * r_b
         for j, y in enumerate(cols):
             v.line("grid", (y, bottom), (y, col_top))
             _bubble(v, (y, col_top + r_b), str(j + 1))
             words = f"Y = {y / 1000:+.3f}"
-            v.text((y + 0.5 * TEXT_MM * 0.8 * s, col_top + 2 * r_b + 1.5 * s), words, 0.8, 90)
-            coord_top = max(coord_top, col_top + 2 * r_b + 1.5 * s + _tw(v, words, 0.8))
+            v.text((y + 0.5 * TEXT_MM * s, col_top + 2 * r_b + 1.5 * s), words, 1.0, 90)
+            coord_top = max(coord_top, col_top + 2 * r_b + 1.5 * s + _tw(v, words))
         for y0, y1 in zip(rows[:-1], rows[1:], strict=True):
             v.dim((left, -y0), (left, -y1), 6 * s)
         for x0, x1 in zip(cols[:-1], cols[1:], strict=True):
@@ -2880,14 +2884,14 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
             + "; ".join(f"{k} AT " + ", ".join(v) for k, v in by.items())
             + "."
         )
-    chars = max(30, int(max(tab_w, 90 * s) / (CHAR_W * TEXT_MM * 0.9 * s)))
+    chars = max(30, int(max(tab_w, 90 * s) / (CHAR_W * TEXT_MM * s)))
     y = y_tab - th - 8 * s
     v.text((x_tab, y + 1.5 * s), "NOTES", 1.2)
     y -= 1.0 * s
     for k, note in enumerate(notes):
         for m, line in enumerate(_wrap(note, chars - 4)):
-            y -= TEXT_MM * 0.9 * s
-            v.text((x_tab, y), (f"{k + 1}." if m == 0 else "").ljust(4) + line, 0.9)
+            y -= TEXT_MM * s
+            v.text((x_tab, y), (f"{k + 1}." if m == 0 else "").ljust(4) + line, 1.0)
             y -= 1.4 * s
         y -= 0.8 * s
     rows_out = []
@@ -2950,9 +2954,9 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
 # --- slabs -------------------------------------------------------------------------------------------
 
 STOCK_MAX_MM = 12000.0  # the longest stock bar: zones of one strip are merged into one bar up to this length
-LABEL = 0.7  # the additional bars' labels on the slab plans (x 2.5 mm on paper)
-NOTE = 0.8  # leaders and notes on the slab sections
-FAMILY_WORDS = 0.8  # the RFT_ADD family's own words in Revit (x 2.5 mm), kept clear beside its bar
+LABEL = 1.0  # the additional bars' labels on the slab plans (x 2.5 mm on paper)
+NOTE = 1.0  # leaders and notes on the slab sections
+FAMILY_WORDS = 1.0  # the RFT_ADD family's own words (x 2.5 mm; the sheets draw them as labels), kept clear
 CHAR = 0.9  # a character's width over the text's height, laying out the slab drawings' words (with room)
 
 
@@ -3396,12 +3400,12 @@ def _plan_context(
         words = b["element"].upper()
         if b.get("along") == "Y" and X0 - m <= c <= X1 + m:
             v.rect("concrete", plan_pt(c - w / 2, s0), plan_pt(c + w / 2, s1))
-            h = TEXT_MM * 0.9 * s
-            v.text((s0 + 0.2 * (s1 - s0), -c - h / 2), words, 0.9)
+            h = TEXT_MM * s
+            v.text((s0 + 0.2 * (s1 - s0), -c - h / 2), words, 1.0)
         elif b.get("along") == "X" and Y0 - m <= c <= Y1 + m:
             v.rect("concrete", plan_pt(s0, c - w / 2), plan_pt(s1, c + w / 2))
-            h = TEXT_MM * 0.9 * s
-            v.text((c + h / 2, -s1 + 0.2 * (s1 - s0)), words, 0.9, 90)
+            h = TEXT_MM * s
+            v.text((c + h / 2, -s1 + 0.2 * (s1 - s0)), words, 1.0, 90)
     return sorted(xs), sorted(ys)
 
 
@@ -3421,8 +3425,8 @@ def _mesh_symbol(v: View, at: tuple[float, float], phi: float, sp: float, face: 
     w1 = f"ø{_mm(phi)} mm @ {_mm(sp)} ({'BOT' if face == 'bottom' else 'TOP'})"
     w2 = f"IN {along} DIRECTION"
     for i, words in enumerate((w1, w2)):
-        tw = CHAR * TEXT_MM * 0.9 * v.scale * len(words)
-        v.text((cx - tw / 2, cy - r - (3.0 + 2.8 * i) * v.scale), words, 0.9)
+        tw = CHAR * TEXT_MM * v.scale * len(words)
+        v.text((cx - tw / 2, cy - r - (3.0 + 3.2 * i) * v.scale), words, 1.0)
 
 
 def _arrow(v: View, a: tuple[float, float], b: tuple[float, float]) -> None:
@@ -3443,8 +3447,8 @@ def _axes_key(v: View, at: tuple[float, float]) -> None:
     _arrow(v, o, (o[0] + 9 * s, o[1]))
     _arrow(v, o, (o[0], o[1] - 9 * s))
     v.circle("zones", o, 0.5 * s)
-    v.text((o[0] + 10 * s, o[1] - 1.0 * s), "Y", 0.9)
-    v.text((o[0] + 1.2 * s, o[1] - 10.5 * s), "X (SEA)", 0.9)
+    v.text((o[0] + 10 * s, o[1] - 1.25 * s), "Y", 1.0)
+    v.text((o[0] + 1.2 * s, o[1] - 10.5 * s), "X (SEA)", 1.0)
 
 
 def _plan_frame(v: View, slab: tuple[float, float, float, float]) -> None:
@@ -3626,6 +3630,10 @@ def _place_sets(
     spreads = [thin(x["dist_u"], x["dist_u"], *x["w"]) for x in sets]
     bars = [(x["wbar"], thin(*x["bu"], x["wbar"], x["wbar"])) for x in sets]
     lines = spreads + [b for _, b in bars]
+    if fam:  # beside a family's bar its own words in Revit: kept clear as the bars are
+        lines += [
+            thin(*x["bu"], x["wbar"] - room + 0.3 * h, x["wbar"] + room - 0.3 * h) for x in sets if x["lead"]
+        ]
     region = box(v.items)
     region = [region[0] - 30 * s, region[1] - 30 * s, region[2] + 30 * s, region[3] + 30 * s]
 
@@ -3807,25 +3815,25 @@ def _slab_plan(
                 v.line(bar_key(x["diameter_mm"]), pt(c - half, g), pt(c + half, g))
         words = "; ".join(x["label"] for x in j["additional"]) or "no additional bars"
         p = pt(c, min(r0, r1))
-        v.text((p[0] + 2 * s, p[1] + 2 * s), f"Construction joint: {words}", 0.8)
+        v.text((p[0] + 2 * s, p[1] + 2 * s), f"Construction joint: {words}", 1.0)
     free = _free_edges(d, along, beams)
     sets = _marked_sets(d, faces, along, beams, st)
     # The strips' widths along the plan's top edge (or its left edge for bars across the sheet), as SC-201.
     strips = sorted({(round(x["across"][0]), round(x["across"][1]), x["strip"]) for x in sets if x["strip"]})
     bx = box(v.items)
-    hd = TEXT_MM * 0.9 * s
+    hd = TEXT_MM * s
     for a0, a1, kind in strips:
         tag = "C.S." if kind == "column" else "F.S."
-        tw = CHAR * TEXT_MM * 0.8 * s * len(tag)
+        tw = CHAR * TEXT_MM * s * len(tag)
         if vertical:
             y = bx[3] + 1 * s
             v.dim((a0, y), (a1, y), 3 * s, _mm(a1 - a0))
-            v.text(((a0 + a1) / 2 - tw / 2, y + 3.6 * s + hd + 0.6 * s), tag, 0.8)
+            v.text(((a0 + a1) / 2 - tw / 2, y + 3.6 * s + hd + 0.6 * s), tag, 1.0)
         else:
             x0 = bx[0] - 1 * s
             v.dim((x0, -a1), (x0, -a0), 3 * s, _mm(a1 - a0))
             wd = CHAR * hd * len(_mm(a1 - a0))
-            v.text((x0 - 3.8 * s - wd - 1.0 * s - tw, (-a1 - a0) / 2), tag, 0.8)
+            v.text((x0 - 3.8 * s - wd - 1.0 * s - tw, (-a1 - a0) / 2), tag, 1.0)
     fam = st.additional_bars_y_family if vertical else st.additional_bars_x_family
     sx0, sy0 = plan_pt(X1, Y0)
     sx1, sy1 = plan_pt(X0, Y1)
@@ -3939,8 +3947,8 @@ def _slab_views(
                 f"SHEAR LINKS ø{_mm(z['diameter_mm'] or 0)} @{_mm(z['sx_mm'] or 0)} (X)"
                 f" x {_mm(z['sy_mm'] or 0)} (Y)"
             )
-            h = TEXT_MM * 0.8 * v.scale
-            v.text(((p[0] + q[0]) / 2 - CHAR / 2 * h * len(words), (p[1] + q[1]) / 2 - h / 2), words, 0.8)
+            h = TEXT_MM * v.scale
+            v.text(((p[0] + q[0]) / 2 - CHAR / 2 * h * len(words), (p[1] + q[1]) / 2 - h / 2), words, 1.0)
         _plan_frame(v, (X0, Y0, X1, Y1))
         v.caption.append(
             "Shear link zones in plan, spacing in X x spacing in Y; the links are drawn in the long sections."
@@ -4813,15 +4821,15 @@ def _dwall_zone_view(w: dict[str, Any], i: int, z: dict[str, Any], st: DrawingSe
                 v.bar(phi, (x, y))
         tip = (xs[-1], sgn * (T / 2 - c - phi_h - phi / 2))
         words = f"{f.get('per_cage')}ø{_mm(phi)} ({f['bars']}) {face.upper()} FACE"
-        v.leader(tip, (W / 2 + 6 * sc, tip[1] + sgn * 6 * sc), words, 0.8)
+        v.leader(tip, (W / 2 + 6 * sc, tip[1] + sgn * 6 * sc), words, 1.0)
         v.leader(
             (-W / 2 + c + 2 * sc, y_h),
             (
-                -W / 2 - 10 * sc - 0.8 * TEXT_MM * 0.8 * sc * len(hz["bars"] + " HORIZONTAL"),
+                -W / 2 - 10 * sc - 0.8 * TEXT_MM * sc * len(hz["bars"] + " HORIZONTAL"),
                 y_h + sgn * 6 * sc,
             ),
             f"{hz['bars']} HORIZONTAL",
-            0.8,
+            1.0,
         )
     lk = z.get("links")
     if lk:
@@ -4832,8 +4840,8 @@ def _dwall_zone_view(w: dict[str, Any], i: int, z: dict[str, Any], st: DrawingSe
             x = -W / 2 + end + k * (W - 2 * end) / (legs - 1)
             v.line(bar_key(phi_l), (x, -T / 2 + e), (x, T / 2 - e))
         v.caption.append(f"Links {lk['label']} (shear), hooked round the vertical bars of both faces")
-    v.text((-W / 2, -T / 2 - 9 * sc), "SEA (FRONT) FACE", 0.9)
-    v.text((-W / 2, T / 2 + 3 * sc), "SOIL (BACK) FACE", 0.9)
+    v.text((-W / 2, -T / 2 - 9 * sc), "SEA (FRONT) FACE", 1.0)
+    v.text((-W / 2, T / 2 + 3 * sc), "SOIL (BACK) FACE", 1.0)
     v.dim((-W / 2, -T / 2), (W / 2, -T / 2), -14 * sc)
     v.dim((-W / 2, T / 2), (-W / 2, -T / 2), -6 * sc)
     v.caption.append(
@@ -4879,17 +4887,17 @@ def _dwall_section_view(w: dict[str, Any], st: DrawingSettings) -> View:
             v.line(bar_key(phi), (x, max(y0 - lap, y(toe) + c)), (x, top_bar))
         if i:
             v.line("zones", (-6 * sc, y1), (T + 6 * sc, y1))
-        v.text((-6 * sc - 0.8 * TEXT_MM * 0.8 * sc * 8, y1 - 3 * sc), f"{z['top_m']:+.2f}", 0.8)
+        v.text((-6 * sc - 0.8 * TEXT_MM * sc * 8, y1 - 3.5 * sc), f"{z['top_m']:+.2f}", 1.0)
         lk = z.get("links")
         words = (
             f"ZONE {i + 1}: FRONT {z['front']['bars']}, BACK {z['back']['bars']}, "
             f"HOR. {z['horizontal']['front']['bars']} / {z['horizontal']['back']['bars']}"
             + (f", LINKS {lk['label']}" if lk else "")
         )
-        v.text((T + 8 * sc, (y0 + y1) / 2), words, 0.8)
-    v.text((-6 * sc - 0.8 * TEXT_MM * 0.8 * sc * 8, y(toe) - 3 * sc), f"{toe:+.2f}", 0.8)
-    v.text((-2 * sc, y(toe) - 9 * sc), "SEA", 0.9)
-    v.text((T - 2 * sc, y(toe) - 9 * sc), "SOIL", 0.9)
+        v.text((T + 8 * sc, (y0 + y1) / 2), words, 1.0)
+    v.text((-6 * sc - 0.8 * TEXT_MM * sc * 8, y(toe) - 3.5 * sc), f"{toe:+.2f}", 1.0)
+    v.text((-2 * sc, y(toe) - 9 * sc), "SEA", 1.0)
+    v.text((T - 2 * sc, y(toe) - 9 * sc), "SOIL", 1.0)
     v.dim((0.0, y(toe)), (T, y(toe)), -14 * sc)
     v.caption.append(
         f"{w.get('count') or ''} panels {_mm(w['panel_width_mm'])} x {_mm(T)}, top {_f(top)} m, "

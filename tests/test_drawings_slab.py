@@ -15,6 +15,7 @@ import pytest
 
 from triton.drawings import (
     FAMILY_WORDS,
+    LABEL,
     TEXT_MM,
     _bar_sets,
     from_cages,
@@ -241,8 +242,19 @@ def test_zones_of_a_strip_with_the_same_bars_are_one_longer_bar():
         and -1100 < i["a"][0] < 1100
     ]
     assert sorted(abs(i["b"][1] - i["a"][1]) for i in beside) == [6300.0] * 3
-    a, b, c = sorted(i["a"][0] for i in beside)
-    assert a < 0.0 == b < c  # one each side of the family's bar; no room for the third: on it, by a leader
+    # The 2.2 m strip (22 mm on paper) has no room beside the family's 2.5 mm words for theirs: on its bar,
+    # by leaders. In a 2.6 m strip one each side of the family's bar; no room for the third: on it.
+    assert [i["a"][0] for i in beside] == [0.0] * 3
+    wide = deck()
+    face = wide["slabs"][0]["faces"][0]
+    face["zones"] = [{**z, "y_m": [-1.3, 1.3]} for z in face["zones"] if z["y_m"] == [-1.1, 1.1]]
+    w = view(draw(wide), "Deck - bottom plan M11")
+    a, b, c = sorted(
+        i["a"][0]
+        for i in w["items"]
+        if i["type"] == "line" and i["layer"] == "bar-25" and i["a"][0] == i["b"][0]
+    )
+    assert a < 0.0 == b < c
     labels = [w for w in words(v) if w.startswith("ø25 @150")]
     assert all(sum(w.endswith(f" L{n}") for w in labels) == 3 for n in (2, 3, 4))  # in the three strips
     # Never past the longest stock bar: three 5 m zones give a 10 m bar and a 5 m one.
@@ -257,6 +269,8 @@ def test_labels_of_stacked_layers_never_overlap():
     for v in out["views"]:
         if v["element"] == "Deck":
             assert text_overlaps(v["items"]) == [], v["name"]
+            # Every word 2.5 mm on paper or more: the labels, notes, tags and the scale line alike.
+            assert min(t["h"] for t in texts(v)) >= TEXT_MM * v["scale"] - 1e-6, v["name"]
     v = view(out, "Deck - top plan M11")
     labels = [w for w in words(v) if w.startswith("ø25 @150")]  # "ø25 @150 L2" and "L = 6300 (ADD.)"
     assert any(w.endswith(" L2") for w in labels) and any(w.endswith(" L3") for w in labels)
@@ -436,13 +450,13 @@ def test_every_family_is_centred_on_its_strip_and_spread_over_it():
     for f in families(v):
         x, (u0, u1) = f["at"][0], sorted((bar_line(f)["a"][1], bar_line(f)["b"][1]))
         for (x0, y0, x1, y1), t in text_boxes([i for i in v["items"] if i["type"] == "text"], char=0.9):
-            if t.startswith("ø") and y0 < u1 and u0 < y1:
+            if MARK.sub("", t).startswith("ø") and y0 < u1 and u0 < y1:
                 assert x1 <= x - band or x0 >= x + band, (f["at"], t)
 
 
 def test_distribution_lines_of_a_strip_have_places_of_their_own_black_and_tied_to_their_bars():
     v = view(draw(), "Deck - bottom plan M11")
-    h = TEXT_MM * 0.7 * v["scale"]
+    h = TEXT_MM * LABEL * v["scale"]
     items = [i for i in v["items"] if i["type"] != "family"] + [i for f in families(v) for i in f["fallback"]]
     lines = [i for i in items if i["type"] == "line"]
     rings = [i for i in items if i["type"] == "circle" and i["layer"] == "dims"]

@@ -848,8 +848,8 @@ def chrome(sheet: dict[str, Any]) -> list[dict[str, Any]]:
         ry = t1 - rh * (k + 1)
         if k:
             ink.line((x, ry + rh), (xr, ry + rh))
-        ink.text((x + 2.0, ry + 2.3), label, 2.2)
-        ink.text((x + 36.0, ry + 2.3), (wrap(value, 2.2, inner - 38.0) or [""])[0], 2.2)
+        ink.text((x + 2.0, ry + 2.3), label, 2.5)
+        ink.text((x + 36.0, ry + 2.3), (wrap(value, 2.5, inner - 38.0) or [""])[0], 2.5)
     ink.line((x + 34.0, t0), (x + 34.0, t1))
     y = t1 + 5.0
     # The stamp: the design stage and the month.
@@ -880,8 +880,8 @@ def chrome(sheet: dict[str, Any]) -> list[dict[str, Any]]:
         ty -= 3.0
         ink.rect((x, ty - 2.5), (xr, ty + 4.5))
         ink.line((x + 34.0, ty - 2.5), (x + 34.0, ty + 4.5))
-        ink.text((x + 2.0, ty), "Project No.:", 2.2)
-        ink.text((x + 36.0, ty), (wrap(num, 2.2, inner - 38.0) or [""])[0], 2.2)
+        ink.text((x + 2.0, ty), "Project No.:", 2.5)
+        ink.text((x + 36.0, ty), (wrap(num, 2.5, inner - 38.0) or [""])[0], 2.5)
         ty -= 7.0
     ty -= 1.0
     for part in extra_lines:
@@ -907,8 +907,8 @@ def _notes(
     floor: float,
 ) -> list[dict[str, Any]]:
     """The numbered notes from the top of the column, then the tidal bar. Too many for the room: the
-    tidal levels go in a line or two of text instead of the bar, the notes get smaller (to 1.6 mm), and
-    the notes that still do not fit are named in a last line: nothing is left out unsaid."""
+    tidal levels go in a line or two of text instead of the bar, and the notes that still do not fit are
+    named in a last line (the text stays 2.5 mm high): nothing is left out unsaid."""
     tide_h = _legend_height(legend) + 3.0 if legend else 0.0
 
     def lay(nh: float) -> list[list[str]]:
@@ -922,19 +922,11 @@ def _notes(
         return wrap("TIDAL LEVELS (m CD): " + ", ".join(f"{n} {_level(v)}" for n, v in lv), nh, inner)
 
     room = top - 7.0 - floor
-    nh = 2.0
+    nh = 2.5  # the least text height on the sheets: never smaller
     parts = lay(nh)
     short: list[str] = []  # the tidal levels as text, when the bar does not fit
     if legend and need(parts, nh) + tide_h > room:
-        while nh > 1.6 + EPS and need(parts, nh) + 1.65 * nh * len(levels_text(nh)) + 4.0 > room:
-            nh = round(nh - 0.2, 2)
-            parts = lay(nh)
-        if need(parts, nh) + tide_h > room:
-            short = levels_text(nh)
-    elif need(parts, nh) > room:
-        while nh > 1.6 + EPS and need(parts, nh) > room:
-            nh = round(nh - 0.2, 2)
-            parts = lay(nh)
+        short = levels_text(nh)
     pitch = 1.65 * nh
     low = floor + (pitch * len(short) + 4.0 if short else 0.0)  # the notes stay above the levels' text
     ink = _Ink()
@@ -967,7 +959,7 @@ def _notes(
 def _legend_height(levels: list[list[Any]]) -> float:
     """The tidal bar's height in the column."""
     keys = [n for n, _ in levels if str(n).upper() in TIDE_NAMES]
-    return 10.0 + max(24.0, 3.4 * (len(levels) - 1)) + 9.0 + 3.0 * len(keys) + 2.0
+    return 10.0 + max(24.0, 4.0 * (len(levels) - 1)) + 9.0 + 4.0 * len(keys) + 2.0
 
 
 def _legend(
@@ -978,7 +970,7 @@ def _legend(
     ink = _Ink()
     lv = sorted(((str(n), float(v)) for n, v in levels), key=lambda t: -t[1])
     keys = [f"{n}: {TIDE_NAMES[n.upper()]}" for n, _ in lv if n.upper() in TIDE_NAMES]
-    th, pitch = 2.0, 3.4
+    th, pitch = 2.5, 4.0
     bar = max(24.0, pitch * (len(lv) - 1))
     if top - _legend_height(levels) < floor:
         return []
@@ -1010,6 +1002,6 @@ def _legend(
     ink.text((ax, ty), "TIDAL BAR (m CD)", th, align="center")
     ty -= 5.0
     for words in keys:
-        ink.text((x, ty), words, 1.8)
-        ty -= 3.0
+        ink.text((x, ty), words, 2.5)
+        ty -= 4.0
     return ink.items
