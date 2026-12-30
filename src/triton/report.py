@@ -1889,6 +1889,24 @@ def _pile_body(r: Report, p: dict, tube: dict | None = None, name: str = "") -> 
                 for x in runs
             ],
         )
+    rules = p.get("code_rules") or {}
+    if rules:
+        shift, ecc = rules["shift_rule"], rules["min_eccentricity"]
+        r.table(
+            ["Rule", "Applied", "N–M utilisation with it"],
+            [
+                [
+                    f"Shift rule, EN 1992-1-1 9.2.1.3 (al = {shift['length_m']:g} m)",
+                    "yes" if shift["applied"] else "no",
+                    shift["utilisation"],
+                ],
+                [
+                    f"Minimum eccentricity, EN 1992-1-1 6.1(4) (e0 = {ecc['e0_mm']:g} mm)",
+                    "yes" if ecc["applied"] else "no",
+                    ecc["utilisation"],
+                ],
+            ],
+        )
     sh = p.get("shear")
     if sh:
         r.h(3, "Shear")

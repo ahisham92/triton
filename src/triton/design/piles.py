@@ -10,6 +10,7 @@ the bar spacing rules of 8.2.
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 
 import numpy as np
@@ -176,6 +177,7 @@ class PileDesign:
     head_utilisation: float | None = None  # the head cage over every result (the N–M diagram)
     failure: list[str] = field(default_factory=list)  # why it fails, plainly
     with_couplers: dict | None = None  # what passes with couplers when the 4% limit stops it
+    code_rules: dict = field(default_factory=dict)  # 9.2.1.3 and 6.1(4), applied or not (``_code_rules``)
     drawn: dict | None = None  # checked as an issued drawing shows it: where it fails (``drawn``)
 
     def to_dict(self) -> dict:
@@ -216,6 +218,7 @@ class PileDesign:
             else round(self.head_utilisation, 3),
             "failure": self.failure,
             "with_couplers": self.with_couplers,
+            "code_rules": self.code_rules,
             **({} if self.drawn is None else {"drawn": self.drawn}),
         }
 
@@ -393,6 +396,52 @@ def _section(pile: PileInput, a: Arrangement, settings: DesignSettings, accident
     )
 
 
+def tension_shift(pile: PileInput, settings: DesignSettings, a: Arrangement) -> float:
+    """al (m) of EN 1992-1-1 9.2.1.3(2) for a section with links, z·cot θ/2, with the z of the links' check
+    (0.9 d) and the flattest strut allowed: the longest shift, on the safe side."""
+    d = 0.8 * pile.diameter
+    if settings.piles.shear_depth != "0.8D":
+        d = pile.diameter / 2 + 2 * a.outer.radius / math.pi
+    return 0.9 * d * float(settings.partial_factors.cot_max(np.zeros(1))[0]) / 2 / 1e3
+
+
+def passed_on(areas: Sequence[float], ends: Sequence[float], x: float) -> float:
+    """The share of the force the bars that end at a step have handed on at ``x`` (m) past it: linear over
+    each row's length past the step (its lap or anchorage, 9.2.1.3(3)), by steel area. Rows with no such
+    length do not count (as drawn, bars that run on); all of it at once when none has any (couplers)."""
+    rows = [(a, min(max(x, 0.0) / e, 1.0)) for a, e in zip(areas, ends, strict=False) if e > 1e-9]
+    if not rows:
+        return 1.0
+    return sum(a * done for a, done in rows) / sum(a for a, _ in rows)
+
+
+def shared_utilisation(ending: np.ndarray, going_on: np.ndarray, r: np.ndarray | float) -> np.ndarray:
+    """The utilisation where the bars that end keep 1 − ``r`` of their resistance and those that go on have
+    developed ``r`` of theirs."""
+    tiny = 1e-9
+    return 1 / ((1 - r) / np.maximum(ending, tiny) + r / np.maximum(going_on, tiny))
+
+
+def min_eccentricity(pile: PileInput) -> float:
+    """e0 (mm) of EN 1992-1-1 6.1(4)."""
+    return max(pile.diameter / 30, 20.0)
+
+
+def with_min_eccentricity(pile: PileInput, loads: pd.DataFrame) -> pd.DataFrame:
+    """The ULS results with M at least N·e0 where N is compression, in the direction it had."""
+    least = loads["N"].clip(lower=0) * min_eccentricity(pile) / 1e3
+    low = loads["M"] < least
+    if not low.any():
+        return loads
+    out = loads.copy()
+    m = loads["M"].where(loads["M"] > 1e-9)
+    for col, alone in (("M_2", 0.0), ("M_3", 1.0)):  # no moment at all: taken about axis 3
+        if col in out:
+            out[col] = loads[col].where(~low, (loads[col] / m).fillna(alone) * least)
+    out["M"] = np.maximum(loads["M"], least)
+    return out
+
+
 def _accidental(loads: pd.DataFrame) -> np.ndarray:
     special = [CombinationType.SEISMIC.value, CombinationType.ACCIDENTAL.value]
     return loads["category"].isin(special).to_numpy()
@@ -532,6 +581,8 @@ def design_pile(
     casing_check = None
     if pile.casing is not None and pile.casing.role == "structural":
         full_loads = PileLoads.from_sheets(sheets, pile.head_level, above).frame
+        if settings.piles.min_eccentricity and not full_loads.empty:
+            full_loads = with_min_eccentricity(pile, full_loads)
         sheets, casing_check = structural_casing(pile, settings, sheets)
     loads = PileLoads.from_sheets(sheets, pile.head_level, above).frame
     ac = math.pi * pile.diameter**2 / 4
@@ -580,6 +631,13 @@ def design_pile(
             f"{pile.head_level:g} m) are included, higher ones are FE peaks inside the connection and are "
             "ignored. A pile with no Plaxis point there is read at its top level, between the points below "
             "and above."
+        )
+    acts = loads  # as Plaxis gives them, for the diagrams of the actions
+    if settings.piles.min_eccentricity and not loads.empty:
+        loads = with_min_eccentricity(pile, loads)
+        notes.append(
+            f"Minimum eccentricity applied (EN 1992-1-1 6.1(4)): with compression the moment is at least "
+            f"N × {min_eccentricity(pile):.0f} mm."
         )
     if loads.empty:
         notes.append("No ULS results.")
@@ -765,7 +823,15 @@ def design_pile(
     # Each result against the cage of its own zone (the head cage without zones).
     zoned_util, zone_cage = chosen_util, [chosen] * len(loads)
     if runs := (curtailment or {}).get("runs"):
-        zoned_util, zone_cage = _zoned_utilisation(pile, settings, loads, runs)
+        reach = tension_shift(pile, settings, chosen) if pr.shift_rule else 0.0
+        zoned_util, zone_cage = _zoned_utilisation(pile, settings, loads, runs, reach)
+        if reach and len(runs) > 1:
+            notes.append(
+                f"Shift rule applied (EN 1992-1-1 9.2.1.3): where the bars reduce, those that go on also "
+                f"carry the N and M up to {reach:.2f} m back from the step."
+            )
+    code_rules, rule_notes = _code_rules(pile, settings, acts, chosen, runs or [], float(zoned_util.max()))
+    notes += rule_notes
     i = int(np.argmax(zoned_util))
     g = loads.iloc[i]
     sec = _section(pile, chosen, settings, False)
@@ -858,8 +924,8 @@ def design_pile(
         casing=casing_check,
         cracks=cracks,
         bands=util_bands(loads),
-        tension=pile_tension(pd.concat([loads, qp_loads(sheets, pile.head_level, above)]), pile.diameter),
-        moments=moment_profile(loads),
+        tension=pile_tension(pd.concat([acts, qp_loads(sheets, pile.head_level, above)]), pile.diameter),
+        moments=moment_profile(acts),
         moments_qp=moment_profile(qp_loads(sheets, pile.head_level, above)),
         notes=notes,
         curve=np.round(sec.interaction(), 1).tolist(),
@@ -880,12 +946,13 @@ def design_pile(
             .itertuples(index=False)
         ],
         actions=envelope(
-            loads.assign(V=np.hypot(loads["Q_12"], loads["Q_13"])),
+            acts.assign(V=np.hypot(acts["Q_12"], acts["Q_13"])),
             "Z",
             0.5,
             {"N": "N", "M2": "M_2", "M3": "M_3", "M": "M", "V": "V"},
         ),
         user_set=cage is not None or plan is not None,
+        code_rules=code_rules,
         drawn=checked,
         head_utilisation=float(chosen_util.max()),
         failure=[] if passed else failure,
@@ -900,9 +967,10 @@ def _run_cage(r: dict) -> Arrangement:
 
 
 def _zoned_utilisation(
-    pile: PileInput, settings: DesignSettings, loads: pd.DataFrame, runs: list[dict]
+    pile: PileInput, settings: DesignSettings, loads: pd.DataFrame, runs: list[dict], reach: float = 0.0
 ) -> tuple[np.ndarray, list[Arrangement]]:
-    """Each result's utilisation with the cage of the zone it is in, and that cage."""
+    """Each result's utilisation with the cage of the zone it is in, and that cage; with ``reach`` (m, the
+    shift rule) also the bars past each step up to that distance from it, where fewer bars go on."""
     z = loads["Z"].to_numpy()
     util = np.zeros(len(loads))
     cages: list[Arrangement | None] = [None] * len(loads)
@@ -913,11 +981,111 @@ def _zoned_utilisation(
         if k == 0:
             mask |= z > r["top"]  # nothing is above the head run; kept for safety
         if mask.any():
-            # No bars over this length (a drawing's gap): nothing carries the bending.
-            util[mask] = _utilisation(pile, a, settings, loads[mask]) if a.rings else NO_BARS
+            util[mask] = _bars_utilisation(pile, a, settings, loads[mask])
             for j in np.flatnonzero(mask):
                 cages[j] = a
+    if not reach:
+        return util, cages
+    for upper, lower in zip(runs, runs[1:], strict=False):
+        level = upper["bottom"]
+        if lower["cage"]["area_mm2"] < upper["cage"]["area_mm2"]:
+            ends, on, past = upper, lower, z - level  # the results above the step, shifted down past it
+            lengths = upper["lap_below_m"]
+        elif lower["cage"]["area_mm2"] > upper["cage"]["area_mm2"]:  # only as drawn
+            ends, on, past = lower, upper, level - z
+            lengths = lower["above_head_m"]
+        else:
+            continue
+        near = np.flatnonzero((past > 1e-9) & (past < reach))
+        if not len(near):
+            continue
+        a, b = _run_cage(ends), _run_cage(on)
+        areas = [r.area for r in a.rings]
+        r = np.array([passed_on(areas, lengths, reach - x) for x in past[near]])
+        rows = loads.iloc[near]
+        u = shared_utilisation(
+            _bars_utilisation(pile, a, settings, rows), _bars_utilisation(pile, b, settings, rows), r
+        )
+        for j, v in zip(near, u, strict=True):
+            if v > util[j]:
+                util[j], cages[j] = v, b
     return util, cages
+
+
+def _bars_utilisation(
+    pile: PileInput, a: Arrangement, settings: DesignSettings, loads: pd.DataFrame
+) -> np.ndarray:
+    """``_utilisation``; with no bars (a drawing's gap) nothing carries the bending."""
+    return _utilisation(pile, a, settings, loads) if a.rings else np.full(len(loads), NO_BARS)
+
+
+def _code_rules(
+    pile: PileInput,
+    settings: DesignSettings,
+    acts: pd.DataFrame,
+    chosen: Arrangement,
+    runs: list[dict],
+    now: float,
+) -> tuple[dict, list[str]]:
+    """The shift rule (9.2.1.3) and the minimum eccentricity (6.1(4)) on the finished pile, whether the
+    settings apply them or not: the N–M utilisation with each, and a note where the pile passes only
+    because one is left out. ``acts``: the ULS results as Plaxis gives them; ``now``: the utilisation of the
+    design as it is."""
+    pr = settings.piles
+    reach = tension_shift(pile, settings, chosen)
+    raised = with_min_eccentricity(pile, acts)
+
+    def worst(shift: bool, eccentric: bool) -> tuple[float, float]:
+        frame = raised if eccentric else acts
+        if runs:
+            u = _zoned_utilisation(pile, settings, frame, runs, reach if shift else 0.0)[0]
+        else:
+            u = _utilisation(pile, chosen, settings, frame)
+        i = int(np.argmax(u))
+        return float(u[i]), float(frame["Z"].iloc[i])
+
+    def shown(u: float) -> float | None:
+        return round(u, 3) if u < NO_BARS else None
+
+    shift = worst(True, pr.min_eccentricity) if len(runs) > 1 else (now, 0.0)
+    ecc = worst(pr.shift_rule, True)
+    out = {
+        "shift_rule": {"applied": pr.shift_rule, "length_m": round(reach, 2), "utilisation": shown(shift[0])},
+        "min_eccentricity": {
+            "applied": pr.min_eccentricity,
+            "e0_mm": round(min_eccentricity(pile), 1),
+            "utilisation": shown(ecc[0]),
+        },
+    }
+    if now > 1:
+        return out, []  # it fails already
+    notes = []
+    if not pr.shift_rule and shift[0] > 1:
+        notes.append(
+            f"Not applied, and this pile would fail with it: the shift rule (EN 1992-1-1 9.2.1.3). Where the "
+            f"bars reduce, those that go on would carry the N and M up to {reach:.2f} m back from the step: "
+            f"N–M utilisation {_uf(shift[0])} with those at {shift[1]:.2f} m. "
+            "Turn it on in Design settings, Pile reinforcement."
+        )
+    if not pr.min_eccentricity and ecc[0] > 1:
+        notes.append(
+            f"Not applied, and this pile would fail with it: the minimum eccentricity (EN 1992-1-1 6.1(4)). "
+            f"With the moment at least N × {min_eccentricity(pile):.0f} mm, N–M utilisation {_uf(ecc[0])} at "
+            f"{ecc[1]:.2f} m. Turn it on in Design settings, Pile reinforcement."
+        )
+    if not notes and not pr.shift_rule and not pr.min_eccentricity and len(runs) > 1:
+        both = worst(True, True)
+        if both[0] > 1:
+            notes.append(
+                "Not applied, and this pile would fail with both together: the shift rule (EN 1992-1-1 "
+                f"9.2.1.3) and the minimum eccentricity (6.1(4)), N–M utilisation {_uf(both[0])} at "
+                f"{both[1]:.2f} m."
+            )
+    return out, notes
+
+
+def _uf(u: float) -> str:
+    return f"{u:.2f}" if u >= 1.005 else f"{u:.3f}"
 
 
 def _with_couplers(

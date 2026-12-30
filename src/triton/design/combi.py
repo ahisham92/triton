@@ -166,7 +166,9 @@ def design_combi_wall(
     infill = design_pile(name, infill_as_pile(wall), settings, infill_sheets, cage, standard, drawn)
     infill = infill.to_dict()
     infill["notes"] = [
-        n.replace("into the slab", "into the front beam")
+        n.replace("into the slab", "into the front beam").replace(
+            "this pile would fail", "the infill would fail"
+        )
         for n in infill["notes"]
         if not n.startswith("No pile top level")
     ]
