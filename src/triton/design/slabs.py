@@ -2224,7 +2224,8 @@ def design_slab(
     """``base_mesh``: {layer: bar Ø (mm)} of the meshes to start from instead of the least steel one
     (``with_heavier_mesh``). ``added``: additional bars of the strips whose final check, with both
     faces' bars, failed the pass before ({strip key: bars}); ``passes`` counts those passes.
-    ``drawn``: every bar and link is the drawing's (``drawn_slabs.Deck``) and none is chosen; ``ends``: its bars count only where anchored."""
+    ``drawn``: every bar and link is the drawing's (``drawn_slabs.Deck``) and none is
+    chosen; ``ends``: its bars count only where anchored."""
     asked = (name, slab, settings, sheets, geometry, elements, axes, pile_sheets, choices, sign)
     added = added or {}
     slab = with_project_grades(slab, settings.materials, settings.durability)
