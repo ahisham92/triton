@@ -97,6 +97,7 @@ PLATE_CHECK_RULE = (
 )
 JOINT_CHECK_RULE = "independent check: every pile at a joint, the largest shear shown, torsion in beam joints"
 WALL_CHECK_RULE = "independent check: horizontal bars and shared nodes counted in the result"
+MATCHING_RULE = "N, V, M and T checked together act at one place in one combination"
 BEAM_N_RULE = "beam N: the peak node's own N x the design width, as the office sheets"
 
 
@@ -223,6 +224,10 @@ def fingerprint(project: Project, section: Section, workbook: dict[str, Any] | N
             value = [value, PLATE_CHECK_RULE]
         if isinstance(element, DiaphragmWallInput):
             value = [value, WALL_CHECK_RULE]
+        # Actions checked together are corresponding values (Ahmed, 2026-12-30): one redesign.
+        openings = isinstance(element, SlabInput) and (element.manholes or element.channels)
+        if isinstance(element, BeamInput | DiaphragmWallInput) or openings:
+            value = [value, MATCHING_RULE]
         parts[name] = _hash([value, sorted(each.items())] if each else value)
     if project.approach is not None:
         rear = _rear_beam(section)
