@@ -4,6 +4,7 @@ import { costValues, rebarBands } from "./heat3d.js";
 import { crackPicturesHtml, mountCrackPictures } from "./cracks.js";
 import { spwCard } from "./spw.js";
 import { dwallCard } from "./dwall.js";
+import { drawnPanel } from "./drawn.js";
 import { renderTrials } from "./trials.js";
 import { renderValueEngineering } from "./ve.js";
 import { renderClashes } from "./clashes.js";
@@ -3904,7 +3905,7 @@ function drawCards(res, full = res, withBars = full) {
       const a = p.arrangement;
       const sh = p.shear;
       const kg = p.steel?.kg_per_m3 ?? p.curtailment?.steel_ratio_kg_m3 ?? p.steel_ratio_kg_m3;
-      return `<tr><td>${esc(p.element)}</td><td>${a ? esc(a.label) : "–"}${p.user_set ? ' <span class="chip small-chip">set by you</span>' : ""}</td>
+      return `<tr><td>${esc(p.element)}</td><td>${a ? esc(a.label) : "–"}${p.user_set ? ` <span class="chip small-chip">${p.drawn ? "as drawn" : "set by you"}</span>` : ""}</td>
         ${cdt.utilCell(p.utilisation)}
         <td>${sh ? esc(sh.zones[0].link) : "–"}</td>
         <td class="cell ${sh ? (sh.passed ? "ok" : "error") : ""}">${sh ? fmt(sh.utilisation, 2) : "–"}</td>
@@ -3942,6 +3943,12 @@ function drawCards(res, full = res, withBars = full) {
       if (x.where?.length && card instanceof Element) {
         card.insertAdjacentHTML("beforeend", whereHtml(x));
         wireIssued(card, x.element);
+      }
+      if (box.matches("#pile-cards, #combi-cards, #beam-cards, #slab-cards, #dwall-cards")) {
+        const panel = drawnPanel(card, x, { esc, fmt, api, url: secUrl, section: sec, commit: commitDrawn });
+        const head = card.querySelector(".element-head");
+        if (head) head.after(panel);
+        else card.prepend(panel);
       }
       box.append(card);
     } catch (e) {
@@ -4343,7 +4350,7 @@ async function mountElementViews(res) {
     const view = new View3D(slot, { height: 380, compact: true, onSite: saveSite,
       actions: (q) => api(`${secUrl()}/actions?${new URLSearchParams(q)}`),
       governing: (q) => api(`${secUrl()}/governing?${new URLSearchParams(q)}`) });
-    view.setScene({ elements: geo.elements, bands, tension, crack, strips, selected: name, focus: name, site: null,
+    view.setScene({ elements: geo.elements, bands, tension, crack, strips, outside: res?.outside, selected: name, focus: name, site: null,
       arrows: directionArrows(el, geo.axes.find((a) => a.element === name)) });
     views.push(view);
   }
@@ -4493,7 +4500,7 @@ function alerts(res) {
   const trimmed = res.end_trim ?? null;
   for (const [name, what] of Object.entries(res.outside || {}))
     add("limit", name, what.piles
-      ? `${what.piles.length} pile${what.piles.length > 1 ? "s" : ""} stand outside the deck and beams in the workbook (${what.piles.slice(0, 4).map(([x, y]) => `X ${fmt(x, 2)} Y ${fmt(y, 2)}`).join(", ")}${what.piles.length > 4 ? " …" : ""}): left out of the design, as no designed part stands on them`
+      ? `${what.piles.length} pile${what.piles.length > 1 ? "s stand" : " stands"} outside the deck and beams in the workbook (${what.piles.slice(0, 4).map(([x, y]) => `X ${fmt(x, 2)} Y ${fmt(y, 2)}`).join(", ")}${what.piles.length > 4 ? " …" : ""}): left out of the design, as no designed part stands on them`
       : `${what.rows} results outside the deck and beams in the workbook: left out of the design`);
   if (s && res.run_at && !zone && !trimmed)
     add("limit", s.name, "no working zone set, so results up to the model's boundaries are included: set it on the Sections tab");
@@ -4870,7 +4877,7 @@ async function renderCostingTab(host) {
       if (!geo) return;
       const bands = resultBands(res);
       view = new View3D(document.getElementById("cost-3d-view"), { height: 460, onSite: saveSite, modes: ["cost", "rebar"] });
-      view.setScene({ elements: geo.elements, bands, rebar: rebarBands(res, bands), cost: costValues(last, sec().id), site });
+      view.setScene({ elements: geo.elements, bands, rebar: rebarBands(res, bands), cost: costValues(last, sec().id), outside: res?.outside, site });
     })());
     await mine;
   };
@@ -4915,7 +4922,7 @@ async function renderView3dTab(host) {
   state.pick3d = null;
   const show = () => {
     const el = geo.elements.find((e) => e.element === selected);
-    view.setScene({ elements: geo.elements, bands, tension, crack, rebar, cost, selected, site,
+    view.setScene({ elements: geo.elements, bands, tension, crack, rebar, cost, outside: res?.outside, selected, site,
       arrows: selected ? directionArrows(el, geo.axes.find((a) => a.element === selected)) : [] });
     side.querySelectorAll("[data-pick]").forEach((b) => b.classList.toggle("on", b.dataset.pick === selected));
   };
@@ -4998,6 +5005,16 @@ function stripTable(d) {
     <p class="status">AdSec files and the Slabs sheet of the force-set Excel: per strip and direction, max N, min N, max M and min M over every combination for QP and for ULS, plus the set that governs each face's bars when it is not one of them. Each strip is a whole number of the tension face's mesh bars about 1 m wide (1050 mm for a 150 mm mesh, 1000 mm for 200 mm), with the forces per metre multiplied by width / 1000.</p>
     <div class="scroll"><table class="strip-table"><tr><th>Slab</th><th>Crack width (mm)</th><th>QP M / N for the crack width (kNm/m, kN/m)</th><th>QP combination</th><th>Ultimate M / M<sub>Rd</sub></th><th>Acting M / N (kNm/m, kN/m)</th><th>M<sub>Rd</sub> (kNm/m)</th><th>Governing combination</th><th>Bottom bars</th><th>Top bars</th><th>Set by</th><th></th></tr>
       ${rows.map(line).join("")}</table></div>`;
+}
+
+// Saves the bars typed from a drawing (or the switch back) and works the element out again. Kept on the
+// section and open while it is locked, as the cages set here. Returns what is wrong, if anything is.
+async function commitDrawn(names) {
+  markDirty();
+  await save();
+  if (state.errors?.length) return state.errors.map((e) => e.msg).join(" ");
+  state.runDesign?.(names);
+  return "";
 }
 
 async function saveSlabStrips(name, change, status) {

@@ -151,6 +151,7 @@ def build_report(project: Project, section: Section, results: dict, detail: str 
     _introduction(r, project, section, results, detail)
     _criteria(r, project.design, section, results)
     _standard_overview(r, results)
+    _as_drawn(r, results)
     _sections(r, section, results)
     _displacements(r, section)
     for a in results.get("approach_slabs", []):
@@ -178,6 +179,35 @@ def build_report(project: Project, section: Section, results: dict, detail: str 
         for a in results.get("approach_slabs", []):
             _approach(r, a)
     return r
+
+
+def _as_drawn(r: Report, res: dict) -> None:
+    """The elements whose bars were entered from a drawing: what fails, where and by how much."""
+    checked = []
+    for kind in ("piles", "combi_walls", "beams", "slabs", "diaphragm_walls"):
+        for x in res.get(kind) or []:
+            found = x.get("drawn") or (x.get("infill") or {}).get("drawn")
+            if found:
+                checked.append((x["element"], found))
+    if not checked:
+        return
+    r.h(2, "Reinforcement checked as drawn")
+    r.p(
+        "The bars and links of these elements were entered from a drawing and checked exactly as entered: "
+        "nothing was chosen, rounded or added. Each row is a check the drawing does not meet."
+    )
+    for name, found in checked:
+        what = f"{name}, drawing {found['drawing']}" if found.get("drawing") else name
+        bad = [f for f in found["findings"] if f["fails"]]
+        r.p(f"{what}: {'passes every check.' if not bad else f'{len(bad)} not met.'}")
+        if bad:
+            r.table(
+                ["Check", "Where", "Drawing against limit", "Clause"],
+                [[f["check"], f["where"], f["text"], f.get("ref") or ""] for f in bad],
+            )
+        for f in found["findings"]:
+            if not f["fails"]:
+                r.note(f"{name}, {f['where']}: {f['check']}. {f['text']}")
 
 
 def _saving(v: Any) -> str:

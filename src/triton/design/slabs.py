@@ -60,6 +60,7 @@ import numpy as np
 import pandas as pd
 
 from ..axes import sag_factor, sign_setting
+from ..drawn_inputs import DrawnSlab
 from ..elements import CombinationType, combination_type
 from ..importer import SheetData
 from ..materials import REINFORCEMENT_GRADES, STEEL_DENSITY, concrete
@@ -78,6 +79,7 @@ from .crack import (
     restraint_crack,
     restraint_factor,
 )
+from .drawn_slabs import AS_DRAWN, Deck, add_ends, drawn_zones
 from .governing import crack_terms
 from .tension import slab_tension
 
@@ -1025,6 +1027,16 @@ def spec_option(mesh: tuple, spec: list, cover: float, shift: float) -> tuple[tu
     return (area, phi_eq, gap, len(lay), centroid - shift), big
 
 
+def _bar_and_gap(bars: list[dict]) -> tuple[float, float]:
+    """The bar and spacing a layer's crack width goes by. Bars drawn between the mesh bars: the
+    equivalent Ø of 7.12, and the spacing one such bar has for the layer's own steel."""
+    if len(bars) == 1:
+        return bars[0]["diameter_mm"], bars[0]["spacing_mm"]
+    per_m = [(1000 / b["spacing_mm"], b["diameter_mm"]) for b in bars]
+    phi = sum(n * f * f for n, f in per_m) / sum(n * f for n, f in per_m)
+    return phi, 1000 * phi * phi / sum(n * f * f for n, f in per_m)
+
+
 def _touch(pieces: list[list], k: int, n: int) -> bool:
     lo, hi = sorted((k, n))
     return pieces[lo][1] + 1 == pieces[hi][0]
@@ -1922,6 +1934,7 @@ def design_slab_meshes(
     choices: SlabStrips | None = None,
     sign: dict[str, Any] | None = None,
     standard: bool = False,
+    drawn: DrawnSlab | None = None,
 ) -> dict[str, Any]:
     """The slab designed with each mesh spacing of Design settings on its own (150 and 200 mm by
     default): the one picked (``choices.spacing``, else the lighter whose bars are enough) is the slab's
@@ -1929,6 +1942,22 @@ def design_slab_meshes(
     and ``mesh_choice`` gives every spacing's steel so the user can switch. ``standard``: the quick
     overview (Standard design), with one spacing only: the one picked, else the first in Design
     settings."""
+    if drawn is not None:  # the bars are the drawing's: nothing to compare
+        d = design_slab(
+            name, slab, settings, sheets, geometry, elements, axes, pile_sheets, choices, sign, drawn=drawn
+        )
+        if d.get("drawn") is None:
+            return d
+        if drawn.check_ends and drawn.bars and d.get("strip_design"):
+            args = (sheets, geometry, elements, axes, pile_sheets, choices, sign)
+            add_ends(d, design_slab(name, slab, settings, *args, drawn=drawn, ends=True), drawn)
+        d = _with_openings(d, slab, settings, sheets, axes, sign)
+        for o in (d.get("openings") or {}).get("manholes", []) + (d.get("openings") or {}).get(
+            "channels", []
+        ):
+            if not o["passed"]:
+                d["failure"].append(f"{o['name']} fails with the bars drawn (Openings tab).")
+        return d
     r = settings.reinforcement
     spacings = sorted({float(v) for v in r.slab_spacings})
     args = (sheets, geometry, elements, axes, pile_sheets, choices, sign)
@@ -2126,13 +2155,21 @@ def design_slab(
     sign: dict[str, Any] | None = None,
     added: dict[str, str] | None = None,
     passes: int = 0,
+    drawn: DrawnSlab | None = None,
+    ends: bool = False,
 ) -> dict[str, Any]:
     """``added``: additional bars of the strips whose final check, with both faces' bars, failed the
-    pass before ({strip key: bars}); ``passes`` counts those passes."""
+    pass before ({strip key: bars}); ``passes`` counts those passes. ``drawn``: every bar and link is
+    the drawing's (``drawn_slabs.Deck``) and none is chosen; ``ends``: its bars count only where anchored."""
     asked = (name, slab, settings, sheets, geometry, elements, axes, pile_sheets, choices, sign)
     added = added or {}
     slab = with_project_grades(slab, settings.materials, settings.durability)
     choices = choices or SlabStrips()
+    deck = None
+    if drawn is not None:
+        deck = Deck(drawn, slab, settings, ends)
+        slab = slab.model_copy(update=AS_DRAWN)
+        choices = SlabStrips(stations=choices.stations, lines=choices.lines)
     # Labels saved before "under the mesh" was renamed "behind the mesh bars" (it is inside the mesh).
     old = {k: v.replace(" under the mesh", " behind the mesh bars") for k, v in choices.bars.items()}
     if old != choices.bars:
@@ -2151,6 +2188,9 @@ def design_slab(
     aim = slab.target_utilisation  # the utilisation the bars stay within, below 1.0 for spare capacity
     options = bar_options(settings)
     meshes = {}
+    if deck is not None:
+        meshes = {layer: deck.mesh(layer) for layer in LAYERS}
+        options = sorted(set(meshes.values()))
     for layer in LAYERS:
         m = getattr(slab, f"mesh_{layer}")
         if m is not None:
@@ -2265,6 +2305,14 @@ def design_slab(
         if slab.strips == "column_and_field"
         else None
     )
+    if deck is not None:
+        before = frame["bounds"] if frame is not None else []
+        frame = deck.set_out(frame, box, beams)
+        if frame is not None and len(slab.station_thicknesses or []) == len(before) - 1:
+            # Stations cut where a bar starts or stops keep the thickness of the one they were in.
+            mids = [(a + b) / 2 for a, b in zip(frame["bounds"], frame["bounds"][1:], strict=False)]
+            each = [slab.station_thicknesses[int(np.searchsorted(before, v)) - 1] for v in mids]
+            slab = slab.model_copy(update={"station_thicknesses": each})
     strips = frame is not None
     if strips:
         # The strips run across the quay, from the wall to the rear beam: a front beam that is longer along
@@ -2355,15 +2403,7 @@ def design_slab(
         total = sum(r["_area"] for r in lay)
         cen = sum(r["_area"] * r["from_face_mm"] for r in lay) / total
         off = (hh - d_o) - cen
-        return [
-            (
-                r["_area"],
-                hh - r["from_face_mm"] - off,
-                r["bars"][0]["diameter_mm"],
-                r["bars"][0]["spacing_mm"],
-            )
-            for r in lay
-        ]
+        return [(r["_area"], hh - r["from_face_mm"] - off, *_bar_and_gap(r["bars"])) for r in lay]
 
     def rest_crack(o: tuple, face: str, direction: str) -> dict:
         """``slab_restraint`` of an option, with its layers of bars where they lie."""
@@ -2618,7 +2658,44 @@ def design_slab(
                 )
         along = "X" if direction == "x" else "Y"
         mode = getattr(slab, f"layout_{layer}")
-        if mode == "mesh_only":
+        if deck is not None:
+            # The drawing's bars, place by place.
+            b = forced
+            sk = None
+            if lstrips:
+                n_st = len(frame["bounds"]) - 1
+                sk = {
+                    (i_, kd): deck.at_station(layer, frame, (i_, kd)) for i_ in range(n_st) for kd in (0, 1)
+                }
+                at_cell = [sk[k] for k in keys]
+            else:
+                p_, q_ = (uls_m["X"], uls_m["Y"]) if deck.along == "X" else (uls_m["Y"], uls_m["X"])
+                p_, q_ = deck.distance(p_), q_.to_numpy(float)
+                kind_ = uloc["kind"] if strips else None
+                order = np.argsort(node_cell, kind="stable")
+                cuts = np.searchsorted(node_cell[order], np.arange(len(cell) + 1))
+                at_cell = []
+                for c in range(len(cell)):
+                    rows = order[cuts[c] : cuts[c + 1]]
+                    at_cell.append(
+                        deck.at_nodes(layer, p_[rows], q_[rows], kind_[rows] if kind_ is not None else None)
+                    )
+            every = sorted({*at_cell, *(sk or {}).values()} - {()}, key=str)
+            opts, labels, dphis, specs = [options[b]], [label(options[b])], [options[b][1]], [[]]
+            for spec in every:
+                o, big = spec_option(options[b], list(spec), covers[face], 0.0)
+                opt_parts.setdefault(o, (options[b], list(spec)))
+                opts.append(o)
+                labels.append(layers_text(list(spec), options[b][3]))
+                dphis.append(big)
+                specs.append(list(spec))
+            index = {(): 0, **{spec: i_ + 1 for i_, spec in enumerate(every)}}
+            drawn_oi = {k: index[v] for k, v in (sk or {}).items()}
+            eff_all, _, ok_all, _ = assess(opts, dphis)
+            z = drawn_zones(
+                cell, np.array([index[v] for v in at_cell]), opts, labels, size, x0, y0, box, gaps
+            )
+        elif mode == "mesh_only":
             # One mesh strong enough everywhere.
             fits = np.flatnonzero(ok.all(axis=0))
             b = forced if forced is not None else (int(fits[0]) if len(fits) else len(options) - 1)
@@ -2783,7 +2860,9 @@ def design_slab(
         prov = np.array([o[0] for o in opts])[chosen]
         ratio = req_eff / eff_all[chosen]
         util = ratio.max()
-        if util > 1 + 1e-6:
+        if deck is not None:
+            pass  # its failures are the drawing's findings
+        elif util > 1 + 1e-6:
             w = int(np.argmax(ratio))
             wx, wy = x0 + (cell["i"].iloc[w] + 0.5) * size, y0 + (cell["j"].iloc[w] + 0.5) * size
             notes.append(
@@ -2822,6 +2901,8 @@ def design_slab(
         min_only = req_eff <= a_min + 1e-6
 
         def set_by(idxs, oi: int) -> str:
+            if deck is not None:
+                return "the drawing"
             idxs = np.asarray(idxs, int)
             if user_cells[idxs].any():
                 return "your bars"
@@ -2855,11 +2936,13 @@ def design_slab(
         if lstrips:
             eff_c = eff_all[chosen]
             for k, g in sorted(groups.items()):
-                idxs = members.get(k)
-                if not idxs:
+                idxs = members.get(k) or []
+                if deck is not None:
+                    oi = drawn_oi[k]
+                elif not idxs:
                     continue
-                c = idxs[int(np.argmin(eff_c[idxs]))]
-                oi = int(chosen[c])
+                else:
+                    oi = int(chosen[idxs[int(np.argmin(eff_c[idxs]))]])
                 o = opts[oi]
                 hk = h_of(k[0])
                 d_o = d_all[oi] + hk - h
@@ -2900,7 +2983,7 @@ def design_slab(
                 strip_rows.append(
                     {
                         "key": strip_key(layer, frame["bounds"], k),
-                        "user_set": k in user_keys,
+                        "user_set": deck is not None or k in user_keys,
                         "additional": "mesh only" if oi == 0 else labels[oi],
                         "moment": name_m,
                         "layer": layer,
@@ -3056,7 +3139,9 @@ def design_slab(
                         "zone": rect,
                         "station": [frame["start"], frame["end"]] if frame is not None else [0, 0],
                         "strip": "all",
-                        "user_set": key in user_keys or (rect is None and user_mesh is not None),
+                        "user_set": deck is not None
+                        or key in user_keys
+                        or (rect is None and user_mesh is not None),
                         "additional": "mesh only" if oi == 0 else labels[oi],
                         "M_kNm_per_m": round(abs(m_), 1),
                         "N_kN_per_m": round(n_, 1),
@@ -3072,7 +3157,9 @@ def design_slab(
                         "qp": qcase,
                         "mesh": {"phi": mesh_o[1], "spacing_mm": mesh_o[2], "layers": mesh_o[3]},
                         "additional_bars": None if mode == "mesh_only" or oi == 0 else add_text,
-                        "set_by": "your mesh" if rect is None and forced is not None else set_by(idxs, oi),
+                        "set_by": "your mesh"
+                        if deck is None and rect is None and forced is not None
+                        else set_by(idxs, oi),
                         "bar_layers": layer_rows(oi),
                         "spec": [list(p) if p else None for p in specs[oi]],
                         "sets": g_sets,
@@ -3136,6 +3223,8 @@ def design_slab(
             }
         )
     more = strips_with_other_face(strip_rows, tension_layers, mrd_of, cw_adsec, h, limits, aim)
+    if deck is not None:
+        more = {}
     if more and passes < OTHER_FACE_PASSES:
         # Designed again with those bars, so shear, punching, laps and the steel count them too. Bars
         # added to one face change the other face's check, hence more than one pass.
@@ -3232,14 +3321,16 @@ def design_slab(
         )
         if slab.shear_in_tension == "ec2":
             vrdc = np.maximum(vrdc, 0) * d_s  # kN/m; 6.2.2(1) with the tension as a negative σcp
+            vrdc_ec2 = vrdc
         else:
             # Office rule: no concrete contribution where the slab is in tension in the shear's direction.
-            vrdc = np.where(ncp < 0, 0.0, np.maximum(vrdc, 0) * d_s)
+            vrdc_ec2 = np.maximum(vrdc, 0) * d_s
+            vrdc = np.where(ncp < 0, 0.0, vrdc_ec2)
         # Voided slab: only the webs between the voids, bw = 1000(1 − D/s) per metre.
         vm_s = vd.mask(vlay, sh["X"], sh["Y"]) if vsec else np.zeros(len(sh), bool)
         web = vsec["x"].web_factor() if vsec else 1.0
         wf = np.where(vm_s, web, 1.0)
-        vrdc = vrdc * wf
+        vrdc, vrdc_ec2 = vrdc * wf, vrdc_ec2 * wf
         fyw = REINFORCEMENT_GRADES[settings.reinforcement.grade] / pf.gamma_s
         z_s = 0.9 * d_s
         nu1 = 0.6 * (1 - conc.fck / 250)
@@ -3283,7 +3374,7 @@ def design_slab(
             np.maximum(cells["asw"].to_numpy(), rho_min * np.where(in_void, web, 1.0)),
             0.0,
         )
-        solid = ~in_void
+        solid = ~in_void if deck is None else np.zeros(len(cells), bool)
         links, short = link_bands(
             cells[solid].reset_index(drop=True),
             req[solid],
@@ -3296,7 +3387,18 @@ def design_slab(
             slab.min_zone_length,
             slab.strip_direction,
         )
-        if in_void.any():
+        u_links = np.zeros(len(sh))
+        if deck is not None:
+            p_, q_ = (sh["X"], sh["Y"]) if deck.along == "X" else (sh["Y"], sh["X"])
+            p_, q_ = deck.distance(p_), q_.to_numpy(float)
+            kind_ = locate(frame, sh[ax].to_numpy(), q_)["kind"] if frame is not None else None
+            has = deck.links_at(p_, q_, kind_)
+            links = deck.link_rows(frame, asw, p_, q_, kind_)
+            alone = np.maximum(vrdc_ec2, 1e-6)  # what the concrete carries by 6.2.2, tension counted
+            with np.errstate(divide="ignore"):
+                u_links = np.where(~need, 0.0, np.where(has > 0, asw / np.maximum(has, 1e-9), v / alone))
+            deck.judge_shear(sh, u_links, v, vrdc, vrdc_ec2, vrd_max_at, asw, has, d_s, p_)
+        elif in_void.any():
             # In the voided slab the links stand in the webs between the voids: one leg per web (two where
             # the web is 200 mm or wider), at the void spacing across the voids and the mesh spacing along.
             sv = slab.voids.spacing
@@ -3375,7 +3477,7 @@ def design_slab(
         short_links = short
         heaviest = max(links, key=lambda q: q["asw_mm2_per_m2"]) if links else None
         j = int(np.argmax(v_des - vrdc))
-        u_max = float((v / vrd_max_at).max())
+        u_max = float(np.maximum(v / vrd_max_at, u_links).max())
         in_tension = f" ({cot_top.min():g} in tension)" if cot_top.min() < 2.5 else ""
         shear = {
             "zones": len(links),
@@ -3433,13 +3535,13 @@ def design_slab(
                     }
                 )
             shear["by_station"] = by_station
-        if links:
+        if links and deck is None:
             notes.append(
                 f"{len(cells)} cells need shear links (the slab is in tension there, or v > VRd,c), in "
                 f"{len(links)} bands across the deck at the mesh spacing; heaviest {heaviest['label']}."
             )
         crush = v > vrd_max_at
-        if crush.any():
+        if crush.any() and deck is None:
             w = int(np.argmax(v / vrd_max_at))
             notes.append(
                 f"Shear above VRd,max ({vrd_max_at[w]:.0f} kN/m) at {int(crush.sum())} results, the largest "
@@ -3459,10 +3561,10 @@ def design_slab(
     slab_p = slab
 
     def run_punching() -> tuple[list[dict], list[dict]]:
-        return unify_punching(
-            punching(heads, slab_p, settings, rho_at, conc, lambda x, y, f: h - depth_at(x, y, f), beams),
-            slab.punching_per,
-        )
+        each = punching(heads, slab_p, settings, rho_at, conc, lambda x, y, f: h - depth_at(x, y, f), beams)
+        if deck is not None:
+            each = deck.punching(each, frame)
+        return unify_punching(each, slab.punching_per)
 
     punch, punch_types = run_punching()
     punch_bars: list[dict] = []
@@ -3662,8 +3764,13 @@ def design_slab(
         if vals:
             cx, cy = x0 + (i + 0.5) * size, y0 + (j + 0.5) * size
             crack_bands.append([round(cx, 2), round(cy, 2), round(level, 2), round(max(vals), 3), size, why])
-    punch_u = max([p["utilisation"] for p in punch if p.get("passed")], default=0.0)
+    punch_u = max([p["utilisation"] for p in punch if deck is not None or p.get("passed")], default=0.0)
     lay_u = max(layers[layer]["utilisation"] for layer in LAYERS)
+    if deck is not None:
+        # The capacity of the bars drawn, not the steel needed: minimum steel is a finding of its own.
+        lay_u = max(
+            [max(r["ratio"] or 0.0, (r["wk_mm"] or 0) / r["wk_limit_mm"]) for r in strip_rows + overall_rows]
+        )
     row_ductility(strip_rows + overall_rows, layers, h, fcd_s, fyd, vsec)
     strip_design = None
     if strips:
@@ -3804,7 +3911,7 @@ def design_slab(
                     why,
                 ]
             )
-    return {
+    result = {
         **base,
         "moment_cells": moment_cells,
         "cover_top_mm": slab.cover_top,
@@ -3838,3 +3945,11 @@ def design_slab(
             [uls_m, qp_m], [(int(i), int(j)) for i, j in used.index], x0, y0, size, level, h, gaps
         ),
     }
+    if deck is None:
+        return result
+    deck.judge(
+        result, strip_rows + overall_rows, {k: layers[k]["as_min_mm2_per_m"] for k in LAYERS}, rest_counts
+    )
+    if shear["utilisation"] is not None:
+        result["utilisation"] = round(max(result["utilisation"], shear["utilisation"]), 3)
+    return deck.finish(result)

@@ -38,11 +38,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ..drawn_inputs import DrawnMesh, DrawnWall, DrawnWallLinks, DrawnWallZone
 from ..elements import CombinationType, combination_type
 from ..importer import SheetData
 from ..materials import REINFORCEMENT_GRADES, STEEL_DENSITY, concrete
 from ..project import DesignSettings, DiaphragmWallInput
 from .along import envelope, thin_curve, thin_points
+from .drawn import capacity, finding, number, remark, sentences, summary
 from .rect import Bars, RectSection, rect_laws
 from .slabs import crack_widths, required_as
 from .stop import checkpoint
@@ -157,10 +159,21 @@ class _Ctx:
     def as_min(self, d: float) -> float:
         return max(0.26 * self.conc.fctm / self.fyk, 0.0013) * 1000 * d
 
-    def face(self, uls_m, uls_n, qp_m, qp_n, face: str, phi_h: float, floor: float = 0.0) -> dict:
-        """The cheapest vertical bars of one face for the moments that put it in tension (kNm/m, >= 0)."""
+    def face(
+        self,
+        uls_m,
+        uls_n,
+        qp_m,
+        qp_n,
+        face: str,
+        phi_h: float,
+        floor: float = 0.0,
+        own: tuple | None = None,
+    ) -> dict:
+        """The cheapest vertical bars of one face for the moments that put it in tension (kNm/m, >= 0), or
+        with ``own`` those bars as they are."""
         chosen = None
-        for o in self.v_opts:
+        for o in self.v_opts if own is None else []:
             d = _depth(self.h, self.cover, phi_h, o, self.clear)
             need = self.need(uls_m, uls_n, d)
             least = max(need, self.as_min(d), 0.001 * 1000 * self.h, floor)  # 9.6.2(1), half a face
@@ -173,7 +186,7 @@ class _Ctx:
             break
         ok = chosen is not None
         if chosen is None:  # nothing on the list is enough: the heaviest, flagged
-            o = max(self.v_opts, key=lambda x: x[0])
+            o = own or max(self.v_opts, key=lambda x: x[0])
             d = _depth(self.h, self.cover, phi_h, o, self.clear)
             need = self.need(uls_m, uls_n, d)
             chosen = (
@@ -195,7 +208,7 @@ class _Ctx:
             "d_mm": round(d),
             "wk_mm": round(wk, 3),
             "wk_limit_mm": self.limits[face],
-            "found": ok,
+            "found": ok or own is not None,
             "_o": o,
         }
 
@@ -205,10 +218,12 @@ class _Ctx:
         c = self.cover + phi_h
         return float(np.max(crack_widths(m, n, o[0], o[1], o[2], self.h, d, c, self.conc, self.e_eff)))
 
-    def horizontal(self, uls_m, uls_n, qp_m, qp_n, face: str, vertical_area: float) -> dict:
+    def horizontal(
+        self, uls_m, uls_n, qp_m, qp_n, face: str, vertical_area: float, own: tuple | None = None
+    ) -> dict:
         floor = max(0.25 * vertical_area, 0.0005 * 1000 * self.h)
         chosen = None
-        for o in self.h_opts:
+        for o in self.h_opts if own is None else []:
             d = self.h - self.cover - o[1] / 2
             need = self.need(uls_m, uls_n, d)
             if o[0] < max(need, floor) - 1e-6:
@@ -219,10 +234,10 @@ class _Ctx:
             chosen = (o, need, wk, True)
             break
         if chosen is None:
-            o = max(self.h_opts, key=lambda x: x[0])
+            o = own or max(self.h_opts, key=lambda x: x[0])
             d = self.h - self.cover - o[1] / 2
             need, wk = self.need(uls_m, uls_n, d), self._wk(qp_m, qp_n, o, d, 0.0)
-            chosen = (o, need, wk, False)
+            chosen = (o, need, wk, own is not None)
         o, need, wk, ok = chosen
         return {
             "bars": label(o),
@@ -301,6 +316,39 @@ class _Ctx:
             "crushes": False,
         }
 
+    def own_links(self, links: DrawnWallLinks, v: np.ndarray, d: np.ndarray, n: np.ndarray) -> dict:
+        """The drawing's links against each result ``v`` (kN/m) that needs them, 6.2.3: cot θ as flat as
+        the struts let it be. Gives the worst of them."""
+        area = math.pi * links.diameter**2 / 4 * 1000 / links.leg_spacing / links.spacing  # mm²/mm
+        nu = 0.6 * (1 - self.conc.fck / 250)
+        z = 0.9 * d
+        # VRd,s = VRd,max at cot² θ = b·ν·fcd/(Asw/s·fywd) − 1, within 1 and the most allowed.
+        cot = np.sqrt(np.maximum(1000 * nu * self.fcd / (area * self.fyd) - 1, 1.0))
+        cot = np.minimum(cot, self.cot_max(n))
+        by_links = area * z * self.fyd * cot / 1e3
+        by_struts = 1000 * z * nu * self.fcd / (cot + 1 / cot) / 1e3
+        i = int(np.argmax(v / np.minimum(by_links, by_struts)))
+        fine = float(np.max(v / np.minimum(by_links, by_struts))) <= 1 + 1e-9
+        steepest = 1000 * z[i] * nu * self.fcd / 2 / 1e3
+        return {
+            "label": f"Ø{links.diameter:g} @ {links.spacing:g}, legs @ {links.leg_spacing:g}",
+            "phi": links.diameter,
+            "spacing": links.spacing,
+            "leg_spacing": links.leg_spacing,
+            "asw_s_mm2_per_mm": round(area, 2),
+            "need_mm2_per_mm": round(float(v[i] * 1e3 / (z[i] * self.fyd * cot[i])), 2),
+            "cot_theta": round(float(cot[i]), 2),
+            "VRd_s_kN_per_m": round(float(by_links[i]), 1),
+            "VRd_max_kN_per_m": round(float(by_struts[i]), 1),
+            "found": True,
+            "crushes": bool(not fine and v[i] > steepest),
+            "_at": i,
+        }
+
+
+def _option(m: DrawnMesh) -> tuple:
+    return (m.layers * 1000 * math.pi * m.diameter**2 / 4 / m.spacing, m.diameter, m.spacing, m.layers)
+
 
 def _section(ctx: _Ctx, front: dict, back: dict) -> RectSection:
     """1 m strip: v up is the back face, so M tensioning the front face compresses the back (M_v +)."""
@@ -314,7 +362,9 @@ def _section(ctx: _Ctx, front: dict, back: dict) -> RectSection:
     return RectSection(1000.0, h, bars, conc, steel, strips=120, deduct=False)
 
 
-def _zone(ctx: _Ctx, uls: pd.DataFrame, qp: pd.DataFrame, phi_h: float) -> dict:
+def _zone(
+    ctx: _Ctx, uls: pd.DataFrame, qp: pd.DataFrame, phi_h: float, own: DrawnWallZone | None = None
+) -> dict:
     checkpoint()
     m, n = uls["M"].to_numpy(float), uls["N"].to_numpy(float)
     qm, qn = qp["M"].to_numpy(float), qp["N"].to_numpy(float)
@@ -322,12 +372,16 @@ def _zone(ctx: _Ctx, uls: pd.DataFrame, qp: pd.DataFrame, phi_h: float) -> dict:
     for face, sgn in (("front", 1.0), ("back", -1.0)):
         u = np.maximum(sgn * m, 0.0)
         q = np.maximum(sgn * qm, 0.0)
-        faces[face] = ctx.face(u, n, q, qn, face, phi_h)
+        bars = None if own is None else _option(own.front if face == "front" else own.back)
+        faces[face] = ctx.face(u, n, q, qn, face, phi_h, own=bars)
     sec = _section(ctx, faces["front"], faces["back"])
     util_m = sec.utilisation(n, m) if len(m) else np.zeros(0)
     # Horizontal bars.
     mh, nh = uls["Mh"].to_numpy(float), uls["Nh"].to_numpy(float)
     qmh, qnh = qp["Mh"].to_numpy(float), qp["Nh"].to_numpy(float)
+    across = {"front": None, "back": None}
+    if own is not None:
+        across = {"front": _option(own.horizontal), "back": _option(own.horizontal_back or own.horizontal)}
     horiz = {
         face: ctx.horizontal(
             np.maximum(sgn * mh, 0.0),
@@ -336,6 +390,7 @@ def _zone(ctx: _Ctx, uls: pd.DataFrame, qp: pd.DataFrame, phi_h: float) -> dict:
             qnh,
             face,
             faces[face]["area_mm2_per_m"],
+            across[face],
         )
         for face, sgn in (("front", 1.0), ("back", -1.0))
     }
@@ -359,7 +414,29 @@ def _zone(ctx: _Ctx, uls: pd.DataFrame, qp: pd.DataFrame, phi_h: float) -> dict:
             }
         )
         needs = v > vrdc + 1e-9
-        if needs.any():
+        if own is not None:
+            alone = np.maximum(v / np.maximum(vrdc, 1e-9), v / v_top)
+            if own.links is not None:
+                idx = np.flatnonzero(needs) if needs.any() else np.arange(len(v))
+                lk = ctx.own_links(own.links, v[idx], d[idx], n[idx])
+                j = int(idx[lk.pop("_at")])
+                shear["links"] = lk
+                if needs.any():
+                    cap = min(lk["VRd_s_kN_per_m"], lk["VRd_max_kN_per_m"])
+                    shear |= {
+                        "V_kN_per_m": round(float(v[j]), 1),
+                        "VRd_c_kN_per_m": round(float(vrdc[j]), 1),
+                        "combination": str(uls["combination"].iloc[j]),
+                        "z": round(float(uls["Z"].iloc[j]), 2),
+                    }
+                    shear["util"] = round(min(float(v[j]) / cap, 99.0), 3) if cap > 0 else 99.0
+                else:
+                    shear["util"] = round(float(alone.max()), 3)
+            else:
+                j = int(np.argmax(alone))
+                shear["util"] = round(min(float(alone[j]), 99.0), 3)
+            shear["_worst"] = (float(v[j]), float(vrdc[j]), bool(needs.any()))
+        elif needs.any():
             # Each shear with the N and the depth it acts with; the one needing the most links governs.
             most = np.array([ctx.link_need(*q) for q in zip(v, d, n, strict=True)])
             j = int(np.argmax(np.where(needs, most, -1.0)))
@@ -555,13 +632,126 @@ def _line(xy: np.ndarray) -> list[list[float]] | None:
     return [[round(float(a[0]), 3), round(float(a[1]), 3)], [round(float(b[0]), 3), round(float(b[1]), 3)]]
 
 
+def zone_at(drawn: DrawnWall, z: float) -> DrawnWallZone:
+    """The drawing's length of wall at level ``z``: the last one entered that has it, else the nearest."""
+
+    def away(q: DrawnWallZone) -> float:
+        hi, lo = math.inf if q.top is None else q.top, -math.inf if q.bottom is None else q.bottom
+        return max(z - hi, lo - z, 0.0)
+
+    return min(reversed(drawn.zones), key=away)
+
+
+def drawn_horizontal(drawn: DrawnWall) -> list[float]:
+    return [m.diameter for q in drawn.zones for m in (q.horizontal, q.horizontal_back) if m is not None]
+
+
+def judge(ctx: _Ctx, drawn: DrawnWall, zones: list[dict], top: float, toe: float) -> list[dict]:
+    """What the drawing's bars fail, each check once at its worst level of each length drawn."""
+    out: list[dict] = []
+    h = ctx.h
+    side = {"front": "sea side", "back": "land side"}
+    by: dict[int, list[dict]] = {}
+    for z in zones:
+        mid = (z["top"] + z["bottom"]) / 2
+        own = zone_at(drawn, mid)
+        by.setdefault(id(own), []).append(z)
+        hi, lo = math.inf if own.top is None else own.top, -math.inf if own.bottom is None else own.bottom
+        if not lo <= mid <= hi:
+            place = f"{z['top']:g} to {z['bottom']:g} m"
+            out.append(remark("Bars", place, "no bars drawn here: the nearest length's are taken", "", True))
+    for own in drawn.zones:
+        mine = by.get(id(own))
+        if not mine:
+            continue
+        place = f"{mine[0]['top']:g} to {mine[-1]['bottom']:g} m"
+
+        def worst(key, mine=mine):
+            return max(mine, key=key)
+
+        z = worst(lambda q: q["util"]["bending"])
+        f = capacity("Bending with axial force", place, z["util"]["bending"], "6.1")
+        if f:
+            a = z["bending_at"]
+            f["text"] += (
+                f": {z['front']['bars']} sea side, {z['back']['bars']} land side, at {a['z']:g} m "
+                f"M {number(a['M_kNm_per_m'])} kNm/m with N {number(a['N_kN_per_m'])} kN/m "
+                f"({a['combination']})"
+            )
+            out.append(f)
+        z = worst(lambda q: q["shear"]["util"])
+        if z["shear"]["util"] > 1 + 1e-6:
+            v, vrdc, over = z["shear"]["_worst"]
+            lk = z["shear"]["links"]
+            at = f"{place}, worst at {z['shear']['z']:g} m ({z['shear']['combination']})"
+            if lk is None:
+                out.append(finding("Shear, no links drawn", at, v, vrdc, "kN/m", "6.2.2"))
+            else:
+                has = min(lk["VRd_s_kN_per_m"], lk["VRd_max_kN_per_m"])
+                name = "Shear, concrete strut" if lk["crushes"] else f"Shear with {lk['label']}"
+                out.append(finding(name, at, v, has, "kN/m", "6.2.3"))
+        for face in FACES:
+            z = worst(lambda q, face=face: q[face]["wk_mm"])[face]
+            where = f"{place}, {side[face]}, {z['bars']}"
+            if z["wk_mm"] > z["wk_limit_mm"] + 1e-9:
+                out.append(finding("Crack width (QP)", where, z["wk_mm"], z["wk_limit_mm"], "mm", "7.3.4"))
+            low = max(ctx.as_min(z["d_mm"]), 0.001 * 1000 * h)
+            if z["area_mm2_per_m"] < low - 1:
+                has = z["area_mm2_per_m"]
+                out.append(
+                    finding("Minimum vertical steel", where, has, low, "mm²/m", "9.6.2(1)", least=True)
+                )
+            if z["spacing"] > min(3 * h, 400) + 0.5:
+                out.append(finding("Bar spacing", where, z["spacing"], min(3 * h, 400), "mm", "9.6.2(3)"))
+            if z["spacing"] - z["phi"] < max(z["phi"], 20) - 0.5:
+                clear, low = z["spacing"] - z["phi"], max(z["phi"], 20)
+                out.append(
+                    finding("Clear spacing of the bars", where, clear, low, "mm", "8.2(2)", least=True)
+                )
+            q = worst(lambda q, face=face: q["horizontal"][face]["need_mm2_per_m"])["horizontal"][face]
+            where = f"{place}, {side[face]}, horizontal {q['bars']}"
+            has = q["area_mm2_per_m"]
+            if q["need_mm2_per_m"] > has + 1:
+                need = q["need_mm2_per_m"]
+                out.append(finding("Horizontal bars", where, has, need, "mm²/m", "6.1", least=True))
+            elif q["required_mm2_per_m"] > has + 1:
+                low = q["required_mm2_per_m"]
+                out.append(
+                    finding("Minimum horizontal steel", where, has, low, "mm²/m", "9.6.3(1)", least=True)
+                )
+            q = worst(lambda q, face=face: q["horizontal"][face]["wk_mm"])["horizontal"][face]
+            if q["wk_mm"] > q["wk_limit_mm"] + 1e-9:
+                out.append(finding("Crack width (QP)", where, q["wk_mm"], q["wk_limit_mm"], "mm", "7.3.4"))
+            if q["spacing"] > 400.5:
+                out.append(finding("Bar spacing", where, q["spacing"], 400, "mm", "9.6.3(2)"))
+        z = mine[0]
+        total = z["front"]["area_mm2_per_m"] + z["back"]["area_mm2_per_m"]
+        if total > 0.04 * 1000 * h:
+            out.append(finding("Vertical steel", place, 100 * total / (1000 * h), 4, "%", "9.6.2(1)"))
+        if own.links is not None and any(q["shear"]["_worst"][2] for q in mine if "_worst" in q["shear"]):
+            q, d = own.links, min(z["front"]["d_mm"], z["back"]["d_mm"])
+            label_ = f"{place}, Ø{q.diameter:g} @ {q.spacing:g}, legs @ {q.leg_spacing:g}"
+            has = 1e6 * math.pi * q.diameter**2 / 4 / (q.spacing * q.leg_spacing)
+            low = 1e6 * 0.08 * math.sqrt(ctx.conc.fck) / ctx.fyk
+            if has < low * (1 - 1e-6):
+                out.append(finding("Minimum link steel", label_, has, low, "mm²/m²", "9.2.2(5)", True, True))
+            if q.spacing > 0.75 * d + 0.5:
+                out.append(finding("Link spacing", label_, q.spacing, 0.75 * d, "mm", "9.2.2(6)"))
+            if q.leg_spacing > min(0.75 * d, 600) + 0.5:
+                most = min(0.75 * d, 600)
+                out.append(finding("Link leg spacing", label_, q.leg_spacing, most, "mm", "9.2.2(8)"))
+    return out
+
+
 def design_diaphragm_wall(
     name: str,
     wall: DiaphragmWallInput,
     settings: DesignSettings,
     sheets: dict[str, SheetData],
+    drawn: DrawnWall | None = None,
 ) -> dict[str, Any] | None:
-    """The wall's design, or None when it has no results. ``wall`` carries the project grades and cover."""
+    """The wall's design, or None when it has no results. ``wall`` carries the project grades and cover.
+    ``drawn``: the drawing's bars and links, checked as they are."""
     ctx = _Ctx(wall, settings)
     top_cut = None if wall.top_level is None else wall.top_level + settings.results_into_connection / 1e3
     uls = _frame(sheets, wall, top_cut, qp=False)
@@ -595,6 +785,11 @@ def design_diaphragm_wall(
     if len(edges) > 1 and edges[-1] - toe < 0.5 * step:
         edges.pop()  # a short last piece joins the zone above it
     edges.append(toe)
+    if drawn is not None:
+        # Cut at the drawing's own levels, each length with one set of bars.
+        levels = {v for q in drawn.zones for v in (q.top, q.bottom) if v is not None and toe < v < top}
+        edges = sorted({*(e for e in edges if all(abs(e - v) > 0.3 for v in levels)), *levels, top, toe})
+        edges = edges[::-1]
 
     def run(phi_h: float) -> list[dict]:
         zones = []
@@ -604,15 +799,15 @@ def design_diaphragm_wall(
             u, q = (f[(f["Z"] <= hi + (1e3 if i == 0 else 1e-6)) & ((f["Z"] > lo) | last)] for f in (uls, qp))
             if u.empty:
                 continue
-            z = _zone(ctx, u, q, phi_h)
+            z = _zone(ctx, u, q, phi_h, zone_at(drawn, (hi + lo) / 2) if drawn is not None else None)
             z["top"], z["bottom"] = round(hi, 2), round(lo, 2)
             z["_z"] = u["Z"].to_numpy(float)
             zones.append(z)
         return zones
 
-    zones = run(16.0)
+    zones = run(16.0 if drawn is None else float(max(drawn_horizontal(drawn))))
     phi_h = max(max(z["horizontal"][f]["phi"] for f in FACES) for z in zones) if zones else 16.0
-    if phi_h != 16.0:
+    if phi_h != 16.0 and drawn is None:
         zones = run(float(phi_h))
     profile_rows = []
     for z in zones:
@@ -623,6 +818,9 @@ def design_diaphragm_wall(
         if profile_rows
         else pd.Series(dtype=float)
     )
+    findings = [] if drawn is None else judge(ctx, drawn, zones, top, toe)
+    for z in zones:
+        z["shear"].pop("_worst", None)
     zones = _merge(zones)
     for z in zones:  # each zone's own N–M curve and results [combination, z, N, M], for the report
         sec = _section(ctx, z["front"], z["back"])
@@ -682,7 +880,18 @@ def design_diaphragm_wall(
                 "max_Mh": round(float(np.abs(f["Mh"]).max()), 1),
             }
         )
+    entered = {}
+    if drawn is not None:
+        notes.insert(
+            0,
+            "Checked as drawn: every bar and link is the drawing's, none is chosen by Triton. Each length's "
+            "bars are taken to work in full from its first level to its last; laps between lengths are not "
+            "checked.",
+        )
+        found = summary(findings, {"zones": len(drawn.zones)}, drawn.drawing)
+        entered = {"drawn": found, "user_set": True, "failure": sentences(found["findings"])}
     return {
+        **entered,
         "thickness": ctx.h,
         "panel_width": wall.panel_width,
         "cover": ctx.cover,
@@ -707,7 +916,7 @@ def design_diaphragm_wall(
             "shear": {k: v for k, v in g["shear"].items() if k != "links"},
         },
         "uf": g["uf"],
-        "ok": bool(g["uf"] <= 1.0 + 1e-9),
+        "ok": not entered["drawn"]["fails"] if entered else bool(g["uf"] <= 1.0 + 1e-9),
         "utilisation": {k: max(z["util"][k] for z in zones) for k in zones[0]["util"]},
         "profile": [[float(z), round(float(u), 3)] for z, u in prof.items()],
         "steel": steel,

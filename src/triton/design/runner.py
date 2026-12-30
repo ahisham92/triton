@@ -19,6 +19,7 @@ from ..alignment import (
     trim_ends,
 )
 from ..axes import in_global_directions, infer_axes, needs_directions, set_signs
+from ..drawn_inputs import in_use
 from ..elements import ElementType
 from ..forces import scale_forces
 from ..geometry import elements_geometry, section_geometry
@@ -45,6 +46,7 @@ from .approach import design_approach
 from .beams import design_beam
 from .combi import design_combi_wall, zone_share
 from .construction_joints import add_weights, beam_lines, beam_top, for_beam, for_pile, for_slab
+from .drawn_beams import check_beam
 from .dwall_design import design_diaphragm_wall
 from .edges import leave_out_outside
 from .edges import note as edge_note
@@ -352,7 +354,13 @@ def _design(
         count = element.count or len(positions) or 1
         if isinstance(element, CombiWallInput):
             wall = design_combi_wall(
-                name, element, with_main_bars(settings, element), own, section.user_cages.get(name), standard
+                name,
+                element,
+                with_main_bars(settings, element),
+                own,
+                section.user_cages.get(name),
+                standard,
+                in_use(section.drawn, name),
             )
             wall["notes"][:0] = notes
             wall["peaks"] = peaks
@@ -377,7 +385,13 @@ def _design(
             walls.append(wall)
             continue
         d = design_pile(
-            name, element, with_main_bars(settings, element), own, section.user_cages.get(name), standard
+            name,
+            element,
+            with_main_bars(settings, element),
+            own,
+            section.user_cages.get(name),
+            standard,
+            in_use(section.drawn, name),
         )
         d.notes[:0] = notes
         out = d.to_dict()
@@ -452,7 +466,7 @@ def _design(
             continue
         tick(name)
         wall = with_project_grades(element, settings.materials, settings.durability)
-        d = design_diaphragm_wall(name, wall, settings, combos)
+        d = design_diaphragm_wall(name, wall, settings, combos, in_use(section.drawn, name))
         if d is None:
             skipped.append(f"{name}: no usable results in the workbook.")
             continue
@@ -468,6 +482,7 @@ def _design(
                 "steel": d["steel"],
                 "count": d["count"],
                 "length_m": d["height"],
+                **{k: d.pop(k) for k in ("drawn", "user_set", "failure") if k in d},
             }
         )
     beams = found_so_far["beams"]
@@ -611,7 +626,8 @@ def _design(
         tick(name)
         for part, own, geo, key in runs(name):
             placed, lengths = with_joints(element, part)
-            b = design_beam(
+            shown = in_use(section.drawn, key, name)
+            args = (
                 name,
                 placed,
                 with_main_bars(settings, element),
@@ -619,12 +635,17 @@ def _design(
                 geo,
                 section.elements,
                 axes.get(name),
-                section.beam_cages.get(key),
-                signs.get(name),
-                joint_lengths=lengths,
-                ledge=(approach_design or {}).get("ledge") if element.kind == "rear_beam" else None,
-                standard=standard,
             )
+            more = {
+                "sign": signs.get(name),
+                "joint_lengths": lengths,
+                "ledge": (approach_design or {}).get("ledge") if element.kind == "rear_beam" else None,
+                "standard": standard,
+            }
+            if shown is not None:
+                b = check_beam(shown, *args, **more)
+            else:
+                b = design_beam(*args, section.beam_cages.get(key), **more)
             b["notes"][:0] = [n for n in (_multiplier_note(section, own), _zone_note(section)) if n]
             if lengths and element.restraint_factor is None:
                 b["notes"].append(joint_note(element, placed.joint_spacing))
@@ -699,6 +720,7 @@ def _design(
                 choice,
                 signs.get(name),
                 standard,
+                in_use(section.drawn, key, name),
             )
             d["notes"][:0] = [n for n in (_multiplier_note(section, own), _zone_note(section)) if n]
             sd = d.get("strip_design") or {}

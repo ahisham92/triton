@@ -19,6 +19,7 @@ from typing import Any
 
 import numpy as np
 
+from ..drawn_inputs import DrawnPile
 from ..forces import CombiSection, scale_forces
 from ..importer import SheetData
 from ..materials import concrete
@@ -148,6 +149,7 @@ def design_combi_wall(
     sheets: dict[str, SheetData],
     cage: UserCage | None = None,
     standard: bool = False,
+    drawn: DrawnPile | None = None,
 ) -> dict[str, Any]:
     wall = with_project_grades(wall, settings.materials, settings.durability)
     gone = tube_gone(wall)
@@ -161,7 +163,8 @@ def design_combi_wall(
         f = f[f["Z"] >= bottom - 1e-9]
         if not f.empty:
             infill_sheets[combo] = replace(sheet, frame=scale_forces(f, 1 - steel_share_at(split, f["Z"])))
-    infill = design_pile(name, infill_as_pile(wall), settings, infill_sheets, cage, standard).to_dict()
+    infill = design_pile(name, infill_as_pile(wall), settings, infill_sheets, cage, standard, drawn)
+    infill = infill.to_dict()
     infill["notes"] = [
         n.replace("into the slab", "into the front beam")
         for n in infill["notes"]

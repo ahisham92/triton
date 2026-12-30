@@ -15,6 +15,7 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 import pandas as pd
 
+from ..drawn_inputs import DrawnPile
 from ..elements import CombinationType, combination_type
 from ..forces import design_forces
 from ..importer import SheetData
@@ -22,6 +23,8 @@ from ..materials import REINFORCEMENT_GRADES, STEEL_DENSITY, concrete
 from ..project import DesignSettings, PileInput, UserCage, pile_cover, with_project_grades
 from .along import envelope, thin_curve
 from .circular import CircularSection, ConcreteLaw, Ring, SteelLaw, hull_indices
+from .drawn import sentences
+from .drawn import summary as drawn_summary
 from .governing import qp_loads, station_sets
 from .pile_cracks import pile_crack_widths
 from .tension import pile_tension
@@ -29,6 +32,7 @@ from .tube import steel_gone
 
 MIN_BAR = 16  # mm, EN 1992-1-1 9.8.5(3)
 MIN_BARS = 6  # 9.8.5(3)
+NO_BARS = 99.0  # the utilisation given where a drawing has no bars at all
 MAX_RATIO = 0.04  # 9.5.2(3), outside laps
 MAX_RATIO_AT_LAPS = 0.08  # 9.5.2(3)
 
@@ -172,6 +176,7 @@ class PileDesign:
     head_utilisation: float | None = None  # the head cage over every result (the N–M diagram)
     failure: list[str] = field(default_factory=list)  # why it fails, plainly
     with_couplers: dict | None = None  # what passes with couplers when the 4% limit stops it
+    drawn: dict | None = None  # checked as an issued drawing shows it: where it fails (``drawn``)
 
     def to_dict(self) -> dict:
         a = self.arrangement
@@ -211,6 +216,7 @@ class PileDesign:
             else round(self.head_utilisation, 3),
             "failure": self.failure,
             "with_couplers": self.with_couplers,
+            **({} if self.drawn is None else {"drawn": self.drawn}),
         }
 
 
@@ -506,9 +512,13 @@ def design_pile(
     sheets: dict[str, SheetData],
     cage: UserCage | None = None,
     standard: bool = False,
+    drawn: DrawnPile | None = None,
 ) -> PileDesign:
-    """Choose the pile's cage, or check the one the user set (``cage``). ``standard``: the quick
-    overview (Standard design): no alternatives or AdSec sets."""
+    """Choose the pile's cage, or check the one the user set (``cage``), or check every bar and link of
+    an issued drawing (``drawn``). ``standard``: the quick overview (Standard design): no alternatives or
+    AdSec sets."""
+    if drawn is not None:
+        cage = None
     pile = with_project_grades(pile, settings.materials, settings.durability)
     # A structural casing that corrosion eats before the end of the design life carries nothing: the
     # pile is designed without it, with its crack width checked there too.
@@ -571,9 +581,27 @@ def design_pile(
         notes.append("No ULS results.")
         return PileDesign(name, None, 0.0, False, {}, area_min, area_max, 0.0, 0.0, limits, geom, notes=notes)
 
+    plan = None
+    if drawn is not None:
+        from .drawn_piles import plan_pile  # imports this module
+
+        qp = crack_loads(pile, qp_loads(sheets, pile.head_level, above), settings)
+        try:
+            plan = plan_pile(pile, settings, loads, qp, drawn)
+        except ValueError as err:
+            notes.append(str(err))
+            return PileDesign(
+                name, None, math.inf, False, {}, area_min, area_max, 0.0, 0.0, limits, geom, notes=notes,
+                user_set=True, failure=[str(err)],
+            )  # fmt: skip
+        pile = plan.pile
+        geom["link_diameter_mm"] = pile.link_diameter
+
     breaches: list[str] = []
     head_couplers = False  # the user's cage over the steel limit is spliced with couplers
-    if cage is not None:
+    if plan is not None:
+        families = [[plan.head]]
+    elif cage is not None:
         own = user_arrangement(pile, settings, cage)
         if own is None:
             label = " + ".join(f"{n}Ø{d}" for n, d in cage.row_list())
@@ -632,7 +660,7 @@ def design_pile(
     check = _Checker(pile, settings, loads, qp)
     strength = _Checker(pile, settings, loads)
     # The utilisation to stay within, below 1.0 for spare capacity; a cage set by the user is checked as is.
-    aim = pile.target_utilisation if cage is None else 1.0
+    aim = pile.target_utilisation if cage is None and plan is None else 1.0
     passing = [a for fam in families if (a := _fewest(fam, check, aim))]
     if not passing and aim < 1:
         passing = [a for fam in families if (a := _fewest(fam, check))]
@@ -649,7 +677,11 @@ def design_pile(
     passed = bool(passing) and not breaches
     failure: list[str] = []  # why it fails, plainly, shown first on the card
     with_couplers = None
-    if cage is not None:
+    if plan is not None:
+        chosen = plan.head
+        passed = True  # judged below, each length of the pile with its own bars
+        notes.append("Checked as drawn: every bar and link is the drawing's, none is chosen by Triton.")
+    elif cage is not None:
         chosen = families[0][0]
         notes.append(f"Cage set by you: {chosen.label}. Triton checks it; it does not choose one.")
         failure += breaches
@@ -696,7 +728,9 @@ def design_pile(
         with_couplers = _coupler_offer(chosen, ac, settings)
 
     curtailment = None
-    if pr.curtail:
+    if plan is not None:
+        curtailment = {**plan.curtailment, "element": name}
+    elif pr.curtail:
         # Below a cage that fails (set by the user, or the strongest Triton has), the zones under the
         # head are still designed: the head cage covers the length no lighter cage can carry.
         from .curtailment import curtail  # imports this module
@@ -715,7 +749,8 @@ def design_pile(
             max_cages=STANDARD_ZONE_CAGES if standard else None,
             **({"length_step": STANDARD_ZONE_STEP} if standard else {}),
         )
-    shear, steel = _shear_and_steel(pile, settings, loads, chosen, curtailment, geom)
+    links = None if plan is None else plan.links
+    shear, steel = _shear_and_steel(pile, settings, loads, chosen, curtailment, geom, links)
     positions = (
         loads[["X", "Y"]].round(2).drop_duplicates().sort_values(["Y", "X"]).to_numpy().tolist()
         if {"X", "Y"} <= set(loads.columns)
@@ -737,18 +772,22 @@ def design_pile(
         "z": round(float(g["Z"]), 2),
         "N_kN": round(float(g["N"]), 1),
         "M_kNm": round(float(g["M"]), 1),
-        "M_Rd_kNm": round(_section(pile, zone_cage[i], settings, False).moment_capacity(float(g["N"])), 1),
+        "M_Rd_kNm": round(_section(pile, zone_cage[i], settings, False).moment_capacity(float(g["N"])), 1)
+        if zone_cage[i].rings
+        else 0.0,
     }
     if zone_cage[i] is not chosen:
         governing["cage"] = zone_cage[i].label
     for r in (curtailment or {}).get("runs") or []:  # each zone's own N–M curve, for the report
+        if not r["cage"]["rings"]:
+            continue
         r["curve"] = thin_curve(_section(pile, _run_cage(r), settings, False).interaction())
     loads = loads.assign(util=zoned_util)
     profile = (
         loads.groupby(loads["Z"].round(1))["util"].max().sort_index(ascending=False).reset_index().round(3)
     )
     runs = (curtailment or {}).get("runs") or []
-    stations = [(r["top"], r["bottom"], r["cage"]) for r in runs] or [
+    stations = [(r["top"], r["bottom"], r["cage"]) for r in runs if r["cage"]["rings"]] or [
         (geom["head_level_m"], geom["toe_level_m"], chosen.to_dict())
     ]
     governing_sets = (
@@ -772,8 +811,18 @@ def design_pile(
     if shear is not None and shear.get("passed") is False:
         passed = False
         text = "The links do not carry the shear: larger links, or a larger pile."
+        if plan is not None:
+            text = "The links as drawn fail their check."
         notes.append(text)
         failure = [f for f in failure if not f.startswith("It carries the loads")] + [text]
+    checked = None
+    if plan is not None:
+        from .drawn_piles import judge
+
+        findings = plan.findings + judge(pile, plan, zoned_util, loads, cracks, shear, casing_check)
+        checked = drawn_summary(findings, curtailment["sets"], drawn.drawing)
+        passed = not checked["fails"]
+        failure = sentences(checked["findings"])
     alternatives = [
         {
             **a.to_dict(),
@@ -781,7 +830,7 @@ def design_pile(
             "steel_ratio_kg_m3": round(a.area / ac * STEEL_DENSITY, 1),
             "chosen": a == chosen,
         }
-        for a in ([] if standard else _alternatives(chosen, passing, key))
+        for a in ([] if standard or plan is not None else _alternatives(chosen, passing, key))
     ]
     return PileDesign(
         name,
@@ -832,7 +881,8 @@ def design_pile(
             0.5,
             {"N": "N", "M2": "M_2", "M3": "M_3", "M": "M", "V": "V"},
         ),
-        user_set=cage is not None,
+        user_set=cage is not None or plan is not None,
+        drawn=checked,
         head_utilisation=float(chosen_util.max()),
         failure=[] if passed else failure,
         with_couplers=None if passed else with_couplers,
@@ -859,7 +909,8 @@ def _zoned_utilisation(
         if k == 0:
             mask |= z > r["top"]  # nothing is above the head run; kept for safety
         if mask.any():
-            util[mask] = _utilisation(pile, a, settings, loads[mask])
+            # No bars over this length (a drawing's gap): nothing carries the bending.
+            util[mask] = _utilisation(pile, a, settings, loads[mask]) if a.rings else NO_BARS
             for j in np.flatnonzero(mask):
                 cages[j] = a
     return util, cages
@@ -1140,9 +1191,12 @@ def connection_check(
     return out
 
 
-def _shear_and_steel(pile, settings, loads, chosen, curtailment, geom) -> tuple[dict | None, dict | None]:
-    """Links for shear, and the steel of one pile: longitudinal (with laps) and links."""
-    from .pile_shear import CageZone, design_shear
+def _shear_and_steel(
+    pile, settings, loads, chosen, curtailment, geom, links=None
+) -> tuple[dict | None, dict | None]:
+    """Links for shear, and the steel of one pile: longitudinal (with laps) and links. ``links``: a
+    drawing's, checked as they are."""
+    from .pile_shear import CageZone, check_links, design_shear
 
     head, toe = geom.get("head_level_m"), geom.get("toe_level_m")
     if head is None or toe is None or head <= toe:
@@ -1161,6 +1215,7 @@ def _shear_and_steel(pile, settings, loads, chosen, curtailment, geom) -> tuple[
                 tuple((g["radius"], g["diameter"]) for g in r["cage"]["rings"][1:]),
             )
             for r in runs
+            if r["cage"]["rings"]
         ]
         longitudinal = curtailment["weight_kg"]
     else:
@@ -1176,7 +1231,10 @@ def _shear_and_steel(pile, settings, loads, chosen, curtailment, geom) -> tuple[
             r.area / 1e6 * STEEL_DENSITY * (head - toe + a) for r, a in zip(chosen.rings, above, strict=True)
         )
         geom["above_head_m"] = [round(a, 2) for a in above]
-    shear = design_shear(pile, settings, loads, zones)
+    if links is None:
+        shear = design_shear(pile, settings, loads, zones)
+    else:
+        shear = check_links(pile, settings, loads, zones, links)
     volume = math.pi * pile.diameter**2 / 4 / 1e6 * (head - toe)
     total = longitudinal + shear["links_kg"]
     steel = {

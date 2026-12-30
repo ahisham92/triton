@@ -71,10 +71,12 @@ from ..alignment import (
     rotate_vector,
 )
 from ..axes import sag_factor, sign_setting
+from ..drawn_inputs import DrawnBeamLinks, DrawnBeamZone
 from ..elements import CombinationType, ElementType, combination_type
 from ..importer import SheetData
 from ..materials import REINFORCEMENT_GRADES, STEEL_DENSITY, concrete
 from ..project import BeamCage, BeamInput, CombiWallInput, DesignSettings, PileInput, with_project_grades
+from . import drawn as dr
 from . import ductility
 from .along import envelope, thin_curve, thin_points
 from .bollard import check_bollard
@@ -679,6 +681,11 @@ class Face:
         return self.total * math.pi * self.phi**2 / 4
 
     @property
+    def first_area(self) -> float:
+        """The bars of the first layer alone (mm²)."""
+        return self.count * math.pi * self.phi**2 / 4
+
+    @property
     def rows(self) -> list[list[int]]:
         """Each layer's bars, from the face inwards, as positions (0 … count−1) of the first layer's:
         additional bars sit over first-layer bars, evenly spread."""
@@ -693,6 +700,57 @@ class Face:
             more = " + ".join(str(k) for k in self.extra)
             return f"{n}Ø{self.phi} ({first} + {more} in {len(self.rows)} layers)"
         return f"{n}Ø{self.phi}" + (f" ({self.layers} layers)" if self.layers > 1 else "")
+
+
+@dataclass(frozen=True)
+class DrawnFace:
+    """A face's bars as a drawing shows them: (layer, bars, Ø) each, layer 1 next to the links, any count
+    and size in each. Read as a ``Face`` everywhere: ``count`` and ``phi`` are the first layer's bars and
+    its largest size."""
+
+    bars: tuple[tuple[int, int, float], ...]
+    extra: tuple[int, ...] = ()
+
+    @classmethod
+    def of(cls, layers) -> DrawnFace:
+        return cls(tuple(sorted((q.layer, q.count, q.diameter) for q in layers)))
+
+    @property
+    def groups(self) -> list[list[tuple[int, float]]]:
+        """(bars, Ø) of each layer, from the face inwards."""
+        return [[(n, phi) for k, n, phi in self.bars if k == j] for j in sorted({q[0] for q in self.bars})]
+
+    @property
+    def count(self) -> int:
+        return sum(n for n, _ in self.groups[0])
+
+    @property
+    def phi(self) -> float:
+        return max(phi for _, phi in self.groups[0])
+
+    @property
+    def layers(self) -> int:
+        return len(self.groups)
+
+    @property
+    def total(self) -> int:
+        return sum(n for _, n, _ in self.bars)
+
+    @property
+    def area(self) -> float:
+        return sum(n * math.pi * phi**2 / 4 for _, n, phi in self.bars)
+
+    @property
+    def first_area(self) -> float:
+        return sum(n * math.pi * phi**2 / 4 for n, phi in self.groups[0])
+
+    @property
+    def rows(self) -> list[list[int]]:
+        return [list(range(sum(n for n, _ in g))) for g in self.groups]
+
+    @property
+    def label(self) -> str:
+        return " + ".join(f"{n}Ø{phi:g}" for g in self.groups for n, phi in g)
 
 
 @dataclass(frozen=True)
@@ -752,12 +810,45 @@ class Geometry:
 
     def centroid(self, face: Face, dg: float) -> float:
         """Distance from the face to the centroid of its bars."""
+        if isinstance(face, DrawnFace):
+            return sum(y * n * phi**2 for y, phi, n in self.levels(face, dg)) / sum(
+                n * phi**2 for _, phi, n in self.levels(face, dg)
+            )
         rows = face.rows
         n = sum(len(r) for r in rows) or 1
         return (
             self.inner(face.phi)
             + sum(k * len(r) for k, r in enumerate(rows)) * self.layer_gap(face.phi, dg) / n
         )
+
+    def levels(self, face: Face, dg: float) -> list[tuple[float, float, int]]:
+        """(distance from the face to the bar centres, Ø, bars) of each layer, and of each bar size in a
+        drawing's layer, from the face inwards."""
+        if not isinstance(face, DrawnFace):
+            return [
+                (self.inner(face.phi) + k * self.layer_gap(face.phi, dg), face.phi, len(row))
+                for k, row in enumerate(face.rows)
+            ]
+        out, edge, groups = [], self.cover + self.link, face.groups
+        for k, g in enumerate(groups):
+            out += [(edge + phi / 2, phi, n) for n, phi in g]
+            big = max(phi for _, phi in g)
+            if k + 1 < len(groups):
+                edge += big + max(big, *(phi for _, phi in groups[k + 1]), dg + 5, 20)
+        return out
+
+    def bar_rows(self, face: Face, dg: float) -> list[tuple[float, float, np.ndarray]]:
+        """(distance from the face, Ø, positions across) of each layer's bars."""
+        if not isinstance(face, DrawnFace):
+            return [
+                (y, phi, self.row_u(face, row))
+                for (y, phi, _), row in zip(self.levels(face, dg), face.rows, strict=True)
+            ]
+        out = []
+        for y, phi, n in self.levels(face, dg):
+            half = self.b / 2 - self.inner(phi)
+            out.append((y, phi, np.linspace(-half, half, n) if n > 1 else np.zeros(n)))
+        return out
 
     def row_u(self, face: Face, row: list[int]) -> np.ndarray:
         """Across positions of a layer's bars (``row``: positions of the first layer's)."""
@@ -822,10 +913,9 @@ def cage_bars(g: Geometry, cage: Cage, dg: float, torsion: float = 0.0) -> Bars:
 
     groups = []
     for face, up, name in ((cage.top, 1, "top"), (cage.bottom, -1, "bottom")):
-        a = math.pi * face.phi**2 / 4 * left(face, name)
-        for k, row in enumerate(face.rows):
-            v = up * (g.h / 2 - g.inner(face.phi) - k * g.layer_gap(face.phi, dg))
-            u = g.row_u(face, row)
+        for y, phi, u in g.bar_rows(face, dg):
+            a = math.pi * phi**2 / 4 * left(face, name)
+            v = up * (g.h / 2 - y)
             groups.append(Bars(u, np.full(len(u), v), np.full(len(u), a)))
     if cage.side.count:
         v_top = g.h / 2 - g.inner(cage.top.phi)
@@ -843,15 +933,14 @@ def adsec_lines(g: Geometry, cage: Cage, dg: float) -> list[dict]:
     """The cage as bar lines for AdSec: {phi, count, a: [u, v], b: [u, v]} in mm, u across, v up."""
     out = []
     for face, up in ((cage.top, 1), (cage.bottom, -1)):
-        for k, row in enumerate(face.rows):
-            v = up * (g.h / 2 - g.inner(face.phi) - k * g.layer_gap(face.phi, dg))
-            u = g.row_u(face, row)
+        for y, phi, u in g.bar_rows(face, dg):
+            v = up * (g.h / 2 - y)
             gaps = np.diff(u)
             if len(u) < 2 or np.allclose(gaps, gaps[0]):
                 ends = (float(u[0]), float(u[-1])) if len(u) > 1 else (0.0, 0.0)
-                out.append({"phi": face.phi, "count": len(u), "a": [ends[0], v], "b": [ends[1], v]})
+                out.append({"phi": phi, "count": len(u), "a": [ends[0], v], "b": [ends[1], v]})
             else:  # additional bars over first-layer bars, not evenly spread: one line per bar
-                out += [{"phi": face.phi, "count": 1, "a": [float(x), v], "b": [float(x), v]} for x in u]
+                out += [{"phi": phi, "count": 1, "a": [float(x), v], "b": [float(x), v]} for x in u]
     if cage.side.count:
         col = Bars.column(cage.side.count, cage.side.phi, 0.0, 1.0)
         v_top = g.h / 2 - g.inner(cage.top.phi)
@@ -895,11 +984,7 @@ def face_cracks(
         v = (-1 if name == "bottom" else 1) * (H / 2 - g.inner(face.phi))
         outer = np.isclose(sec.bars.v, v)
         sigma = float(-res["stress"][outer].min()) if outer.any() else 0.0
-        one = math.pi * face.phi**2 / 4
-        rows = [
-            (g.inner(face.phi) + k * g.layer_gap(face.phi, g.dg), len(row) * one)
-            for k, row in enumerate(face.rows)
-        ]
+        rows = [(y, n * math.pi * phi**2 / 4) for y, phi, n in g.levels(face, g.dg)]
         d, area = layers_in_reach(H, res["x"], rows)
         out[name] = crack_width(
             sigma,
@@ -991,7 +1076,7 @@ def restraint_check(beam: BeamInput, settings: DesignSettings, g: Geometry, cage
         hc = min(2.5 * g.inner(face.phi), member / 2)
         faces[name] = restraint_crack(
             **common,
-            area=face.count * math.pi * face.phi**2 / 4,
+            area=face.first_area,
             b=width,
             hc=hc,
             phi=face.phi,
@@ -1019,11 +1104,13 @@ def _vrdc(fck, gc, bw, d, rho, sigma_cp) -> np.ndarray:
     return np.maximum(v, 0.0) * bw * d / 1e3
 
 
-def torsion_share(beam, settings, g: Geometry, cage: Cage, rows: pd.DataFrame, asl: float) -> np.ndarray:
+def torsion_share(
+    beam, settings, g: Geometry, cage: Cage, rows: pd.DataFrame, asl: float, links=None
+) -> np.ndarray:
     """Each result's own torsion steel over the largest one ``asl`` (mm²), at most 1."""
     if asl <= 0 or not len(rows):
         return np.zeros(len(rows))
-    own = _link_design(beam, settings, g, cage, rows, rows.iloc[:0], None).get("_asl")
+    own = _link_design(beam, settings, g, cage, rows, rows.iloc[:0], None, links).get("_asl")
     return np.ones(len(rows)) if own is None else np.minimum(own / asl, 1.0)
 
 
@@ -1035,18 +1122,19 @@ def link_design(
     shear: pd.DataFrame,
     trans: pd.DataFrame,
     trans_bars: dict | None,
+    own: DrawnBeamLinks | None = None,
 ) -> dict:
     """``_link_design``, with the beam's spare capacity: the links are designed for the shear and torsion
     divided by ``link_utilisation``, and the results given for the actions themselves."""
-    out = _spare_links(beam, settings, g, cage, shear, trans, trans_bars)
+    out = _spare_links(beam, settings, g, cage, shear, trans, trans_bars, own)
     out.pop("_asl", None)
     return out
 
 
-def _spare_links(beam, settings, g, cage, shear, trans, trans_bars) -> dict:
+def _spare_links(beam, settings, g, cage, shear, trans, trans_bars, own=None) -> dict:
     aim = beam.link_utilisation
-    if aim >= 1:
-        return _link_design(beam, settings, g, cage, shear, trans, trans_bars)
+    if aim >= 1 or own is not None:
+        return _link_design(beam, settings, g, cage, shear, trans, trans_bars, own)
     more = [
         f.assign(**{c: f[c] / aim for c in ("V", "T", "Vh") if c in f}) if len(f) else f
         for f in (shear, trans)
@@ -1092,8 +1180,10 @@ def _link_design(
     shear: pd.DataFrame,
     trans: pd.DataFrame,
     trans_bars: dict | None,
+    own: DrawnBeamLinks | None = None,
 ) -> dict:
-    """One link arrangement for the whole beam: shear with torsion, horizontal and transverse shear."""
+    """One link arrangement for the whole beam: shear with torsion, horizontal and transverse shear.
+    ``own``: a drawing's links, checked exactly as they are (``findings`` says which limits they break)."""
     pf = settings.partial_factors
     conc = concrete(beam.concrete)
     fck = conc.fck
@@ -1197,9 +1287,41 @@ def _link_design(
 
         choices = list(range(legs_min, legs_min + 8))
     step = settings.reinforcement.spacing_step
-    phi = beam.link_diameter
+    phi = beam.link_diameter if own is None else own.diameter
     a_leg = math.pi * phi * phi / 4
     best = None
+    findings = []
+
+    def mass(legs: int, s: float) -> float:  # kg per m of beam
+        per_set = 2 * (b + h - 4 * g.cover) + (legs - 2) * (h - 2 * g.cover)  # mm of bar
+        return per_set / s * a_leg / 1e6 * STEEL_DENSITY
+
+    if own is not None:
+        choices = []
+        legs, s = own.legs, float(own.spacing)
+        if pairs and legs > pairs:
+            pairs = None  # more legs than first-layer bars: evenly spaced across the width
+        gap = inner_w / (legs - 1) if not pairs else max(np.diff(spread(pairs, legs))) * pitch
+        kg = mass(legs, s)
+        best = {
+            "legs": legs,
+            "spacing_mm": own.spacing,
+            "kg": kg,
+            "kg_per_m": round(kg, 1),
+            "leg_gap_mm": gap,
+        }
+        name = f"Ø{phi:g}, {legs} legs @ {own.spacing:g}"
+        if s > s_max + 1e-6:
+            findings.append(dr.finding("Link spacing", name, s, s_max, "mm", "9.2.2(6), 9.2.3(3)"))
+        if gap > leg_gap_max + 1e-6:
+            findings.append(dr.finding("Gap between link legs", name, gap, leg_gap_max, "mm", "9.2.2(8)"))
+        rho_w = legs * a_leg / (b * s)
+        if rho_w < rho_w_min * (1 - 1e-6):
+            findings.append(
+                dr.finding(
+                    "Minimum link steel", name, 100 * rho_w, 100 * rho_w_min, "%", "9.2.2(5)", least=True
+                )
+            )
     for legs in choices:
         gap = leg_gap(legs)
         need_v = max(
@@ -1213,8 +1335,7 @@ def _link_design(
         s = math.floor(s / step + 1e-9) * step
         if s < MIN_LINK_SPACING:
             continue
-        per_set = 2 * (b + h - 4 * g.cover) + (legs - 2) * (h - 2 * g.cover)  # mm of bar
-        kg = per_set / s * a_leg / 1e6 * STEEL_DENSITY  # kg per m of beam
+        kg = mass(legs, s)
         if best is None or kg < best["kg"] - 1e-9:
             best = {"legs": legs, "spacing_mm": s, "kg": kg, "kg_per_m": round(kg, 1), "leg_gap_mm": gap}
     if best is None:
@@ -1263,6 +1384,9 @@ def _link_design(
         "_asl": asl_each,
         "notes": notes,
     }
+    if own is not None:
+        out["findings"] = findings
+        out["passed"] = out["passed"] and not findings
     if gi is not None:
         r = shear.iloc[gi]
         out["governing"] = {
@@ -1293,8 +1417,17 @@ def _link_design(
 # --- Transverse bars per metre --------------------------------------------------------------------
 
 
-def transverse_design(beam, settings, g: Geometry, cage: Cage, uls: pd.DataFrame, qp: pd.DataFrame) -> dict:
-    """Top and bottom transverse bars per metre from the transverse moments (per metre) at each node."""
+def transverse_design(
+    beam,
+    settings,
+    g: Geometry,
+    cage: Cage,
+    uls: pd.DataFrame,
+    qp: pd.DataFrame,
+    own: DrawnBeamZone | None = None,
+) -> dict:
+    """Top and bottom transverse bars per metre from the transverse moments (per metre) at each node.
+    ``own``: a drawing's bars, checked as they are; a face with none has the links' own leg."""
     r = settings.reinforcement
     conc = concrete(beam.concrete)
     fyk = REINFORCEMENT_GRADES[r.grade]
@@ -1316,15 +1449,20 @@ def transverse_design(beam, settings, g: Geometry, cage: Cage, uls: pd.DataFrame
     def pitch(phi):
         return phi + max(25.0, phi)
 
-    def d_of(phi, layers=1):
-        return h - (g.cover + g.link + long_phi + phi / 2) - (layers - 1) * pitch(phi) / 2
+    def first(o):
+        """Distance from the face to the first layer's bar centres."""
+        return o[4] if len(o) > 4 else g.cover + g.link + long_phi + o[1] / 2
+
+    def d_of(o):
+        return h - first(o) - (o[3] - 1) * pitch(o[1]) / 2
 
     def section(top, bot):
         bars = []
-        for (_, phi, s, layers), up in ((top, 1), (bot, -1)):
+        for o, up in ((top, 1), (bot, -1)):
+            _, phi, s, layers = o[:4]
             n = max(2, round(1000 / s))
             for k in range(layers):
-                v = up * (h / 2 - (g.cover + g.link + long_phi + phi / 2) - k * pitch(phi))
+                v = up * (h / 2 - first(o) - k * pitch(phi))
                 bars.append(
                     Bars(
                         np.linspace(-500 + s / 2, 500 - s / 2, n),
@@ -1336,8 +1474,24 @@ def transverse_design(beam, settings, g: Geometry, cage: Cage, uls: pd.DataFrame
             1000.0, h, Bars.join(*bars), cl, sl, strips=120, deduct=settings.partial_factors.deduct_bar_area
         )
 
-    as_min = as_min_beam(conc.fctm, fyk, 1000, d_of(16))
-    ti = bi = next(i for i, o in enumerate(options) if o[0] >= as_min and o[3] == 1)
+    as_min = as_min_beam(conc.fctm, fyk, 1000, h - (g.cover + g.link + long_phi + 8))
+    by_links = {}
+    if own is not None:
+        options = []
+        for face, m in (("top", own.across_top), ("bottom", own.across_bottom)):
+            by_links[face] = m is None
+            if m is None:
+                q = own.links
+                options.append(
+                    (1000 * math.pi * q.diameter**2 / 4 / q.spacing, q.diameter, q.spacing, 1)
+                    + (g.cover + q.diameter / 2,)
+                )
+            else:
+                area = m.layers * 1000 * math.pi * m.diameter**2 / 4 / m.spacing
+                options.append((area, m.diameter, m.spacing, m.layers))
+        ti, bi = 0, 1
+    else:
+        ti = bi = next(i for i, o in enumerate(options) if o[0] >= as_min and o[3] == 1)
     limits = {"top": beam.crack_width_limit, "bottom": beam.crack_width_limit_bottom}
     status = "ok"
     for _ in range(200):
@@ -1352,7 +1506,7 @@ def transverse_design(beam, settings, g: Geometry, cage: Cage, uls: pd.DataFrame
             for face in faces:
                 o = options[bi] if face == "bottom" else options[ti]
                 sig = float(-res["stress"][np.sign(sec.bars.v) == (-1 if face == "bottom" else 1)].min())
-                rows = [(h - d_of(o[1]) + k * pitch(o[1]), o[0] / o[3]) for k in range(o[3])]
+                rows = [(first(o) + k * pitch(o[1]), o[0] / o[3]) for k in range(o[3])]
                 d, area = layers_in_reach(h, res["x"], rows)
                 c = crack_width(
                     sig,
@@ -1362,7 +1516,7 @@ def transverse_design(beam, settings, g: Geometry, cage: Cage, uls: pd.DataFrame
                     b=1000,
                     area=area,
                     phi=o[1],
-                    cover=g.cover + g.link + long_phi,
+                    cover=first(o) - o[1] / 2,
                     spacing=o[2],
                     fctm=conc.fctm,
                     ecm=conc.ecm,
@@ -1383,7 +1537,7 @@ def transverse_design(beam, settings, g: Geometry, cage: Cage, uls: pd.DataFrame
                 if face in worst and worst[face]["wk"] > limits[face] + 1e-9:
                     fail = face
                     break
-        if fail is None:
+        if fail is None or own is not None:
             break
         if fail == "top":
             if ti + 1 >= len(options):
@@ -1399,7 +1553,7 @@ def transverse_design(beam, settings, g: Geometry, cage: Cage, uls: pd.DataFrame
     j = int(np.argmax(u)) if len(u) else None
 
     def lab(o):
-        text = f"Ø{o[1]} @ {o[2]:g}" + (f" in {o[3]} layers" if o[3] > 1 else "")
+        text = f"Ø{o[1]:g} @ {o[2]:g}" + (f" in {o[3]} layers" if o[3] > 1 else "")
         return {"phi": o[1], "spacing_mm": o[2], "layers": o[3], "as_mm2_per_m": round(o[0]), "label": text}
 
     cracks = {f: {**w, "limit": limits[f], "passed": w["wk"] <= limits[f] + 1e-9} for f, w in worst.items()}
@@ -1409,10 +1563,32 @@ def transverse_design(beam, settings, g: Geometry, cage: Cage, uls: pd.DataFrame
         "utilisation": round(u_max, 3) if math.isfinite(u_max) else None,
         "cracks": cracks,
         "passed": status == "ok" and u_max <= 1 + 1e-6 and all(c["passed"] for c in cracks.values()),
-        "d_mm": round(min(d_of(options[ti][1], options[ti][3]), d_of(options[bi][1], options[bi][3]))),
+        "d_mm": round(min(d_of(options[ti]), d_of(options[bi]))),
         "as_min_face": min(options[ti][0], options[bi][0]),
         "kg_per_m": round((options[ti][0] + options[bi][0]) / 1e6 * (g.b / 1000) * STEEL_DENSITY, 1),
     }
+    if own is not None:
+        # The links' legs are already in the links' weight.
+        placed = sum(options[i][0] for i, f in ((ti, "top"), (bi, "bottom")) if not by_links[f])
+        out["kg_per_m"] = round(placed / 1e6 * (g.b / 1000) * STEEL_DENSITY, 1)
+        out["by_links"] = [f for f, yes in by_links.items() if yes]
+        out["findings"] = []
+        for f in ("top", "bottom"):
+            o = options[ti if f == "top" else bi]
+            if o[0] < as_min * (1 - 1e-6):
+                what = "the links' own leg" if by_links[f] else out[f]["label"]
+                out["findings"].append(
+                    dr.finding(
+                        f"Minimum transverse steel, {f}",
+                        what,
+                        o[0],
+                        as_min,
+                        "mm²/m",
+                        "9.2.1.1",
+                        least=True,
+                    )
+                )
+        out["passed"] = out["passed"] and not out["findings"]
     if j is not None:
         q = uls.iloc[j]
         out["governing"] = {
@@ -1441,8 +1617,12 @@ def design_beam(
     joint_lengths: list[float] | None = None,
     ledge: dict[str, Any] | None = None,
     standard: bool = False,
+    drawn: DrawnBeamZone | None = None,
+    window: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
-    """Choose the beam's longitudinal bars, or check the ones the user set (``user_cage``).
+    """Choose the beam's longitudinal bars, or check the ones the user set (``user_cage``), or check
+    every bar and link of a drawing (``drawn``) over the stations it covers (``window``, m; see
+    ``drawn_beams``).
     ``joint_lengths``: the lengths of the berth's segments between expansion joints the beam runs
     through; the restraint crack width is also given for each of them. ``ledge``: the approach
     slab's ledge on a rear beam, whose load and torque are added (``approach``). ``standard``: the
@@ -1455,7 +1635,10 @@ def design_beam(
     fyk = REINFORCEMENT_GRADES[settings.reinforcement.grade]
     b = beam.width if beam.width is not None else round(lay.width * 1000)
     dg = settings.piles.aggregate_size
-    g = Geometry(float(b), beam.depth, beam.cover, beam.link_diameter, dg)
+    if drawn is not None:
+        user_cage = None
+    link_phi = beam.link_diameter if drawn is None else drawn.links.diameter
+    g = Geometry(float(b), beam.depth, beam.cover, link_phi, dg)
     cl, sl = _laws(beam, settings)
     e_eff = conc.ecm / (1 + settings.cracking.creep_coefficient)
     supports = find_supports(lay, geometry, elements)
@@ -1568,16 +1751,32 @@ def design_beam(
         return {**base, "utilisation": None, "passed": False}
 
     s_all = uls["s"].to_numpy(float)
-    mom = uls[moment_stations(s_all, cut)]
+
+    def within(f: pd.DataFrame) -> np.ndarray:
+        if window is None or f.empty:
+            return np.ones(len(f), bool)
+        s = f["s"].to_numpy(float)
+        return (s >= window[0] - 1e-6) & (s <= window[1] + 1e-6)
+
+    mom = uls[moment_stations(s_all, cut) & within(uls)]
+    if mom.empty:
+        notes.append("No ULS results over this length.")
+        return {**base, "utilisation": None, "passed": False}
     d_est = (g.h - g.inner(25)) / 1000
     dv = d_est * (2 if settings.shear_check_distance == "2d" else 1)
     mask, fallback = shear_stations(s_all, cut, dv)
-    shr = uls[mask]
+    shr = uls[mask & within(uls)]
     if fallback:
         notes.append(
             "Supports are closer than 2 × (radius + d): shear is checked at the station midway between them."
         )
-    qp_m = qp[moment_stations(qp["s"].to_numpy(float), cut)] if len(qp) else qp
+    qp_m = qp[moment_stations(qp["s"].to_numpy(float), cut) & within(qp)] if len(qp) else qp
+    # Which face is in tension along the whole beam, whatever length of it is checked here.
+    everywhere = [uls[moment_stations(s_all, cut)]]
+    everywhere.append(qp[moment_stations(qp["s"].to_numpy(float), cut)] if len(qp) else qp)
+    if window is not None:
+        t_uls = t_uls[within(t_uls)]
+        t_qp = t_qp[within(t_qp)] if len(t_qp) else t_qp
     qp_all = qp_m
     qp_m = crack_candidates(qp_m, 0.9 * d_est) if len(qp_m) else qp_m
 
@@ -1721,10 +1920,13 @@ def design_beam(
             cracks = crack_check(full, g, cage, qp_all, e_eff, conc)
         return cage, sec, u, cracks, restr, status
 
-    def fixed_cage(asl: float):
-        """The user's bars, checked as they are."""
+    def own_cage() -> Cage:
+        """The user's or the drawing's bars."""
+        if drawn is not None:
+            side = Face(drawn.side.count, drawn.side.diameter)
+            return Cage(DrawnFace.of(drawn.top), DrawnFace.of(drawn.bottom), side)
         uc = user_cage
-        cage = Cage(
+        return Cage(
             Face(uc.top.count, uc.top.diameter, uc.top.layers, extra_layers(uc.top.extra, uc.top.count)),
             Face(
                 uc.bottom.count,
@@ -1734,12 +1936,17 @@ def design_beam(
             ),
             Face(uc.side.count, uc.side.diameter),
         )
+
+    def fixed_cage(asl: float):
+        """The user's bars, checked as they are."""
+        cage = own_cage()
         u, sec = bend(cage, asl)
         cracks = crack_check(section(cage), g, cage, qp_all, e_eff, conc)
         restr = restraint_check(beam, settings, g, cage, conc)
         return cage, sec, u, cracks, restr, "ok"
 
-    design_cage = grow_cage if user_cage is None else lambda asl, use_truss=True: fixed_cage(asl)
+    given = user_cage is not None or drawn is not None
+    design_cage = grow_cage if not given else lambda asl, use_truss=True: fixed_cage(asl)
 
     def bend(cage: Cage, asl: float) -> tuple[np.ndarray, RectSection]:
         """Every result's utilisation, each with its own torsion's steel out of the bars, and the section
@@ -1818,7 +2025,7 @@ def design_beam(
     mv = mom["Mv"].to_numpy(float)
     mh = mom["Mh"].to_numpy(float)
     # The utilisation to stay within, below 1.0 for spare capacity; the user's bars are checked as they are.
-    aim = beam.target_utilisation if user_cage is None else 1.0
+    aim = beam.target_utilisation if not given else 1.0
     t_share = np.zeros(len(mom))  # each result's own part of the largest torsion steel: none yet
     cage, sec, u, cracks, restr, status = design_cage(0.0)
 
@@ -1831,12 +2038,12 @@ def design_beam(
     if standard:
         t_qp_keep = transverse_crack_candidates(t_qp_keep, g.h * 0.8 / 1000)
     t_shear = t_uls[transverse_nodes(t_uls, supports, dv)]
-    trans = transverse_design(beam, settings, g, cage, t_uls[t_keep], t_qp_keep)
-    asl = float(
-        link_design(beam, settings, g, cage, shr, t_shear, trans).get("torsion_long_steel_mm2") or 0.0
-    )
+    own_links = drawn.links if drawn is not None else None
+    trans = transverse_design(beam, settings, g, cage, t_uls[t_keep], t_qp_keep, drawn)
+    links = link_design(beam, settings, g, cage, shr, t_shear, trans, own_links)
+    asl = float(links.get("torsion_long_steel_mm2") or 0.0)
     if asl > 0:
-        t_share = torsion_share(beam, settings, g, cage, mom, asl)
+        t_share = torsion_share(beam, settings, g, cage, mom, asl, own_links)
         cage, sec, u, cracks, restr, status = design_cage(asl)
     if aim < 1 and status != "ok":
         notes.append(
@@ -1851,7 +2058,7 @@ def design_beam(
             "restraint and truss tie)."
         )
     # The same cage from the Plaxis actions alone, to show what the truss adds.
-    plaxis_cage = grow_cage(asl, use_truss=False)[0] if beam.truss is not None else cage
+    plaxis_cage = grow_cage(asl, use_truss=False)[0] if beam.truss is not None and drawn is None else cage
     if user_cage is not None:
         notes.append(f"Bars set by you: {cage.label}. Triton checks them; it does not choose them.")
         if cage.top.count != cage.bottom.count:
@@ -1942,8 +2149,8 @@ def design_beam(
             )
 
     # Transverse bars and links, on the final cage.
-    trans = transverse_design(beam, settings, g, cage, t_uls[t_keep], t_qp_keep)
-    links = link_design(beam, settings, g, cage, shr, t_shear, trans)
+    trans = transverse_design(beam, settings, g, cage, t_uls[t_keep], t_qp_keep, drawn)
+    links = link_design(beam, settings, g, cage, shr, t_shear, trans, own_links)
     if asl > 0:
         sh_t = torsion_shares(g, cage, asl)
         bending["torsion_steel"] = {
@@ -1951,6 +2158,23 @@ def design_beam(
             "at_governing_mm2": round(asl * t_share[j]),
             **{f"{k}_mm2": round(v) for k, v in sh_t.items()},
         }
+        if drawn is not None:
+            # How the same bars do with none of them given to torsion: which of the two fails them.
+            whole = section(cage)
+            u0 = whole.utilisation(n, mv, mh)
+            w = int(np.argmax(u0))
+            at0 = [whole.m_rd(a, np.array([1 if m_[w] >= 0 else -1]), n[w : w + 1])[0]
+                   for a, m_ in (("v", mv), ("h", mh))]  # fmt: skip
+            bending["without_torsion"] = {
+                "utilisation": round(float(u0[w]), 3) if math.isfinite(u0[w]) else None,
+                "s": round(float(mom["s"].iloc[w]), 2),
+                "combination": str(mom["combination"].iloc[w]),
+                "N_kN": round(float(n[w]), 1),
+                "Mv_kNm": round(float(mv[w]), 1),
+                "Mh_kNm": round(float(mh[w]), 1),
+                "MRd_v_kNm": round(float(at0[0]), 1),
+                "MRd_h_kNm": round(float(at0[1]), 1),
+            }
         notes.append(
             f"Torsion needs up to {asl:.0f} mm² of longitudinal steel (6.3.2(3)), by perimeter share "
             f"{sh_t['top']:.0f} mm² of the top and of the bottom bars"
@@ -2090,7 +2314,7 @@ def design_beam(
     ]
     return {
         **base,
-        "user_set": user_cage is not None,
+        "user_set": given,
         "faces": faces,
         "cage": {
             **cage.to_dict(g.b, g.h),
@@ -2114,7 +2338,7 @@ def design_beam(
         "truss": truss,
         "steel": steel,
         "bands": bands,
-        "tension": beam_tension([mom, qp_all], lay.start, BAND, lambda i: _band_at(lay, i), g.b, g.h),
+        "tension": beam_tension(everywhere, lay.start, BAND, lambda i: _band_at(lay, i), g.b, g.h),
         "crack_bands": beam_crack_bands(crack_sec, g, cage, qp_all, e_eff, conc, limits, lay),
         "profile": _profile(mom, u),
         "actions": envelope(mom, "s", 0.25, {k: k for k in ("N", "Mv", "Mh", "V", "Vh", "T")}),
@@ -2206,7 +2430,7 @@ def beam_bands(lay: Layout, frame: pd.DataFrame) -> list[list[float]]:
     k = np.floor((frame["s"].to_numpy(float) - lay.start) / BAND).astype(int)
     out = []
     for i, u in frame.assign(k=k).groupby("k")["u"].max().items():
-        out.append([*_band_at(lay, int(i)), round(float(u), 3)])
+        out.append([*_band_at(lay, int(i)), round(min(float(u), 99.0), 3)])  # no capacity left: 99
     return out
 
 

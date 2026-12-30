@@ -871,3 +871,46 @@ input[type="range"] { accent-color: var(--field-focus); }
 select:not([multiple]) { appearance: none; -webkit-appearance: none; padding-right: 28px !important;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 0l5 6 5-6z' fill='%235b6b79'/%3E%3C/svg%3E") !important;
   background-repeat: no-repeat !important; background-position: right 10px center !important; }
+
+/* Checking a drawing's bars as they are (drawn.js) */
+.drawn-box { margin: 10px 0 14px; }
+.drawn-switch { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.drawn-switch button { flex: 1 1 220px; max-width: 360px; text-align: left; background: var(--panel); color: inherit; border: 2px solid var(--line); border-radius: 10px; padding: 8px 12px; }
+.drawn-switch button span { display: block; font-size: 12px; font-weight: 400; opacity: .75; }
+.drawn-switch button.on { border-color: var(--accent); background: var(--accent-bg); }
+.drawn-verdict { border-radius: 8px; padding: 8px 12px; margin-bottom: 8px; border: 1px solid var(--ok); background: var(--ok-bg); }
+.drawn-verdict.bad { border-color: var(--err); background: var(--err-bg); }
+.findings td { vertical-align: top; }
+.findings .by { white-space: nowrap; }
+.by-bar { display: inline-block; width: 70px; height: 8px; border-radius: 4px; background: var(--err-bg); margin-right: 6px; overflow: hidden; vertical-align: middle; }
+.by-bar i { display: block; height: 100%; background: var(--err); }
+.by-bar.full { background: var(--err); }
+.drawn-form { border: 1px solid var(--line); border-radius: 10px; padding: 12px; margin-top: 10px; }
+.drawn-pages { display: flex; gap: 6px; flex-wrap: wrap; margin: 10px 0; }
+.drawn-pages [data-page] { background: none; color: inherit; border: 1px solid var(--line); border-radius: 999px; padding: 4px 14px; }
+.drawn-pages [data-page].on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.drawn-page { display: grid; grid-template-columns: minmax(260px, 420px) minmax(0, 1fr); gap: 16px; align-items: start; }
+@media (max-width: 900px) { .drawn-page { grid-template-columns: minmax(0, 1fr); } }
+.drawn-sketch svg { width: 100%; height: auto; }
+.drawn-sketch text { fill: currentColor; }
+.drawn-sketch .sk-conc { fill: #8a97a8; fill-opacity: .16; stroke: #8a97a8; }
+.drawn-sketch .sk-pile { fill: #8a97a8; fill-opacity: .5; }
+.drawn-sketch .sk-tie { fill: none; stroke: #2f9e62; }
+.drawn-sketch .sk-link { stroke: #2f9e62; stroke-width: .7; opacity: .55; }
+.drawn-sketch .sk-links { fill: #2f9e62; fill-opacity: .08; }
+.drawn-sketch .sk-links.on { fill-opacity: .25; stroke: #2f9e62; }
+.drawn-page.wide { grid-template-columns: minmax(0, 1fr); }
+/* narrower boxes: the deck's lines are long */
+.drawn-page.wide .drawn-table td input[data-num] { width: 58px; }
+.drawn-page.wide .drawn-sketch { max-width: 820px; }
+.drawn-two { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 0 14px; }
+.drawn-form .drawn-table th, .drawn-form .drawn-table td { padding: 5px 6px; }
+.drawn-table th { white-space: normal; vertical-align: bottom; }
+.drawn-table td input { width: 66px; min-width: 0; padding: 4px 6px; } .drawn-table td input:not([data-num]) { width: 96px; }
+.drawn-table td select { width: auto; min-width: 0; padding: 5px 22px 5px 6px; }
+.drawn-sketch .sk-tag { paint-order: stroke; stroke: var(--panel); stroke-width: 2.5px; }
+.drawn-table th span { font-weight: 400; opacity: .7; }
+.drawn-form h4 { margin: 10px 0 2px; }
+.drawn-go { margin-top: 12px; gap: 10px; flex-wrap: wrap; }
+/* While a drawing is checked, Triton's own ways of changing bars and its reasons are not shown twice. */
+.as-drawn .cage-set, .as-drawn .fail-why, .as-drawn button[data-bars], .as-drawn .mesh-choice { display: none; }
