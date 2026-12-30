@@ -164,6 +164,8 @@ def fingerprint(project: Project, section: Section, workbook: dict[str, Any] | N
             own["construction_joint_rules"] = project.design.construction_joints.model_dump(mode="json")
         if own.get("vertical_axis") == "1":
             own.pop("vertical_axis")  # the default: walls designed before it keep their hash
+        if own.get("along_wall") == "shown":
+            own.pop("along_wall")  # the default: walls designed before it keep their hash
         if own.get("tube_forces") == "largest_together":
             own.pop("tube_forces")  # the default: combi walls designed before it keep their hash
         if own.get("punching_fix") == "bars":

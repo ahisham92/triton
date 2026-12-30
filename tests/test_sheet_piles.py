@@ -291,3 +291,14 @@ def test_shear_from_the_moment_slope():
     s = design_spw("SPW", SheetPileInput(buckling_length=12.0, shear="slope"), 355.0, sheets)
     assert q["designed"]["governing"]["V"] >= 900
     assert s["designed"]["governing"]["V"] < 30 and s["uf"] < q["uf"]
+
+
+def test_bending_along_the_wall_shown_or_counted():
+    sheets = {c: SheetData(sh.name, None, sh.frame.assign(M_22=30.0)) for c, sh in _sheets(n=0.0).items()}
+    shown = design_spw("SPW", SheetPileInput(), 355.0, sheets, uf_summary=False)
+    a = shown["along"]
+    # AZ 14-770 at 9.5 mm less the zone's loss: t² fy / 4 per metre of height
+    assert a["MRd"] == pytest.approx(a["t"] ** 2 * 355 / 4 / 1000, abs=0.1) and a["uf"] > 1
+    assert shown["uf"] < a["uf"] and any("along its length" in n for n in shown["notes"])
+    counted = design_spw("SPW", SheetPileInput(along_wall="counted"), 355.0, sheets, uf_summary=False)
+    assert counted["uf"] == a["uf"] and counted["governed_by_along"]

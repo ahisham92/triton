@@ -117,7 +117,33 @@ def test_plate_local_axes_from_the_shears():
 def test_wall_vertical_force_from_depth():
     found, _ = infer_axes(elements(SPW=wall()))
     (w,) = found
-    assert w["clear"] and w["local"]["1"] == "Z" and "N1 builds up steadily with depth" in w["text"]
+    assert w["clear"] and w["local"]["1"] == "Z" and "N1 stays in compression and builds up" in w["text"]
+
+
+def corner_wall():
+    """A wall at a corner (Tincan Corner): vertical N1 builds up in compression with depth, while the
+    horizontal N2 swings from tension at the top to a larger compression below; M11 spans vertically and
+    dies out at the toe, M22 does not."""
+    f = wall()
+    z = f["Z"]
+    depth = (2.5 - z) / 21.5  # 0 at the top, 1 at the toe
+    rng = np.random.default_rng(2)
+    return f.assign(
+        N_1=-50 - 500 * depth,
+        N_2=340 - 1400 * depth,
+        M_11=100 * np.sin(np.pi * depth) + rng.normal(0, 5, len(f)),
+        M_22=40 + 60 * depth + rng.normal(0, 5, len(f)),
+    )
+
+
+def test_corner_wall_vertical_force_stays_in_compression():
+    found, _ = infer_axes(elements(SPW=corner_wall()))
+    (w,) = found
+    assert w["clear"] and w["local"]["1"] == "Z", w["text"]
+    assert "N2 goes from" in w["text"] and "M11 dies out at the free toe" in w["text"]
+    swapped = corner_wall().rename(columns={"N_1": "N_2", "N_2": "N_1", "M_11": "M_22", "M_22": "M_11"})
+    (w,) = infer_axes(elements(SPW=swapped))[0]
+    assert w["clear"] and w["local"]["2"] == "Z", w["text"]
 
 
 def test_elements_of_one_type_that_disagree():

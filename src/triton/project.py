@@ -1043,6 +1043,16 @@ class SheetPileInput(_Model):
         "sheet pile's bending, axial force and shear. 2: M_22, N_2 and Q_23 are. The upload check reads the "
         "axes from the results (Workbook tab); check them in the Plaxis model when unsure.",
     )
+    along_wall: Literal["shown", "counted"] = Field(
+        "shown",
+        title="Bending along the wall (M_22)",
+        description="A sheet pile wall has no section depth for bending along its length: what resists it is "
+        "the bending of its own flange and web plates, t² fy / 4 per metre of height. Shown: the "
+        "utilisation is shown beside the result but does not change it (EN 1993-5 checks the vertical "
+        "bending only). Counted: it counts in the wall's utilisation. A large M_22 in Plaxis usually means "
+        "the plate was given the same stiffness both ways; sheet pile plates are normally given a far "
+        "smaller EI and EA along the wall.",
+    )
     ignore: list[SheetPileIgnore] = Field(
         default_factory=list,
         title="Ignore N or Q",

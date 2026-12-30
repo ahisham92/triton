@@ -289,7 +289,7 @@ export const ELEMENT_PAGES = {
   sheet_pile_wall: [
     { title: "Section and steel", keys: ["section_name", "steel", "class_from", "use_wel_only", "flange_width", "web_angle", "welded_interlocks"], intro: "The sheet pile section and how its class is found.", art: spwArt },
     { title: "Levels and buckling", keys: ["top_level", "firm_soil_level", "buckling_length", "eccentricity", "differential_head", "gamma_m0", "gamma_m1"], intro: "Where the wall is checked from, and its buckling length." },
-    { title: "Corrosion and actions", keys: ["corrosion_zones", "vertical_axis", "shear", "ignore"], intro: "Steel lost in each zone, and which Plaxis actions are used." },
+    { title: "Corrosion and actions", keys: ["corrosion_zones", "vertical_axis", "shear", "along_wall", "ignore"], intro: "Steel lost in each zone, and which Plaxis actions are used." },
   ],
 };
 
