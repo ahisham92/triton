@@ -379,12 +379,30 @@ def joints_for_drawing(d: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def _frame(d: dict[str, Any]) -> dict[str, Any]:
+    """A corner berth's part (``frame``): what turns the plan's X, Y (m) into the part's own, in which its
+    box, start and end, centre and bars are given: ``rotation_deg`` anticlockwise about ``pivot_m``. None
+    for a straight berth, so its files stay as they were."""
+    part = d.get("part")
+    if (d.get("parts") or 1) < 2 or not isinstance(part, dict):
+        return {}
+    return {
+        "frame": {
+            "part": part.get("name"),
+            "rotation_deg": part.get("rotation_deg") or 0.0,
+            "pivot_m": part.get("pivot") or [0.0, 0.0],
+            "run_m": [part.get("start"), part.get("end")],  # its stretch of the alignment, in the plan
+        }
+    }
+
+
 def _beam(b: dict[str, Any]) -> dict[str, Any]:
     cage = b["cage"]
     link = (b.get("shear") or {}).get("link") or {}
     trans = b.get("transverse") or {}
     return {
         "element": b["element"],
+        **_frame(b),
         "kind": b.get("kind"),
         "along": b.get("along"),
         "start_m": b.get("start_m"),
@@ -488,6 +506,7 @@ def _slab(d: dict[str, Any]) -> dict[str, Any]:
         )
     return {
         "element": d["element"],
+        **_frame(d),
         "thickness_mm": d.get("thickness_mm"),
         "level_m": d.get("level_m"),
         "box_m": d.get("box"),

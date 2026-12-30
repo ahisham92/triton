@@ -57,6 +57,174 @@ def plan_pt(x: float, y: float) -> tuple[float, float]:
     return (y, -x)
 
 
+# --- corner berths: each part in its own axes ------------------------------------------------------------
+# A corner berth's slabs and beams come part by part, each in its part's own axes (``frame``: the plan's
+# X, Y turned ``rotation_deg`` anticlockwise about ``pivot_m``, as alignment.rotate_points turns them),
+# while the piles stand at their places in the plan. So a part's drawings take the piles turned into its
+# axes, and the layout plan turns each part's outlines back into the plan's.
+
+
+def turn(frame: dict[str, Any] | None, x: float, y: float, back: bool = False) -> tuple[float, float]:
+    """A plan point (m) in a part's own axes (``back``: from them into the plan's); as it is without one."""
+    if not frame:
+        return x, y
+    a = math.radians(-frame["rotation_deg"] if back else frame["rotation_deg"])
+    c, s = math.cos(a), math.sin(a)
+    px, py = frame["pivot_m"]
+    dx, dy = x - px, y - py
+    return px + c * dx - s * dy, py + s * dx + c * dy
+
+
+def turn_mm(frame: dict[str, Any] | None, x: float, y: float, back: bool = False) -> tuple[float, float]:
+    """``turn`` in mm."""
+    if not frame:
+        return x, y
+    a, b = turn(frame, x / 1000, y / 1000, back)
+    return a * 1000, b * 1000
+
+
+def _part_name(d: dict[str, Any]) -> str | None:
+    return (d.get("frame") or {}).get("part")
+
+
+def piles_in(piles: list[dict[str, Any]], frame: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """The piles at their places in a part's own axes (the same list without one)."""
+    if not frame:
+        return piles
+    out = []
+    for p in piles:
+        moved = []
+        for q in p.get("positions") or []:
+            x, y = turn(frame, q["x"], q["y"])
+            moved.append({**q, "x": round(x, 4), "y": round(y, 4)})
+        out.append({**p, "positions": moved})
+    return out
+
+
+def _frame_words(frame: dict[str, Any]) -> str:
+    px, py = frame["pivot_m"]
+    return (
+        f"Drawn in {frame.get('part') or 'the part'}'s own axes, as designed: the model's X, Y turned"
+        f" {frame['rotation_deg']:+.1f}° about X {px:.3f}, Y {py:.3f} (m); the piles are set out on the pile"
+        " layout plan"
+    )
+
+
+def _hosts(
+    data: dict[str, Any],
+) -> list[tuple[tuple[float, float, float, float], dict[str, Any] | None, int]]:
+    """Each deck and beam's outline in its own axes (x0, x1, y0, y1 mm), its part (``frame``) and the part's
+    place along the berth (0 for a straight one)."""
+    out = []
+    for b in data.get("beams") or []:
+        if b.get("along") not in ("X", "Y") or b.get("start_m") is None or b.get("end_m") is None:
+            continue
+        c, w = (b.get("centre_m") or 0.0) * 1000, b.get("width_mm") or 0.0
+        s0, s1 = sorted((b["start_m"] * 1000, b["end_m"] * 1000))
+        bb = (c - w / 2, c + w / 2, s0, s1) if b["along"] == "Y" else (s0, s1, c - w / 2, c + w / 2)
+        out.append((bb, b.get("frame"), _part_order(b)))
+    for d in data.get("slabs") or []:
+        bx = d.get("box_m") or {}
+        if not bx.get("X") or not bx.get("Y"):
+            continue
+        (x0, x1), (y0, y1) = bx["X"], bx["Y"]
+        out.append(((x0 * 1000, x1 * 1000, y0 * 1000, y1 * 1000), d.get("frame"), _part_order(d)))
+    return out
+
+
+def _part_order(d: dict[str, Any]) -> int:
+    n = re.findall(r"\d+", _part_name(d) or "")
+    return int(n[-1]) if n else 0
+
+
+def _inside(
+    host: tuple[tuple[float, float, float, float], dict[str, Any] | None, int], x: float, y: float
+) -> bool:
+    """Whether a pile at x, y (plan, m) stands under a deck or beam's box (1 mm either way)."""
+    bb, fr, _ = host
+    xf, yf = turn_mm(fr, x * 1000, y * 1000)
+    return bb[0] - 1.0 <= xf <= bb[1] + 1.0 and bb[2] - 1.0 <= yf <= bb[3] + 1.0
+
+
+def _host_of(
+    hosts: list[tuple[tuple[float, float, float, float], dict[str, Any] | None, int]], x: float, y: float
+) -> tuple[int, float] | None:
+    """The deck or beam a pile at x, y (plan, m) stands under, or else the nearest (its place in
+    ``hosts``) and how far outside it the pile is (mm, 0 under it). On a corner berth a pile under two
+    parts' boxes (they run past the corner) is the part's on whose side of the corner it stands."""
+    planes = corner_planes({o: fr for _, fr, o in hosts if fr})
+    best = None
+    for k, (bb, fr, order) in enumerate(hosts):
+        xf, yf = turn_mm(fr, x * 1000, y * 1000)
+        gap = max(bb[0] - xf, xf - bb[1], bb[2] - yf, yf - bb[3], 0.0)
+        wrong = any(_side((x * 1000, y * 1000), pl) < -1.0 for pl in planes.get(order, []))
+        if best is None or (wrong, gap) < (best[2], best[1] - 1e-6):
+            best = (k, gap, wrong)
+    return None if best is None else (best[0], best[1])
+
+
+Plane = tuple[tuple[float, float], tuple[float, float], float]  # point (mm), normal, keep the side: +1/-1
+
+
+def corner_planes(frames: dict[int, dict[str, Any]]) -> dict[int, list[Plane]]:
+    """Where each part of a corner berth stops, by its place along the berth: the line halving the turn at
+    each of its corners (through the corner, square to the sum of the two parts' directions), with the
+    side it keeps. Empty for a straight berth."""
+    order = sorted(k for k in frames if frames[k])
+    out: dict[int, list[Plane]] = {k: [] for k in order}
+    for a, b in zip(order[:-1], order[1:], strict=True):
+        fa, fb = frames[a], frames[b]
+        run = fa.get("run_m") or [None, None]
+        c = run[1] if run[1] is not None else fb["pivot_m"]
+        da = (math.sin(math.radians(fa["rotation_deg"])), math.cos(math.radians(fa["rotation_deg"])))
+        db = (math.sin(math.radians(fb["rotation_deg"])), math.cos(math.radians(fb["rotation_deg"])))
+        n = (da[0] + db[0], da[1] + db[1])
+        if math.hypot(*n) < 1e-9:
+            continue
+        at = (c[0] * 1000, c[1] * 1000)
+        out[a].append((at, n, -1.0))
+        out[b].append((at, n, 1.0))
+    return out
+
+
+def _side(p: tuple[float, float], plane: Plane) -> float:
+    (cx, cy), (nx, ny), keep = plane
+    return keep * ((p[0] - cx) * nx + (p[1] - cy) * ny)
+
+
+def clip_segment(
+    a: tuple[float, float], b: tuple[float, float], planes: list[Plane]
+) -> tuple[tuple[float, float], tuple[float, float]] | None:
+    """The part of a-b (plan mm) on the kept side of every plane, or None."""
+    for pl in planes:
+        sa, sb = _side(a, pl), _side(b, pl)
+        if sa < 0 and sb < 0:
+            return None
+        if sa < 0 or sb < 0:
+            t = sa / (sa - sb)
+            m = (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
+            a, b = (m, b) if sa < 0 else (a, m)
+    return a, b
+
+
+def clip_polygon(pts: list[tuple[float, float]], planes: list[Plane]) -> list[tuple[float, float]]:
+    """A polygon (plan mm) cut to the kept side of every plane."""
+    for pl in planes:
+        out: list[tuple[float, float]] = []
+        for i, a in enumerate(pts):
+            b = pts[(i + 1) % len(pts)]
+            sa, sb = _side(a, pl), _side(b, pl)
+            if sa >= 0:
+                out.append(a)
+            if (sa >= 0) != (sb >= 0):
+                t = sa / (sa - sb)
+                out.append((a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])))
+        pts = out
+        if not pts:
+            break
+    return pts
+
+
 def _f(v: float | None, n: int = 2) -> str:
     return "" if v is None else f"{v:+.{n}f}"
 
@@ -1669,19 +1837,55 @@ def _pile_prefixes(piles: list[dict[str, Any]]) -> dict[tuple[str, str], str]:
     return out
 
 
-def _pile_marks(piles: list[dict[str, Any]]) -> dict[tuple[str, str, int], str]:
-    """Each pile's mark ("P1-01", "KP-03"), numbered along the berth (Y, then seaward first), by its
-    element, part and place in its ``positions``."""
+def _pile_marks(
+    piles: list[dict[str, Any]], hosts: list[tuple[Any, dict[str, Any] | None, int]] | None = None
+) -> dict[tuple[str, str, int], str]:
+    """Each pile's mark ("P1-01", "KP-03"), numbered along the berth (Y, then seaward first; on a corner
+    berth part by part, each in its own axes), by its element, part and place in its ``positions``. The
+    marks ``with_marks`` gave the piles, where they have them, so every drawing names a pile alike."""
     pre = _pile_prefixes(piles)
     out = {}
     for p in piles:
         pos = p.get("positions") or []
         key = (p["element"], p.get("part", "pile"))
-        order = sorted(range(len(pos)), key=lambda i: (round(pos[i]["y"], 3), -pos[i]["x"]))
+        if pos and all(q.get("mark") for q in pos):
+            out.update({(*key, i): q["mark"] for i, q in enumerate(pos)})
+            continue
+
+        def along(q: dict[str, Any]) -> tuple[int, float, float]:
+            got = _host_of(hosts, q["x"], q["y"]) if hosts else None
+            if got is None:
+                return (0, round(q["y"], 3), -q["x"])
+            _, fr, order = hosts[got[0]]
+            xf, yf = turn(fr, q["x"], q["y"])
+            return (order, round(yf, 3), -xf)
+
+        order = sorted(range(len(pos)), key=lambda i: along(pos[i]))
         digits = max(2, len(str(len(pos))))
         for k, i in enumerate(order):
             out[(*key, i)] = f"{pre[key]}-{k + 1:0{digits}d}"
     return out
+
+
+def with_marks(data: dict[str, Any]) -> dict[str, Any]:
+    """The bar file with each pile position's mark on it (``mark``), so a corner part's drawings, which
+    take the piles turned into its axes, name them as the layout plan does."""
+    piles = [p for p in data.get("piles") or [] if p.get("positions")]
+    hosts = (
+        _hosts(data)
+        if any(d.get("frame") for d in (data.get("beams") or []) + (data.get("slabs") or []))
+        else None
+    )
+    marks = _pile_marks(piles, hosts)
+    out = []
+    for p in data.get("piles") or []:
+        key = (p["element"], p.get("part", "pile"))
+        pos = [
+            {**q, "mark": marks[(*key, i)]} if (*key, i) in marks else q
+            for i, q in enumerate(p.get("positions") or [])
+        ]
+        out.append({**p, "positions": pos})
+    return {**data, "piles": out}
 
 
 def _grid_lines(values: list[float], gap: float) -> list[float]:
@@ -2128,6 +2332,127 @@ def _type_words(p: dict[str, Any]) -> str:
     return ("king piles of the " if p.get("part") == "infill" else "") + p["element"]
 
 
+def _sheet_angle(frame: dict[str, Any] | None) -> float:
+    """The angle on the plan (degrees, reading left to right or upwards) of a part's own Y: along it."""
+    a = -(frame or {}).get("rotation_deg", 0.0)  # plan_pt turns the model a quarter turn: Y runs across
+    a = (a + 180.0) % 360.0 - 180.0
+    return a + 180.0 if a <= -90.0 else a - 180.0 if a > 90.0 else a
+
+
+def _part_grids(
+    v: View,
+    piles: list[dict[str, Any]],
+    hosts: list[tuple[tuple[float, float, float, float], dict[str, Any] | None, int]],
+    tight_mm: float,
+) -> list[str]:
+    """A corner berth's grid on its layout plan, part by part, each square to its part (in its own axes):
+    a chain line through each row of piles (lettered from the sea, on from the last part's) and each
+    column of the bearing piles (numbered on along the berth), the bubbles away from the corner (the
+    first part's at its start, the others' at their ends), the rows' spacings by their bubbles and the
+    columns' on the land side. The coordinates are not constant along a turned line: the setting-out is
+    in the table. Returns what each part's grid is, for the notes."""
+    s = v.scale
+    r_b = BUBBLE_MM / 2 * s
+    groups: dict[int, tuple[dict[str, Any] | None, list[tuple[tuple[float, float], dict[str, Any]]]]] = {}
+    for p in piles:
+        for q in p["positions"]:
+            got = _host_of(hosts, q["x"], q["y"])
+            if got is None:
+                continue
+            _, fr, order = hosts[got[0]]
+            groups.setdefault(order, (fr, []))[1].append((turn_mm(fr, q["x"] * 1000, q["y"] * 1000), p))
+    words = []
+    letters = numbers = 0
+    first = min(groups) if groups else 0
+    for order in sorted(groups):
+        fr, members = groups[order]
+        hb = [bb for bb, _, o in hosts if o == order]
+        hx0, hx1 = min(b[0] for b in hb), max(b[1] for b in hb)
+        hy0, hy1 = min(b[2] for b in hb), max(b[3] for b in hb)
+
+        def g(x: float, y: float, fr: dict[str, Any] | None = fr) -> tuple[float, float]:
+            return plan_pt(*turn_mm(fr, x, y, back=True))
+
+        rows = sorted(_grid_lines([xy[0] for xy, _ in members], tight_mm), reverse=True)
+        bearing = [xy for xy, p in members if p.get("part") != "infill"] or [xy for xy, _ in members]
+        cols = _grid_lines([xy[1] for xy in bearing], tight_mm)
+        start = order == first
+        y_b = hy0 - 16.5 * s if start else hy1 + 16.5 * s  # the rows' bubbles, away from the corner
+        ys = [xy[1] for xy, _ in members]
+        y_far = max(ys) + 3 * s if start else min(ys) - 3 * s  # the rows run past the part's own piles
+        sgn = -1 if start else 1
+        r_first = letters
+        for x in rows:
+            v.line("grid", g(x, y_b), g(x, y_far))
+            _bubble(v, g(x, y_b + sgn * r_b), _letter(letters))
+            letters += 1
+        x_b = hx0 - 16.5 * s  # the columns' bubbles on the land side
+        c_first = numbers
+        for y in cols:
+            v.line("grid", g(hx1, y), g(x_b, y))
+            numbers += 1
+            _bubble(v, g(x_b - r_b, y), str(numbers))
+        y_d = hy0 - 6 * s if start else hy1 + 6 * s
+        for a, b in zip(rows[:-1], rows[1:], strict=True):
+            v.dim(g(a, y_d), g(b, y_d), 0.0)
+        for a, b in zip(cols[:-1], cols[1:], strict=True):
+            v.dim(g(hx0 - 6 * s, a), g(hx0 - 6 * s, b), 0.0)
+        if len(cols) > 2:
+            v.dim(g(hx0 - 11 * s, cols[0]), g(hx0 - 11 * s, cols[-1]), 0.0)
+        # The sea beyond the part's front, by the middle of its front (the outline furthest to sea).
+        front = max(hb, key=lambda b: b[1])
+        _ctext(v, g(hx1 + 8 * s, (front[2] + front[3]) / 2), "SEA", 1.4, _sheet_angle(fr))
+        name = (fr or {}).get("part") or "the berth"
+        got = []
+        if rows:
+            got.append(f"rows {_letter(r_first)}" + (f" to {_letter(letters - 1)}" if len(rows) > 1 else ""))
+        if cols:
+            got.append(f"lines {c_first + 1}" + (f" to {numbers}" if len(cols) > 1 else ""))
+        if got:
+            words.append(f"{' and '.join(got)} in {name.upper()}".upper())
+    return words
+
+
+def _name_along(
+    v: View,
+    taken: list[tuple[float, float, float, float]],
+    words: str,
+    frame: dict[str, Any] | None,
+    x: float,
+    offsets: list[float],
+    y0: float,
+    y1: float,
+) -> None:
+    """An element's name along it on a corner berth's layout plan (in its part's own axes: its line at
+    ``x`` mm plus one of ``offsets``, from y0 to y1), where it is clearest of what is ``taken``."""
+    s = v.scale
+    h = TEXT_MM * s
+    ang = _sheet_angle(frame)
+    ux, uy = math.cos(math.radians(ang)), math.sin(math.radians(ang))
+    nx, ny = -uy, ux
+    tw = _tw(v, words)
+    best = None
+    k = 0
+    for f in (0.5, 0.35, 0.65, 0.2, 0.8):
+        for xo in offsets:
+            cx, cy = plan_pt(*turn_mm(frame, x + xo, y0 + f * (y1 - y0), back=True))
+            at = (cx - ux * tw / 2 - nx * h / 2, cy - uy * tw / 2 - ny * h / 2)
+            cs = [
+                (at[0] + a * ux * tw + b * nx * h, at[1] + a * uy * tw + b * ny * h)
+                for a in (0, 1)
+                for b in (0, 1)
+            ]
+            bb = (min(c[0] for c in cs), min(c[1] for c in cs), max(c[0] for c in cs), max(c[1] for c in cs))
+            cost = sum(_overlap(bb, o) for o in taken)
+            if best is None or (cost, k) < best[0]:
+                best = ((cost, k), at, bb)
+            k += 1
+    if best is None:
+        return
+    v.text(best[1], words, 1.0, ang)
+    taken.append(best[2])
+
+
 def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
     """The section's general arrangement: one plan (1:200, 1:100 for a small section) drawn as the office
     draws plans (``plan_pt``: the berth left to right, the sea at the bottom): the deck and beam outlines,
@@ -2149,28 +2474,28 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
         return []
 
     def beam_box(b: dict[str, Any]) -> tuple[float, float, float, float]:
-        """x0, x1, y0, y1 (model mm)."""
+        """x0, x1, y0, y1 (model mm; a corner part's in its own axes)."""
         c, w = (b.get("centre_m") or 0.0) * 1000, b.get("width_mm") or 0.0
         s0, s1 = sorted((b["start_m"] * 1000, b["end_m"] * 1000))
         return (c - w / 2, c + w / 2, s0, s1) if b["along"] == "Y" else (s0, s1, c - w / 2, c + w / 2)
 
-    hosts = [beam_box(b) for b in beams]
-    for d in slabs:
-        (x0, x1), (y0, y1) = d["box_m"]["X"], d["box_m"]["Y"]
-        hosts.append((x0 * 1000, x1 * 1000, y0 * 1000, y1 * 1000))
+    # Each deck and beam in its own axes with its part (a corner berth's parts are turned): beams first.
+    hosts = _hosts({"beams": beams, "slabs": slabs})
+    framed = any(fr for _, fr, _ in hosts)
     # The piles outside every deck and beam of the section (as the model assigns them: they may belong to
     # the next section, or the deck stops short): drawn dashed, marked * and noted, to be checked.
     flagged = {
         (p["element"], p.get("part", "pile"), i)
         for p in piles
         for i, q in enumerate(p["positions"])
-        if hosts
-        and not any(
-            h[0] - 1.0 <= q["x"] * 1000 <= h[1] + 1.0 and h[2] - 1.0 <= q["y"] * 1000 <= h[3] + 1.0
-            for h in hosts
-        )
+        if hosts and not any(_inside(h, q["x"], q["y"]) for h in hosts)
     }
-    boxes = list(hosts)
+    boxes = []
+    for bb, fr, _ in hosts:  # in the plan's axes
+        cs = [turn_mm(fr, x, y, back=True) for x in bb[:2] for y in bb[2:]]
+        boxes.append(
+            (min(c[0] for c in cs), max(c[0] for c in cs), min(c[1] for c in cs), max(c[1] for c in cs))
+        )
     for p in piles:
         r = p["diameter_mm"] / 2
         boxes += [
@@ -2201,10 +2526,29 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
     pt = plan_pt
 
     left, right, top, bottom = Y0, Y1, -X0, -X1  # the plan's edges on the sheet
+
     # The deck: its edges where no beam stands on them (a beam's outline stands for it there; the ends
     # run between the beams' inner faces); the beams; the walls.
-    along_y = [beam_box(b) for b in beams if b["along"] == "Y"]
+    def gpt(fr: dict[str, Any] | None) -> Callable[[float, float], tuple[float, float]]:
+        """A point in a part's own axes (mm) on the plan."""
+        return lambda x, y: pt(*turn_mm(fr, x, y, back=True))
+
+    # A corner berth's parts stop at the line halving the turn at each corner (their boxes run past it).
+    planes = corner_planes({o: fr for _, fr, o in hosts if fr})
+
+    def part_line(d: dict[str, Any]) -> Callable[[str, tuple[float, float], tuple[float, float]], None]:
+        fr, cuts = d.get("frame"), planes.get(_part_order(d), [])
+
+        def draw(layer: str, a: tuple[float, float], b: tuple[float, float]) -> None:
+            got = clip_segment(turn_mm(fr, *a, back=True), turn_mm(fr, *b, back=True), cuts)
+            if got and math.dist(*got) > 1.0:
+                v.line(layer, pt(*got[0]), pt(*got[1]))
+
+        return draw
+
     for d in slabs:
+        fr, line = d.get("frame"), part_line(d)
+        along_y = [beam_box(b) for b in beams if b["along"] == "Y" and _part_name(b) == _part_name(d)]
         (x0, x1), (y0, y1) = d["box_m"]["X"], d["box_m"]["Y"]
         x0, x1, y0, y1 = x0 * 1000, x1 * 1000, y0 * 1000, y1 * 1000
         for x in (x0, x1):
@@ -2217,14 +2561,26 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
             free.append((at, y1))
             for a, b in free:
                 if b - a > 1.0:
-                    v.line("concrete", pt(x, a), pt(x, b))
+                    line("concrete", (x, a), (x, b))
         for y in (y0, y1):
             ends = [bb for bb in along_y if bb[2] - 500 <= y <= bb[3] + 500]
             lo = max([x0] + [bb[1] for bb in ends if bb[0] - 500 <= x0 <= bb[1] + 500])
             hi = min([x1] + [bb[0] for bb in ends if bb[0] - 500 <= x1 <= bb[1] + 500])
-            v.line("concrete", pt(lo, y), pt(hi, y))
-    for bb in hosts[: len(beams)]:
-        v.rect("concrete", pt(bb[0], bb[2]), pt(bb[1], bb[3]))
+            line("concrete", (lo, y), (hi, y))
+    for b in beams:
+        bb, fr = beam_box(b), b.get("frame")
+        if not fr:
+            v.rect("concrete", pt(bb[0], bb[2]), pt(bb[1], bb[3]))
+            continue
+        # A corner part's beam: its outline turned into the plan, mitred where the part stops.
+        cs = [
+            turn_mm(fr, x, y, back=True)
+            for x, y in ((bb[0], bb[2]), (bb[1], bb[2]), (bb[1], bb[3]), (bb[0], bb[3]))
+        ]
+        cs = clip_polygon(cs, planes.get(_part_order(b), []))
+        for c0, c1 in zip(cs, cs[1:] + cs[:1], strict=True):
+            if math.dist(c0, c1) > 1.0:
+                v.line("concrete", pt(*c0), pt(*c1))
     for w in walls:
         (xa, ya), (xb, yb) = w["line_m"][0], w["line_m"][-1]
         a, b = (xa * 1000, ya * 1000), (xb * 1000, yb * 1000)
@@ -2262,34 +2618,44 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
     # two piles or more, none closer than one and a half bubbles. Each is a single chain line; its
     # coordinate (the setting-out's axes) is written at its bubble.
     tight_mm = 1.5 * BUBBLE_MM * s
-    rows = sorted(_grid_lines([q["x"] * 1000 for p in piles for q in p["positions"]], tight_mm), reverse=True)
-    bearing = [p for p in piles if p.get("part") != "infill"] or piles
-    cols = _grid_lines([q["y"] * 1000 for p in bearing for q in p["positions"]], tight_mm)
     r_b = BUBBLE_MM / 2 * s
-    col_top = top + 16.5 * s
-    row_left = left - 16.5 * s
-    x_left = row_left - 2 * r_b
-    for i, x in enumerate(rows):
-        y = -x
-        v.line("grid", (row_left, y), (right + 3 * s, y))
-        _bubble(v, (row_left - r_b, y), _letter(i))
-        words = f"X = {x / 1000:+.3f}"
-        tx = row_left - 2 * r_b - 1.5 * s - _tw(v, words, 0.8)
-        v.text((tx, y - 0.4 * TEXT_MM * 0.8 * s), words, 0.8)
-        x_left = min(x_left, tx)
-    coord_top = col_top + 2 * r_b
-    for j, y in enumerate(cols):
-        v.line("grid", (y, bottom), (y, col_top))
-        _bubble(v, (y, col_top + r_b), str(j + 1))
-        words = f"Y = {y / 1000:+.3f}"
-        v.text((y + 0.5 * TEXT_MM * 0.8 * s, col_top + 2 * r_b + 1.5 * s), words, 0.8, 90)
-        coord_top = max(coord_top, col_top + 2 * r_b + 1.5 * s + _tw(v, words, 0.8))
-    for y0, y1 in zip(rows[:-1], rows[1:], strict=True):
-        v.dim((left, -y0), (left, -y1), 6 * s)
-    for x0, x1 in zip(cols[:-1], cols[1:], strict=True):
-        v.dim((x0, top), (x1, top), 6 * s)
-    if len(cols) > 2:
-        v.dim((cols[0], top), (cols[-1], top), 11 * s)
+    grid_words: list[str] = []
+    if not framed:
+        xs_all = [q["x"] * 1000 for p in piles for q in p["positions"]]
+        rows = sorted(_grid_lines(xs_all, tight_mm), reverse=True)
+        bearing = [p for p in piles if p.get("part") != "infill"] or piles
+        cols = _grid_lines([q["y"] * 1000 for p in bearing for q in p["positions"]], tight_mm)
+        col_top = top + 16.5 * s
+        row_left = left - 16.5 * s
+        x_left = row_left - 2 * r_b
+        for i, x in enumerate(rows):
+            y = -x
+            v.line("grid", (row_left, y), (right + 3 * s, y))
+            _bubble(v, (row_left - r_b, y), _letter(i))
+            words = f"X = {x / 1000:+.3f}"
+            tx = row_left - 2 * r_b - 1.5 * s - _tw(v, words, 0.8)
+            v.text((tx, y - 0.4 * TEXT_MM * 0.8 * s), words, 0.8)
+            x_left = min(x_left, tx)
+        coord_top = col_top + 2 * r_b
+        for j, y in enumerate(cols):
+            v.line("grid", (y, bottom), (y, col_top))
+            _bubble(v, (y, col_top + r_b), str(j + 1))
+            words = f"Y = {y / 1000:+.3f}"
+            v.text((y + 0.5 * TEXT_MM * 0.8 * s, col_top + 2 * r_b + 1.5 * s), words, 0.8, 90)
+            coord_top = max(coord_top, col_top + 2 * r_b + 1.5 * s + _tw(v, words, 0.8))
+        for y0, y1 in zip(rows[:-1], rows[1:], strict=True):
+            v.dim((left, -y0), (left, -y1), 6 * s)
+        for x0, x1 in zip(cols[:-1], cols[1:], strict=True):
+            v.dim((x0, top), (x1, top), 6 * s)
+        if len(cols) > 2:
+            v.dim((cols[0], top), (cols[-1], top), 11 * s)
+    else:
+        rows = []  # a corner berth: each part's grid square to that part, in its own axes
+        grid_words = _part_grids(v, piles, hosts, tight_mm)
+        bb_all = box(v.items)
+        x_left, coord_top = bb_all[0], bb_all[3]
+        bottom = min(bottom, bb_all[1])
+
     # Each pile's mark (with * where flagged): up and right of it, upright where its row is tight; the
     # king piles at the sea edge upright under the plan, with their spacings under the marks.
     marks = _pile_marks(piles)
@@ -2356,12 +2722,13 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
     _arrow(v, o, (o[0], o[1] - 12 * s))
     v.text((o[0] + 14 * s, o[1] - h / 2), "Y (ALONG THE BERTH)")
     v.text((o[0] + 2 * s, o[1] - 12 * s - h), "X (TO THE SEA)")
-    _ctext(v, ((left + right) / 2, low - 6 * s), "SEA", 1.4)
+    if not framed:  # a corner berth's sea is written beyond each part's front, with its grid
+        _ctext(v, ((left + right) / 2, low - 6 * s), "SEA", 1.4)
     # A beam across the quay: its name up its side, where it is clear of the marks and piles (between the
     # pile rows nearest its middle first).
     taken = _taken(v.items)
     for b in beams:
-        if b["along"] == "Y":
+        if b["along"] == "Y" or b.get("frame"):
             continue
         x0, x1, y0, y1 = beam_box(b)
         words = b["element"].upper()
@@ -2389,14 +2756,34 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
     # What each outline along the berth is, right of the plan, level with it.
     tags: list[tuple[float, str]] = []
     for b in beams:
+        if b.get("frame"):  # a corner part's beam: its name along it, clear of the marks
+            x0, x1, y0, y1 = beam_box(b)
+            off = (x1 - x0) / 2 + 0.8 * s + h / 2
+            if b["along"] == "Y":
+                _name_along(v, taken, b["element"].upper(), b["frame"], (x0 + x1) / 2, [off, -off], y0, y1)
+            continue
         if b["along"] == "Y":
             x0, x1, _, _ = beam_box(b)
             tags.append((-(x0 + x1) / 2, b["element"].upper()))
     for d in slabs:
         (x0, x1) = d["box_m"]["X"]
+        if d.get("frame"):
+            (y0, y1) = d["box_m"]["Y"]
+            w = (x1 - x0) * 1000
+            _name_along(
+                v,
+                taken,
+                d["element"].upper(),
+                d["frame"],
+                x0 * 1000,
+                [w / 2, 0.25 * w, 0.75 * w],
+                y0 * 1000,
+                y1 * 1000,
+            )
+            continue
         tags.append((-(x0 + x1) * 500, d["element"].upper()))
     for p in piles:
-        if p.get("part") == "infill":
+        if p.get("part") == "infill" and not framed:  # a corner's wall: in the pile types table
             tags.append(
                 (-sum(q["x"] for q in p["positions"]) / len(p["positions"]) * 1000, p["element"].upper())
             )
@@ -2438,7 +2825,14 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
     notes = [
         "SETTING-OUT COORDINATES (m) IN THE MODEL'S AXES: X TO THE SEA, Y ALONG THE BERTH, AS WRITTEN AT"
         " THE GRID BUBBLES. LEVELS IN m."
+        if not framed
+        else "SETTING-OUT COORDINATES (m) IN THE MODEL'S AXES (X AND Y AS SHOWN), AS IN THE SETTING-OUT"
+        " TABLE. LEVELS IN m."
     ]
+    if grid_words:
+        notes.append(
+            "THE GRID OF EACH PART OF THE CORNER IS SQUARE TO THAT PART: " + "; ".join(grid_words) + "."
+        )
     heads = _heads_below(piles)
     if heads:
         notes.append(
@@ -2495,6 +2889,9 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
     v.caption.append(
         "Setting out (m) in the model's axes, X towards the sea and Y along the berth, as written at the grid"
         " bubbles; levels (m) as in the model"
+        if not framed
+        else "Setting out (m) in the model's axes, as in the table; each part of the corner drawn where it"
+        " stands, its grid square to it; levels (m) as in the model"
     )
     sizes = []
     for b in beams:
@@ -2862,8 +3259,8 @@ def _plan_context(
     zones layer here) and the beams at the slab's edges, named. Returns the grid lines' X and Y (mm)."""
     X0, Y0, X1, Y1 = box
     m, g = 1500.0, 1000.0  # piles this far past the slab are drawn; grid lines run this far past it
-    xs: set[float] = set()
-    ys: set[float] = set()
+    at_x: list[float] = []
+    at_y: list[float] = []
     for p in piles:
         if p.get("part") != "pile":
             continue
@@ -2871,8 +3268,12 @@ def _plan_context(
             x, y = q["x"] * 1000, q["y"] * 1000
             if X0 - m <= x <= X1 + m and Y0 - m <= y <= Y1 + m:
                 v.circle("concrete", plan_pt(x, y), p["diameter_mm"] / 2)
-                xs.add(round(x))
-                ys.add(round(y))
+                at_x.append(x)
+                at_y.append(y)
+    # A grid line through each row of two piles or more (a corner part's plan has the next part's piles
+    # by the corner, skewed to it: they get none).
+    xs = [round(x) for x in _grid_lines(at_x, GRID_TOL_MM)] if at_x else []
+    ys = [round(y) for y in _grid_lines(at_y, GRID_TOL_MM)] if at_y else []
     for x in sorted(xs):  # a row of piles along the berth: across the sheet
         v.line("zones", plan_pt(x, Y0 - g), plan_pt(x, Y1 + g))
     for y in sorted(ys):  # a line of piles across the quay: up the sheet
@@ -3392,12 +3793,14 @@ def _slab_views(
     beams = beams or []
     X0, X1 = (v * 1000 for v in bx["X"])
     Y0, Y1 = (v * 1000 for v in bx["Y"])
-    inside = X0 <= 0 <= X1 and Y0 <= 0 <= Y1
+    fr = d.get("frame")
+    inside = not fr and X0 <= 0 <= X1 and Y0 <= 0 <= Y1
     base = (0.0, 0.0) if inside else plan_pt(X1, Y0)
+    gx, gy = turn_mm(fr, X1, Y0, back=True)  # a corner part's own axes: its corner in the model's
     base_text = (
         "the model origin (X 0, Y 0)"
         if inside
-        else f"the slab's corner on the sea side, X {X1 / 1000:g}, Y {Y0 / 1000:g}"
+        else f"the slab's corner on the sea side, X {round(gx) / 1000:g}, Y {round(gy) / 1000:g}"
     )
     views = []
     # One plan per face and moment direction, as Ahmed reads them: M11 bars in X direction, M22 in Y.
@@ -4474,6 +4877,7 @@ def from_cages(
 ) -> dict[str, Any]:
     """The drawings of the bars in a Revit bar file (``design.export.pile_cages``); ``element``: only
     these elements (one name or several; empty: all). ``extra``: finished views to add (the bollards)."""
+    data = with_marks(data)
     views: list[View] = _layout_view(data, settings)
     for p in data["piles"]:
         views += _pile_views(p, settings)
@@ -4481,10 +4885,19 @@ def from_cages(
     for w in data.get("diaphragm_walls") or []:
         views += _dwall_views(w, settings)
     for b in data["beams"]:
-        views += _beam_elevation_views(b, data["piles"], settings)
-        views += _beam_views(b, settings, data["piles"])
+        # A corner part's beam (and deck) in its own axes, with the piles turned into them.
+        local = piles_in(data["piles"], b.get("frame"))
+        own = _beam_elevation_views(b, local, settings) + _beam_views(b, settings, local)
+        if b.get("frame"):
+            for v in own:
+                v.caption.append(_frame_words(b["frame"]))
+        views += own
     for d in data["slabs"]:
-        slab = _slab_views(d, data["piles"], settings, data["beams"])
+        local = piles_in(data["piles"], d.get("frame"))
+        slab = _slab_views(d, local, settings, [b for b in data["beams"] if _part_name(b) == _part_name(d)])
+        if d.get("frame"):
+            for v in slab:
+                v.caption.append(_frame_words(d["frame"]))
         slab += [_manhole_view(d, m) for m in d.get("manholes") or []]
         slab += [
             _room_view(
