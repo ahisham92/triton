@@ -352,6 +352,15 @@ if (!cancelled)
             byte[] rgb = colours.ContainsKey(d) ? colours[d] : new byte[] { 0, 0, 0 };
             sub.LineColor = new Autodesk.Revit.DB.Color(rgb[0], rgb[1], rgb[2]);
             sub.SetLineWeight(key.StartsWith("bar-") ? 3 : 1, Autodesk.Revit.DB.GraphicsStyleType.Projection);
+            // Grid and hidden lines: the first of the line patterns named ("Center|Dash dot") the project has.
+            foreach (string pat in layerName(key, "revit_line_pattern").Split('|'))
+            {
+                var lp = pat.Trim().Length == 0 ? null
+                    : Autodesk.Revit.DB.LinePatternElement.GetLinePatternElementByName(theDoc, pat.Trim());
+                if (lp == null) continue;
+                sub.SetLinePatternId(lp.Id, Autodesk.Revit.DB.GraphicsStyleType.Projection);
+                break;
+            }
             subs[name] = sub;
             made.Add(name);
         }

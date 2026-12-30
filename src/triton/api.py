@@ -1836,7 +1836,16 @@ def _drawings(
     whole = results
     _, results, suffix = _picked(section, results, picked)
     results = _detailed(results, "Drawings")
-    data = drawings.drawings(project.info.name, results, project.drawings, section.name, None)
+    # Drawn from the whole section (a beam's elevation shows the piles under it), then only the picked
+    # elements' views kept (the section's pile layout plan is left out of a pick).
+    names = [n.strip() for n in picked.split(",") if n.strip()] if suffix else None
+    data = drawings.drawings(
+        project.info.name,
+        _detailed(whole, "Drawings") if names else results,
+        project.drawings,
+        section.name,
+        names,
+    )
     furn = _furniture_saved(project_id, section_id) if not suffix else None
     if furn and furn.get("use", True):
         data["views"] += furniture_report.views(furn)
