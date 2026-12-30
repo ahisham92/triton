@@ -600,3 +600,143 @@ def test_without_a_top_level_the_anchorage_is_counted_from_the_soffit():
     assert _lengths_from(conn, top_rows)["rows"][0]["bar_length_m"] == round(2.498 + 1.75, 2)
     old = {**conn, "rows": [{k: v for k, v in conn["rows"][0].items() if k != "cut_m"}]}  # kept before
     assert _lengths_from(old, top_rows)["rows"][0]["bar_length_m"] == round(5.9 - 0.052, 2)
+
+
+def _straight_berth(trim: float = 2.0) -> tuple[dict, dict]:
+    """A straight berth as designed with its ends trimmed: the deck and the beams' outlines stop ``trim``
+    short of the model's (Y ±16.8, cut to ±14.8), the front beam at X 0, the rear beam at X -24 and a
+    transverse beam across the deck at Y 10."""
+    rows = [{"count": 20, "diameter_mm": 25.0, "radius_mm": 500.0, "bar_top_m": 3.2, "bar_length_m": 9.0}]
+    end = 16.8 - trim
+
+    def beam(name: str, kind: str, along: str, start: float, stop: float, centre: float) -> dict:
+        bars = [{"y_mm": y, "z_mm": z, "diameter_mm": 32.0} for y in (-900.0, 900.0) for z in (-700.0, 700.0)]
+        return {
+            "element": name,
+            "kind": kind,
+            "along": along,
+            "start_m": start,
+            "end_m": stop,
+            "centre_m": centre,
+            "width_mm": 2000.0,
+            "depth_mm": 1600.0,
+            "level_m": 2.7,
+            "cover_mm": 75.0,
+            "bars": bars,
+            "links": {"diameter_mm": 12.0, "legs": 4, "spacing_mm": 200.0},
+        }
+
+    drawing = {
+        "beams": [
+            beam("Front Beam", "front_beam", "Y", -end, end, 0.0),
+            beam("Rear Beam", "rear_beam", "Y", -end, end, -24.0),
+            beam("Cross Beam", "transverse_beam", "X", -23.0, -1.0, 10.0),
+        ],
+        "slabs": [
+            {
+                "element": "Deck",
+                "box_m": {"X": [-23.0, -1.0], "Y": [-end, end]},
+                "thickness_mm": 700.0,
+                "level_m": 2.7,
+            }
+        ],
+        "piles": [
+            {
+                "element": "Pile(1)",
+                "part": "pile",
+                "diameter_mm": 1200.0,
+                "head_level_m": 2.0,
+                "runs": [{"top_m": 2.0, "rows": rows}],
+                "positions": [],
+            }
+        ],
+    }
+    cut = {"trim_m": trim, "cut_m": [trim, 33.6 - trim], "ends_m": {"Deck": [0.0, 33.6]}} if trim else None
+    return drawing, {"end_trim": cut}
+
+
+def test_a_pile_in_the_trimmed_end_strip_takes_the_deck_or_beam_over_it():
+    """The end trim cuts the deck and beams' results short of the model's ends along the berth, while the
+    piles there stand under the model's deck and beams and stay in the design (design.edges keeps every
+    pile within OUTSIDE_M of them). A head in no outline as designed takes the one it stands in run on
+    along the berth by the trim and OUTSIDE_M: the beam first, as under the designed outline. Not across
+    the quay (the deck's sides are its real edges), nor a beam across the berth along it."""
+    drawing, results = _straight_berth()
+    at = [
+        ("Deck", (-7.5, 0.0), False),  # under the deck as designed
+        ("Deck", (-7.5, 15.4), True),  # in the end strip: under the model's deck
+        ("Front Beam", (0.0, -16.0), True),  # a king pile in the strip at the other end
+        ("Rear Beam", (-24.0, 15.4), True),
+        ("Deck", (-7.5, 18.6), True),  # 1.8 m past the model's deck: kept by the design, its end
+        (None, (-7.5, 18.9), False),  # past the trim and OUTSIDE_M: the design leaves such a pile out
+        (None, (2.5, 15.4), False),  # seaward of the front beam: not run on across the quay
+        ("Cross Beam", (-12.0, 10.5), False),
+        ("Deck", (-12.0, 11.5), False),  # beside the cross beam: it is not widened along the berth
+    ]
+    rule = ClashSettings()
+    hosts = C._hosts(rule, drawing, results)
+    found = [C.host_at(hosts, x, y) for _, (x, y), _ in at]
+    assert [h and h.element for h in found] == [name for name, _, _ in at]
+    assert [bool(h and h.run_on) for h in found] == [run_on for _, _, run_on in at]
+    # Not trimmed: the outlines are the model's and only OUTSIDE_M runs them on.
+    hosts = C._hosts(rule, *_straight_berth(0.0))
+    assert C.host_at(hosts, -7.5, 18.6).element == "Deck" and C.host_at(hosts, -7.5, 19.0) is None
+    # The bars round a head in the strip run on past the beam's designed end at their pitch.
+    drawing["piles"][0]["positions"] = [{"x": -24.0, "y": 11.2}, {"x": -24.0, "y": 15.4}]
+    heads, _ = C.heads(rule, DesignSettings(), drawing, results)
+    inside, strip = heads
+    assert not inside.host.run_on and strip.host.run_on
+    assert all(b.lo == -14.8 and b.hi == 14.8 for b in inside.hbars if b.kind == "longitudinal")
+    assert all(b.lo == -18.8 and b.hi == 18.8 for b in strip.hbars if b.kind == "longitudinal")
+    links = [round((b.at + 14.8 - 0.075) / 0.2, 6) for b in strip.hbars if b.kind == "link leg"]
+    assert max(links) > 29.5 / 0.2 and all(k == int(k) for k in links)  # past the end, on the designed pitch
+    assert C.conflicts(strip, rule, 20.0, C.pile_bars(strip))  # its bars meet the beam's there
+
+
+def test_the_end_piles_are_in_the_deck_in_the_bar_file_the_clash_check_and_the_drawings():
+    """End to end: a deck 20 m long along the berth with its ends trimmed 2 m (to Y ±8) and three piles:
+    under it, in its end strip at Y 9 (under the model's deck) and 3.5 m past it, which the design leaves
+    out. The pile in the strip connects to the deck like the other: one connection in the bar file, its
+    head checked with the deck's bars laid on over it, no "no deck or beam found" on its drawing."""
+    from test_slabs import deck_rows, piles_at
+
+    from triton.design.export import pile_cages
+    from triton.drawings import from_cages
+    from triton.project import DrawingSettings
+    from triton.validation import import_sheets
+
+    def forces(x, y):
+        return [0.0, 0.0, 0.0, 20.0, 30.0, -600.0 if abs(x + 4) < 1.5 else 150.0, 80.0, 0.0]
+
+    pts = [(-4.0, 0.0), (-4.0, 9.0), (-4.0, 13.5)]
+    span = {"y_range": (-10.0, 10.0)}
+    wb = import_sheets(
+        {
+            "Deck-PT-B-Apron": deck_rows(forces, **span),
+            "Deck-QP": deck_rows(lambda x, y: [0.0] * 5 + [100.0, 50.0, 0.0], **span),
+            "Pile(1)-PT-B-Apron": piles_at(pts),
+            "Pile(1)-QP": piles_at(pts, 1000.0),
+        }
+    )
+    section = Section(
+        name="S", elements={"Deck": SlabInput(thickness=800), "Pile(1)": PileInput(head_level=2.7)}
+    )
+    results = run_section(DesignSettings(), section, wb)
+    assert results["end_trim"]["trim_m"] == 2.0 and results["slabs"][0]["box"]["Y"] == [-8.0, 8.0]
+    assert results["outside"] == {"Pile(1)": {"piles": [[-4.0, 13.5]]}}
+    C.apply_connections(results, section.clashes)
+    p = results["piles"][0]
+    assert p["positions"] == [[-4.0, 0.0], [-4.0, 9.0]]
+    (g,) = p["connection_groups"]
+    assert g["host"] == "Deck" and g["positions"] == [0, 1]
+    d = pile_cages("x", results, clashes=section.clashes)
+    assert [q["connection"]["host"] for q in d["piles"][0]["positions"]] == ["Deck", "Deck"]
+    assert d["left_off"] == [{"element": "Pile(1)", "part": "pile", "x": -4.0, "y": 13.5}]
+    views = [v for v in from_cages(d, DrawingSettings())["views"] if v["element"] == "Pile(1)"]
+    assert views and not any("no deck or beam" in c for v in views for c in v["caption"])
+    heads, _ = C.heads(section.clashes, DesignSettings(), d, results)
+    assert [(h.index, h.host.element, h.host.run_on) for h in heads] == [
+        (0, "Deck", False),
+        (1, "Deck", True),
+    ]
+    assert any(b.along == "X" and abs(b.at - 9.0) < 0.3 for b in heads[1].hbars)  # past Y 8, laid on
