@@ -88,7 +88,7 @@ from .crack import (
     strain_shape,
 )
 from .governing import crack_terms, pick_sets
-from .rect import Bars, RectSection
+from .rect import Bars, RectSection, torsion_bending
 from .rooms import design_rooms
 from .tension import beam_tension
 from .truss import check_truss, spacing_from_supports
@@ -396,7 +396,7 @@ def station_forces(
                         }
                     )
         rows += _fits(s, t, values, B, at, sag, peak_width)
-    return pd.DataFrame(rows, columns=["s", "N", "Mv", "Mh", "V", "Vh", "T"])
+    return pd.DataFrame(rows, columns=["s", "N", "Mv", "Mh", "V", "Vh", "T", "Nv"])
 
 
 def _fits(
@@ -428,6 +428,7 @@ def _fits(
             "V": fit["V"][0] * B,
             "Vh": fit["Q12"][0] * B,
             "T": fit["M12"][0] * B - fit["V"][1] * B**3 / 12,
+            "Nv": -fit["N"][0] * B,  # the N that acts with V
         }
         if peak_width is None:
             rows.append(row)
@@ -438,7 +439,8 @@ def _fits(
         mv = sag * values["M"][near]
         vv = values["V"][near]
         nn = -values["N"][near]  # concrete sign
-        row["V"] = float(vv[np.argmax(np.abs(vv))]) * peak_width
+        at_v = int(np.argmax(np.abs(vv)))
+        row["V"], row["Nv"] = float(vv[at_v]) * peak_width, float(nn[at_v]) * peak_width
         # N is the node's own with its peak moment, as the office sheets (Ahmed, 2026-09-27), not the
         # integrated value.
         hi, lo = int(np.argmax(mv)), int(np.argmin(mv))
@@ -529,7 +531,7 @@ def beam_loads(
                 }
             )
         )
-    empty_st = pd.DataFrame(columns=["s", "N", "Mv", "Mh", "V", "Vh", "T", "combination", "category"])
+    empty_st = pd.DataFrame(columns=["s", "N", "Mv", "Mh", "V", "Vh", "T", "Nv", "combination", "category"])
     empty_nd = pd.DataFrame(columns=["combination", "category", "Node", "s", "t", "N", "M", "V"])
     return (
         pd.concat(parts, ignore_index=True) if parts else empty_st,
@@ -1017,6 +1019,14 @@ def _vrdc(fck, gc, bw, d, rho, sigma_cp) -> np.ndarray:
     return np.maximum(v, 0.0) * bw * d / 1e3
 
 
+def torsion_share(beam, settings, g: Geometry, cage: Cage, rows: pd.DataFrame, asl: float) -> np.ndarray:
+    """Each result's own torsion steel over the largest one ``asl`` (mm²), at most 1."""
+    if asl <= 0 or not len(rows):
+        return np.zeros(len(rows))
+    own = _link_design(beam, settings, g, cage, rows, rows.iloc[:0], None).get("_asl")
+    return np.ones(len(rows)) if own is None else np.minimum(own / asl, 1.0)
+
+
 def link_design(
     beam: BeamInput,
     settings: DesignSettings,
@@ -1028,6 +1038,12 @@ def link_design(
 ) -> dict:
     """``_link_design``, with the beam's spare capacity: the links are designed for the shear and torsion
     divided by ``link_utilisation``, and the results given for the actions themselves."""
+    out = _spare_links(beam, settings, g, cage, shear, trans, trans_bars)
+    out.pop("_asl", None)
+    return out
+
+
+def _spare_links(beam, settings, g, cage, shear, trans, trans_bars) -> dict:
     aim = beam.link_utilisation
     if aim >= 1:
         return _link_design(beam, settings, g, cage, shear, trans, trans_bars)
@@ -1101,7 +1117,8 @@ def _link_design(
     V = np.abs(shear["V"].to_numpy(float)) if len(shear) else np.zeros(0)
     T = np.abs(shear["T"].to_numpy(float)) if len(shear) else np.zeros(0)
     Vh = np.abs(shear["Vh"].to_numpy(float)) if len(shear) else np.zeros(0)
-    N = shear["N"].to_numpy(float) if len(shear) else np.zeros(0)
+    # The N of the node V is taken at (with peak actions), not the one of the peak moment.
+    N = shear["Nv" if "Nv" in shear else "N"].to_numpy(float) if len(shear) else np.zeros(0)
     sigma_cp = np.minimum(N * 1e3 / ac, 0.2 * fcd)
     vrdc = np.where(N < 0, 0.0, _vrdc(fck, pf.gamma_c, b, d, rho, sigma_cp))
     fctd = pf.acc_other * 0.7 * conc.fctm / pf.gamma_c
@@ -1119,7 +1136,8 @@ def _link_design(
     # Per mm of beam: all vertical legs for V, each outer leg for T.
     asw_v = np.where(concrete_only, 0.0, V * 1e3 / (z * fywd * cot))
     at_leg = np.where(concrete_only, 0.0, T * 1e6 / (2 * ak * fywd * cot))
-    asl_t = float((T * 1e6 * uk * cot / (2 * ak * fywd)).max()) if len(T) else 0.0  # 6.3.2(3)
+    asl_each = T * 1e6 * uk * cot / (2 * ak * fywd)  # 6.3.2(3), of each result
+    asl_t = float(asl_each.max()) if len(T) else 0.0
 
     # Horizontal shear across the width: link top and bottom legs (2), depth b, width h.
     dh = b - g.inner(cage.side.phi if cage.side.count else cage.top.phi)
@@ -1185,7 +1203,7 @@ def _link_design(
     for legs in choices:
         gap = leg_gap(legs)
         need_v = max(
-            (asw_v.max() / legs + at_leg.max()) if len(asw_v) else 0.0,
+            float((asw_v / legs + at_leg).max()) if len(asw_v) else 0.0,  # V and T that act together
             (ast_m2.max() * gap) if len(ast_m2) else 0.0,
             rho_w_min * b / legs,
         )
@@ -1242,6 +1260,7 @@ def _link_design(
         "passed": bool(math.isfinite(u) and u <= 1 + 1e-6) and not crush,
         "max_spacing_mm": round(s_max),
         "torsion_long_steel_mm2": round(asl_t),
+        "_asl": asl_each,
         "notes": notes,
     }
     if gi is not None:
@@ -1607,10 +1626,7 @@ def design_beam(
     def judge(cage: Cage, asl: float, use_truss: bool):
         """The face to give more steel next (None: every check passes) and the minimum area it
         needs (the truss tie's), with what the checks found."""
-        sec = RectSection(
-            g.b, g.h, cage_bars(g, cage, dg, asl), cl, sl, deduct=settings.partial_factors.deduct_bar_area
-        )
-        u = sec.utilisation(n, mv, mh)
+        u, sec = bend(cage, asl)
         full = sec
         if asl:
             full = RectSection(
@@ -1718,13 +1734,17 @@ def design_beam(
             ),
             Face(uc.side.count, uc.side.diameter),
         )
-        sec = section(cage, asl)
-        u = sec.utilisation(n, mv, mh)
+        u, sec = bend(cage, asl)
         cracks = crack_check(section(cage), g, cage, qp_all, e_eff, conc)
         restr = restraint_check(beam, settings, g, cage, conc)
         return cage, sec, u, cracks, restr, "ok"
 
     design_cage = grow_cage if user_cage is None else lambda asl, use_truss=True: fixed_cage(asl)
+
+    def bend(cage: Cage, asl: float) -> tuple[np.ndarray, RectSection]:
+        """Every result's utilisation, each with its own torsion's steel out of the bars, and the section
+        of the governing one."""
+        return torsion_bending(lambda k: section(cage, asl * k), t_share, n, mv, mh)
 
     def section(cage: Cage, asl: float = 0.0) -> RectSection:
         bars = cage_bars(g, cage, dg, asl)
@@ -1734,7 +1754,7 @@ def design_beam(
         """Steel each check needs on each face with the other faces as designed (mm², by bisection
         over the candidates), and the check that sets the face."""
         checks = {
-            "bending": lambda c, f: float(section(c, asl).utilisation(n, mv, mh).max()) <= aim + 1e-9,
+            "bending": lambda c, f: float(bend(c, asl)[0].max()) <= aim + 1e-9,
             "crack": lambda c, f: (
                 crack_check(section(c), g, c, qp_all, e_eff, conc).get(f, {"wk": 0.0})["wk"]
                 <= aim * limits[f] + 1e-9
@@ -1799,6 +1819,7 @@ def design_beam(
     mh = mom["Mh"].to_numpy(float)
     # The utilisation to stay within, below 1.0 for spare capacity; the user's bars are checked as they are.
     aim = beam.target_utilisation if user_cage is None else 1.0
+    t_share = np.zeros(len(mom))  # each result's own part of the largest torsion steel: none yet
     cage, sec, u, cracks, restr, status = design_cage(0.0)
 
     # Torsion (6.3.2(3)): its longitudinal steel is shared round the perimeter and comes out of the
@@ -1815,6 +1836,7 @@ def design_beam(
         link_design(beam, settings, g, cage, shr, t_shear, trans).get("torsion_long_steel_mm2") or 0.0
     )
     if asl > 0:
+        t_share = torsion_share(beam, settings, g, cage, mom, asl)
         cage, sec, u, cracks, restr, status = design_cage(asl)
     if aim < 1 and status != "ok":
         notes.append(
@@ -1924,11 +1946,17 @@ def design_beam(
     links = link_design(beam, settings, g, cage, shr, t_shear, trans)
     if asl > 0:
         sh_t = torsion_shares(g, cage, asl)
-        bending["torsion_steel"] = {"asl_mm2": round(asl), **{f"{k}_mm2": round(v) for k, v in sh_t.items()}}
+        bending["torsion_steel"] = {
+            "asl_mm2": round(asl),
+            "at_governing_mm2": round(asl * t_share[j]),
+            **{f"{k}_mm2": round(v) for k, v in sh_t.items()},
+        }
         notes.append(
-            f"Torsion needs {asl:.0f} mm² of longitudinal steel (6.3.2(3)). It is taken out of the cage "
-            f"by perimeter share before the bending check: {sh_t['top']:.0f} mm² from the top and from "
-            "the bottom" + (f", {sh_t['side']:.0f} mm² from each side." if sh_t["side"] else ".")
+            f"Torsion needs up to {asl:.0f} mm² of longitudinal steel (6.3.2(3)), by perimeter share "
+            f"{sh_t['top']:.0f} mm² of the top and of the bottom bars"
+            + (f" and {sh_t['side']:.0f} mm² of each side's" if sh_t["side"] else "")
+            + ". Each result is checked in bending with the steel its own torsion needs taken out "
+            f"({asl * t_share[j]:.0f} mm² at the governing one)."
         )
 
     # Rooms cut into the beam: the section left over each room's length, with its own extra bars.

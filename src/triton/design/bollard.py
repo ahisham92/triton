@@ -36,6 +36,8 @@ from __future__ import annotations
 import math
 from typing import Any
 
+import numpy as np
+
 from ..materials import REINFORCEMENT_GRADES, concrete
 from ..project import Bollard, DesignSettings
 
@@ -173,7 +175,14 @@ def in_beam(
             "bars": _bars(up, b.extra_bar) + " in the top",
         },
     ]
-    top = along + up + asl * width / u
+    # One pull has one direction: along the quay, square to it and up are its parts, never the whole pull
+    # each. The direction that needs the most top bars governs.
+    turn = np.radians(np.arange(0, 91))[:, None]
+    lift = np.radians(np.linspace(0, b.max_line_angle, 46))[None, :]
+    level = np.cos(lift)
+    full_up = force * L / 4 * 1e6 / (0.9 * d * fyd)  # mm² were the pull straight up
+    each = along * level * np.sin(turn) + asl * width / u * level * np.cos(turn) + full_up * np.sin(lift)
+    top = float(each.max())
     util = ted / trd
     return {
         "T_kNm": round(t, 1),
@@ -192,7 +201,8 @@ def in_beam(
         "utilisation": round(util, 3),
         "passed": bool(util <= 1.0),
         "note": f"Over the bollard's bay: {L:g} m each side of it. The pull square to the face turns the beam; "
-        "the top bars take the pull along the quay, the uplift and their share of the torsion bars.",
+        "the top bars take the pull along the quay, the uplift and their share of the torsion bars, for the "
+        "direction of the line that needs the most (the rows above are each part's own largest).",
     }
 
 

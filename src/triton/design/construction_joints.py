@@ -28,8 +28,8 @@ Tension across the joint
     A joint carries no tension in the concrete. As the office's check, N enters through σn and the
     joint bars are the shear-friction steel; bending is checked in the element's own design. With the
     setting "add", the tension steel of N with M is added on top (no bar counted twice): for a pile or
-    a beam stop end the least share of its crossing bars that still carries every ULS result near the
-    joint in N + M; for a slab, the tension face's steel for M with N (both faces when the whole depth
+    a beam stop end the least share of its crossing bars that still carries the same ULS result in
+    N + M; for a slab, the tension face's steel for M with N (both faces when the whole depth
     is in tension). It is shown either way.
 
 Bars needed
@@ -278,17 +278,34 @@ def _circle(pile: PileInput, rings: list[dict], laws: Laws, k: float) -> Circula
     )
 
 
-def _least_share(util, top: float = 4.0) -> float:
-    """The least factor k (0..top) on the bars' area with util(k) ≤ 1 (util falls as k grows)."""
-    if util(0.0) <= 1.0:
-        return 0.0
-    if util(top) > 1.0:
-        return math.inf
-    lo, hi = 0.0, top
-    for _ in range(18):
-        mid = (lo + hi) / 2
-        lo, hi = (lo, mid) if util(mid) <= 1.0 else (mid, hi)
-    return hi
+SHARES = np.concatenate([np.linspace(0, 1, 26), np.linspace(1.1, 4, 30)])
+
+
+def _least_shares(util, count: int) -> np.ndarray:
+    """Each result's least factor k (0 to 4) on the bars' area with util(k) ≤ 1 (util, of every result, falls
+    as k grows); infinite where 4 is not enough."""
+    out = np.full(count, np.inf)
+    before = None
+    for k in SHARES:
+        u = np.asarray(util(k), float)
+        done = np.isinf(out) & (u <= 1.0)
+        if before is None:
+            out[done] = 0.0
+        else:
+            k0, u0 = before
+            with np.errstate(invalid="ignore"):
+                part = (u0 - 1.0) / np.maximum(u0 - u, 1e-12)
+            part = np.where(np.isfinite(part), part, 1.0)
+            out[done] = k0 + (k - k0) * part[done]
+        if not np.isinf(out).any():
+            break
+        before = (k, u)
+    return out
+
+
+def _tension(as_each: np.ndarray, g: int, add: bool) -> float:
+    """The tension steel to give: the governing result's own when it is added, else the largest."""
+    return float(as_each[g]) if add else float(as_each.max())
 
 
 def pile_joints(
@@ -322,13 +339,12 @@ def pile_joints(
         v = np.hypot(near["Q_12"].to_numpy(float), near["Q_13"].to_numpy(float))
         # Tension: the least share of these bars that still carries N with M there.
         if rings and area > 0:
-            k = _least_share(
-                lambda k, r=rings, n=n, m=m: float(_circle(pile, r, laws, k).utilisation(n, m).max())
+            as_each = area * _least_shares(
+                lambda k, r=rings, n=n, m=m: _circle(pile, r, laws, k).utilisation(n, m), len(n)
             )
-            as_t = k * area
         else:
             plain = CircularSection(pile.diameter, (), laws.concrete, laws.steel)
-            as_t = 0.0 if float(plain.utilisation(n, m).max()) <= 1 else math.inf
+            as_each = np.where(plain.utilisation(n, m) <= 1, 0.0, np.inf)
         ac = math.pi * pile.diameter**2 / 4
         rs = max((float(r["radius"]) for r in rings), default=pile.diameter / 2 - 100)
         d = pile.diameter / 2 + 2 * rs / math.pi
@@ -336,7 +352,8 @@ def pile_joints(
         v_edi = v * 1e3 / (z * pile.diameter)
         sigma = n * 1e3 / ac
         need_v = shear_steel(v_edi, sigma, j.surface, laws) * ac
-        g = _worst(need_v, v_edi)
+        g = _worst(need_v + (as_each if add else 0.0), v_edi)  # N, M and V of one result together
+        as_t = _tension(as_each, g, add)
         row = near.iloc[g]
         e["forces"] = {
             "combination": row.get("combination"),
@@ -491,11 +508,11 @@ def _beam_stop(e, j: BeamJoint, settings, laws: Laws, design, uls, bars, b, h) -
     }
     n, mv, mh = (near[c].to_numpy(float) for c in ("N", "Mv", "Mh"))
 
-    def util(k: float) -> float:
+    def util(k: float) -> np.ndarray:
         sec = RectSection(b, h, Bars(bars[:, 0], bars[:, 1], area0 * max(k, 1e-9)), laws.concrete, laws.steel)
-        return float(sec.utilisation(n, mv, mh).max())
+        return sec.utilisation(n, mv, mh)
 
-    as_t = _least_share(util) * area
+    as_each = _least_shares(util, len(near)) * area
     top = (design.get("cage") or {}).get("top") or {}
     rules = settings.construction_joints
     cover = float(design.get("cover_mm") or 50)
@@ -507,14 +524,17 @@ def _beam_stop(e, j: BeamJoint, settings, laws: Laws, design, uls, bars, b, h) -
     torsion, tube = _torsion(near), _tube(design, b, h)
     v_edi = straight + tube.on_section(torsion)
     ai = b * h
-    sigma = n * 1e3 / (b * d if rules.sigma_n_area == "d" else ai)
+    nv = near["Nv"].to_numpy(float) if "Nv" in near else n  # the N that acts with V
+    sigma = nv * 1e3 / (b * d if rules.sigma_n_area == "d" else ai)
     need_v = shear_steel(v_edi, sigma, j.surface, laws) * ai
-    g = _worst(need_v, v_edi)
+    add = rules.tension == "add"
+    g = _worst(need_v + (as_each if add else 0.0), v_edi)
+    as_t = _tension(as_each, g, add)
     row = near.iloc[g]
     e["forces"] = {
         "combination": row.get("combination"),
         "s_m": _r(row["s"], 2),
-        "N_kN": _r(n[g]),
+        "N_kN": _r(nv[g] if not add else n[g]),
         "Mv_kNm": _r(mv[g]),
         "Mh_kNm": _r(mh[g]),
         "V_kN": _r(v[g]),
@@ -522,7 +542,6 @@ def _beam_stop(e, j: BeamJoint, settings, laws: Laws, design, uls, bars, b, h) -
         "T_kNm": _r(torsion[g]),
         "results": int(len(near)),
     }
-    add = rules.tension == "add"
     _shear_terms(e, v_edi[g], sigma[g], (max(area - as_t, 0.0) if add else area) / ai, j.surface, laws)
     _needs(e, as_t, float(need_v[g]), area, add=add)
     crushes = _crushes(e, float((straight + tube.in_wall(torsion)).max()), laws)

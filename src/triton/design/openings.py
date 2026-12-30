@@ -206,12 +206,16 @@ def check_manhole(
                 "length_mm": round(length + 2 * lap * phi),
             }
         # Shear in the strips beside the opening.
-        vmax = float(fu[v].abs().max()) * grow
         d = h - cov - top[1] / 2
         rho = min(top[0], bot[0]) / (1000 * d)
-        nmin = float(fu[n].min())
-        sig = min(max(nmin, 0.0) * 1e3 / (1000 * h), 0.2 * pf.acc_other * conc.fck / pf.gamma_c)
-        vrdc = 0.0 if nmin < 0 else _vrdc(conc.fck, pf.gamma_c, 1000, d, rho, sig)
+
+        # Each result's shear with its own N: the largest the concrete does not carry, else the most used.
+        def alone(ni: float, d=d, rho=rho) -> float:
+            sig = min(max(ni, 0.0) * 1e3 / (1000 * h), 0.2 * pf.acc_other * conc.fck / pf.gamma_c)
+            return 0.0 if ni < 0 else float(_vrdc(conc.fck, pf.gamma_c, 1000, d, rho, sig))
+
+        each = [(float(vi), alone(float(ni))) for vi, ni in zip(fu[v].abs() * grow, fu[n], strict=True)]
+        vmax, vrdc = max(each, key=lambda q: (q[0] > q[1], q[0] if q[0] > q[1] else q[0] / max(q[1], 1e-9)))
         shear: dict[str, Any] = {"V_kN_per_m": round(vmax, 1), "VRd_c_kN_per_m": round(vrdc, 1)}
         if vmax <= vrdc:
             shear["utilisation"] = round(vmax / vrdc, 3) if vrdc else 0.0
@@ -422,10 +426,11 @@ def design_channel(ch: Channel, slab: SlabInput, settings, uls, qp, layers, punc
                 "T": np.abs(f["Mxy"].to_numpy(float)) * width_m,
             }
         )
-        # Per combination and station: the largest sagging and hogging row.
+        # Per combination and station: the largest sagging and hogging row, and the rows with the largest
+        # shear and twist, each with the actions that act with it.
         keep = set()
         for _, g in rows.groupby(["combination", "s"]):
-            keep.update({g["Mv"].idxmax(), g["Mv"].idxmin()})
+            keep.update({g["Mv"].idxmax(), g["Mv"].idxmin(), g["V"].abs().idxmax(), g["T"].idxmax()})
         return rows.loc[sorted(keep)].reset_index(drop=True)
 
     def across_rows(f: pd.DataFrame, sv: np.ndarray) -> pd.DataFrame:
