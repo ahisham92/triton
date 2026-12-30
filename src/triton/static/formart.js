@@ -289,7 +289,7 @@ export const ELEMENT_PAGES = {
     { title: "Faces and cracking", keys: ["front_face", "shear", "crack_width_limit", "crack_width_limit_back"], intro: "Which Plaxis moment sign puts the sea face in tension, and the crack limits of each face." },
   ],
   sheet_pile_wall: [
-    { title: "Section and steel", keys: ["section_name", "steel", "class_from", "use_wel_only", "flange_width", "web_angle", "welded_interlocks"], intro: "The sheet pile section and how its class is found.", art: spwArt },
+    { title: "Section and steel", keys: ["section_name", "steel", "class_from", "use_wel_only", "flange_width", "web_angle", "welded_interlocks", "beta_b", "beta_d"], intro: "The sheet pile section (AZ, AU or PU) and how its class is found.", art: spwArt },
     { title: "Levels and buckling", keys: ["top_level", "firm_soil_level", "buckling_length", "eccentricity", "differential_head", "gamma_m0", "gamma_m1"], intro: "Where the wall is checked from, and its buckling length." },
     { title: "Corrosion and actions", keys: ["corrosion_zones", "vertical_axis", "shear", "along_wall", "ignore"], intro: "Steel lost in each zone, and which Plaxis actions are used." },
   ],

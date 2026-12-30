@@ -1034,7 +1034,7 @@ _HIDDEN = {"hidden": True}
 class SheetPileInput(_Model):
     kind: Literal["sheet_pile_wall"] = "sheet_pile_wall"
     section_name: SheetPileSection = Field(
-        DEFAULT_SHEET_PILE, title="Sheet pile section", description="ArcelorMittal AZ range"
+        DEFAULT_SHEET_PILE, title="Sheet pile section", description="ArcelorMittal AZ, AU or PU range"
     )
     steel: SheetPileGrade | None = Field(None, title="Steel grade", description=_PROJECT_GRADE)
     # Kept so saved projects still open; the section's catalogue values are used.
@@ -1089,6 +1089,23 @@ class SheetPileInput(_Model):
         description="Over 5 m, fy for bending is reduced by ρP (EN 1993-5 5.2.4, Table 5.2).",
     )
     welded_interlocks: bool = Field(False, title="Welded interlocks", description="ρP = 1.0")
+    beta_b: float = Field(
+        0.8,
+        title="βB (U-piles)",
+        gt=0,
+        le=1,
+        description="Reduction of the moduli of U-piles for interlock shear (EN 1993-5 5.2.2 (2), National "
+        "Annex). 0.8 and βD 0.55: Durability's UK example for unwelded, uncrimped single piles. Not used for "
+        "AZ.",
+    )
+    beta_d: float = Field(
+        0.55,
+        title="βD (U-piles)",
+        gt=0,
+        le=1,
+        description="Reduction of the inertia of U-piles for buckling (EN 1993-5 5.2.3 (4)). "
+        "Not used for AZ.",
+    )
     top_level: float | None = _m(
         "Top level of the wall (capping beam soffit)",
         None,

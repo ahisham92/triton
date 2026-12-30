@@ -86,6 +86,9 @@ def _options(wall: SheetPileInput, fy: float, length: float) -> tuple[Options, s
             welded=wall.welded_interlocks,
             flange=wall.flange_width,
             angle=wall.web_angle,
+            kind=sec.kind,
+            beta_b=wall.beta_b if sec.kind == "U" else 1.0,
+            beta_d=wall.beta_d if sec.kind == "U" else 1.0,
         ),
         name,
     )
@@ -244,15 +247,24 @@ def along_wall(f: pd.DataFrame, sec, loss: np.ndarray, fy: float, gamma_m0: floa
     }
 
 
-def summary_table(f, M, V, N, loss, opts: Options, class_from: str = "auto") -> list[dict[str, Any]]:
-    """Durability's Uf summary: the wall's largest Uf for every AZ section and grade, with the
-    actions as designed and the element's corrosion, settings and buckling length."""
+def summary_table(
+    f, M, V, N, loss, opts: Options, class_from: str = "auto", u_beta: tuple[float, float] = (0.8, 0.55)
+) -> list[dict[str, Any]]:
+    """Durability's Uf summary: the wall's largest Uf for every AZ, AU and PU section and grade, with the
+    actions as designed and the element's corrosion, settings and buckling length (``u_beta``: βB, βD of
+    the U-piles)."""
     rows = []
     for name in SECTION_NAMES:
         s = section(name)
         cells = {}
         for grade, fy in SHEET_PILE_GRADES.items():
-            o = Options(**{**opts.__dict__, "fy": fy, "flange": None, "angle": None})
+            bb, bd = u_beta if s.kind == "U" else (1.0, 1.0)
+            o = Options(
+                **{
+                    **opts.__dict__,
+                    **{"fy": fy, "flange": None, "angle": None, "kind": s.kind, "beta_b": bb, "beta_d": bd},
+                }
+            )
             o.class_floor = class_floor(class_from, s, None)
             if np.any(loss >= min(s.tf, s.tw)):
                 cells[grade] = None
@@ -469,7 +481,9 @@ def design_spw(
     if uf_summary:
         out["uf_summary"] = {
             "grades": list(SHEET_PILE_GRADES),
-            "rows": summary_table(f, M_des, V_des, N_des, loss, opts, wall.class_from),
+            "rows": summary_table(
+                f, M_des, V_des, N_des, loss, opts, wall.class_from, (wall.beta_b, wall.beta_d)
+            ),
         }
     return out
 
