@@ -263,6 +263,8 @@ def P(
 
 
 class View:
+    to_scale = True  # False: only tables, not drawn to a scale (no scale under the title)
+
     def __init__(
         self,
         name: str,
@@ -365,6 +367,16 @@ class View:
         length = math.dist(a, b)
         if length < 1.0:
             return
+        # A Revit dimension shows the length: words round it ("ø1200", "13200 (OF 29551)") go as its prefix
+        # and suffix; words that are not the length (a length drawn broken) as the fallback's lines and text.
+        m = re.search(rf"(?<![\d.]){_mm(length)}(?![\d.])", text)
+        revit = (
+            {}
+            if not text or text == _mm(length)
+            else {"prefix": text[: m.start()], "suffix": text[m.end() :]}
+            if m
+            else {"as_lines": True}
+        )
         ux, uy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
         nx, ny = -uy, ux
         a2 = (a[0] + nx * off, a[1] + ny * off)
@@ -404,6 +416,7 @@ class View:
                 "off": round(off, 1),
                 "text": words,
                 "fallback": fb.items,
+                **revit,
             }
         )
 
@@ -432,6 +445,12 @@ class View:
         self.title((x0, y0 - 5 * s), self.heading.upper().replace(": ", " - "))
         for it in self.items[n1:]:
             it["role"] = "title"
+        if not self.to_scale:  # tables only: no "SCALE: 1 : n" under the title
+            self.items = [
+                it
+                for it in self.items
+                if not (it.get("role") == "title" and str(it.get("text", "")).startswith("SCALE"))
+            ]
         n1 = len(self.items)
         lines = [(c, 0.9) for c in self.caption]
         if self.base is not None:
@@ -1778,7 +1797,8 @@ def _table(
     for k, r in enumerate([head, *rows]):
         x = x0
         for w, cell in zip(widths, r, strict=True):
-            v.text((x + pad, y0 - (k + 1) * row_h + (row_h - h) / 2), str(cell), size)
+            if str(cell).strip():  # an empty cell: no text (Revit makes no empty text note)
+                v.text((x + pad, y0 - (k + 1) * row_h + (row_h - h) / 2), str(cell), size)
             x += w
     return total, n * row_h + 4 * s
 
@@ -3355,6 +3375,7 @@ def _marks_view(d: dict[str, Any], beams: list[dict[str, Any]], st: DrawingSetti
     if not tables:
         return None
     v = View(f"{d['element']} - bar marks", f"{d['element']}: additional bar marks", 100, d["element"], None)
+    v.to_scale = False  # tables: no scale under the title
     s = v.scale
     head = ["MARK", "BARS", "L (mm)", "LAYER", "STRIP", "X (m)", "Y (m)"]
     x = 0.0
@@ -4746,6 +4767,18 @@ def _approach_views(a: dict[str, Any]) -> list[View]:
     slab_bottom = -drop + bt
     x0 = joint
     v.rect("concrete", (x0, slab_bottom), (x0 + L, slab_bottom + h))
+    # The dimensions, and the words clear to the right of them (past the dimension lines and figures).
+    v.dim((x0 + L, slab_bottom + h), (x0 + L, slab_bottom), 6 * v.scale)
+    x_words = box(v.items[-1:])[2] + 2 * v.scale
+    x_ledge = P + 100
+    if P and D:
+        v.dim((0, -drop - D), (P, -drop - D), -3 * v.scale)
+        v.dim((P, -drop), (P, -drop - D), 3 * v.scale)
+        x_ledge = box(v.items[-1:])[2] + 2 * v.scale
+
+    def up(words: str) -> str:  # in capitals as the other views, bars as the office writes them ("ø12 @150")
+        return re.sub(r"Ø(\d+) @ ([\d.]+)", r"Ø\1 @\2", words).upper().replace("Ø", "ø")
+
     # Main bars along the slab.
     for face, y, cover in (
         ("bottom", slab_bottom, a.get("cover_bottom_mm") or 75),
@@ -4762,9 +4795,9 @@ def _approach_views(a: dict[str, Any]) -> list[View]:
             for xk in _grid(x0 + 50, x0 + L - 50, dist[1], dist[1] / 2):
                 v.bar(dist[0], (xk, yd))
         v.text(
-            (x0 + L + 100, yb - 40),
-            f"{face.capitalize()} Ø{bar[0]} @ {bar[1]:.0f} (main), "
-            f"{(a.get('distribution') or {}).get(face) or ''} across",
+            (x_words, yb - 40),
+            f"{face.upper()} ø{bar[0]} @{bar[1]:.0f} IN X DIRECTION"
+            + (f", ø{dist[0]} @{dist[1]:.0f} IN Y DIRECTION" if dist else ""),
         )
     # Ledge tie: a U-bar from the beam, round the tip, back into the beam.
     tie = _bar_of(led.get("tie"))
@@ -4776,22 +4809,19 @@ def _approach_views(a: dict[str, Any]) -> list[View]:
         v.line(k, (-anchor, yt), (P - c, yt))
         v.line(k, (P - c, yt), (P - c, yl))
         v.line(k, (P - c, yl), (-anchor / 2, yl))
-        v.text((P + 100, -drop - D / 2), f"Ledge tie U-bars {led['tie']}, 45Ø into the beam")
+        v.text((x_ledge, -drop - D / 2), up(f"Ledge tie U-bars {led['tie']}, 45Ø into the beam"))
     links = led.get("links")
     if links:
-        v.text((P + 100, -drop - D / 2 - 6 * v.scale), f"Ledge links: {links}")
+        v.text((x_ledge, -drop - D / 2 - 6 * v.scale), up(f"Ledge links: {links}"))
     hang = _bar_of(led.get("hanger"))
     if hang:
         kh = bar_key(hang[0])
         xh = -(led.get("cover_mm") or 50) - hang[0] / 2 - 60
         v.line(kh, (xh, -60), (xh, -drop - D - 300))
-        v.text((-beam, -drop - D - 400 - 12 * v.scale), f"Hanger bars in the rear beam: {led['hanger']}")
-    v.dim((x0 + L, slab_bottom + h), (x0 + L, slab_bottom), 6 * v.scale)
-    if P and D:
-        v.dim((0, -drop - D), (P, -drop - D), -3 * v.scale)
-        v.dim((P, -drop), (P, -drop - D), 3 * v.scale)
+        v.text((-beam, -drop - D - 400 - 12 * v.scale), up(f"Hanger bars in the rear beam: {led['hanger']}"))
     v.caption.append(
         f"Slab {_mm(h)} thick, {a['length_m']:g} m to the slab on grade; "
+        "bars in X direction lie in this section, in Y direction parallel to the rear beam; "
         f"joint {_mm(joint)} at the rear beam; "
         f"ledge {_mm(P)} x {_mm(D)}"
         + (
