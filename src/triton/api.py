@@ -42,8 +42,10 @@ from . import (
     matrix,
     method,
     package,
+    pdfsheets,
     revit,
     sequence,
+    sheets,
     site3d,
     trials,
     views,
@@ -1844,6 +1846,15 @@ def _drawings(
             "Nothing to draw: no designed pile, combi wall, diaphragm wall, beam or slab"
             + (" among the picked elements." if suffix else "."),
         )
+    # The issue sheets (PDF, the DXF's sheet layout; in the .crm for placing the views on Revit sheets).
+    data["sheets"] = sheets.compose(
+        data,
+        project.info,
+        project.drawings,
+        section.name,
+        [(w.name, w.level) for w in section.site.water_levels],
+        sheets.kinds_of(results),
+    )
     name = drawings.safe_name(" ".join(x for x in (project.info.name, section.name + suffix) if x)).replace(
         " ", "_"
     )
@@ -1869,13 +1880,33 @@ def drawings_for_autocad(
     section_id: str,
     element: Annotated[list[str] | None, Query()] = None,
     elements: str | None = None,
+    layout: Literal["sheets", "model"] = "sheets",
 ) -> Response:
-    """The same drawings as an AutoCAD DXF, one layer per bar size."""
+    """The same drawings as an AutoCAD DXF, one layer per bar size: the issue sheets side by side in
+    paper mm (1 unit = 1 mm on the sheet), or with ?layout=model each view 1:1 in mm as before."""
     name, data = _drawings(project_id, section_id, element, elements)
     return Response(
-        dxf.to_dxf(data),
+        dxf.to_dxf(data, layout=layout),
         media_type="application/dxf",
-        headers={"Content-Disposition": f'attachment; filename="{name}.dxf"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{name}{"-model" if layout == "model" else ""}.dxf"'
+        },
+    )
+
+
+@app.get(SECTION + "/design/drawings.pdf")
+def drawings_as_pdf(
+    project_id: str,
+    section_id: str,
+    element: Annotated[list[str] | None, Query()] = None,
+    elements: str | None = None,
+) -> Response:
+    """The drawings on issue sheets (frame and title column, views at their scales), a PDF page each."""
+    name, data = _drawings(project_id, section_id, element, elements)
+    return Response(
+        pdfsheets.to_pdf(data),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{name}-drawings.pdf"'},
     )
 
 
