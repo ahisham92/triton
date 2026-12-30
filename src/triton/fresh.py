@@ -103,6 +103,8 @@ def _settings_left_out(project: Project) -> dict:
     out: dict = {"joints": True, "construction_joints": True}  # the latter in the elements' own parts
     if project.design.reinforcement.slab_min_bar_spacing is None:
         out["reinforcement"] = {"slab_min_bar_spacing"}
+    if off := {k for k in ("shift_rule", "min_eccentricity") if not getattr(project.design.piles, k)}:
+        out["piles"] = off
     if project.design.partial_factors.national_annex == "eurocode":
         out["partial_factors"] = {"national_annex"}
     return out
@@ -114,6 +116,7 @@ SLAB_SECOND_PASS_RULE = "deck strips failing the check with both faces' bars get
 SLAB_Y_DEPTH_RULE = "the Y bars sit inside the X layer's largest bar, not their own size"
 PILE_LINKS_RULE = "pile links: pitch 100, 150 or 200; least link steel of the sizes that pass"
 PILE_TOP_RULE = "forces at the pile top level itself, between the Plaxis points"
+PILE_OWN_CAGE_RULE = "a cage set by the user is the one at the pile head, never a lighter one"
 BEAM_BARS_RULE = "beam bars: even, top as many as bottom; layers behind: same count, half or 2"
 PLATE_CHECK_RULE = (
     "independent check: plate axis directions, bar depths of shear and punching, layers in cracks"
@@ -253,6 +256,10 @@ def fingerprint(project: Project, section: Section, workbook: dict[str, Any] | N
             # A pile with no Plaxis point at its top level is read there, between the points below and
             # above (2026-12-30): piles and combi walls with a top level ask for a redesign.
             value = [value, PILE_TOP_RULE]
+        if isinstance(element, (PileInput, CombiWallInput)) and section.user_cages.get(name):
+            # The zones down the pile started with a lighter cage where the user's was heavier than the loads
+            # need (2026-12-30): piles and combi walls with a cage of the user's ask for a redesign.
+            value = [value, PILE_OWN_CAGE_RULE]
         if isinstance(element, BeamInput):
             # The first layers of top and bottom bars have the same count, so each link leg ties a
             # top bar and the bottom bar under it, and a layer behind holds the same count, half of it

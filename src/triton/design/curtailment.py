@@ -14,6 +14,10 @@ Two ways to choose the runs:
 * ``standard_lengths``: as many bars as possible with a standard cut length
   (e.g. 6, 8, 9, 12 m), then least weight.
 
+With the shift rule (a pile setting, EN 1992-1-1 9.2.1.3) the bars just below each step
+also carry the N and M up to ``piles.tension_shift`` above it, the bars that end there
+counted less and less over their lap (9.2.1.3(3), ``piles.passed_on``).
+
 Every bar is at most the longest bar length, and at laps the steel of both
 cages is at most 8% of the concrete (EN 1992-1-1 9.5.2(3)).
 """
@@ -28,7 +32,17 @@ import pandas as pd
 
 from ..materials import STEEL_DENSITY
 from ..project import DesignSettings, PileInput
-from .piles import MAX_RATIO_AT_LAPS, Arrangement, _families, _utilisation, crack_utilisation, design_top
+from .piles import (
+    MAX_RATIO_AT_LAPS,
+    Arrangement,
+    _families,
+    _utilisation,
+    crack_utilisation,
+    design_top,
+    passed_on,
+    shared_utilisation,
+    tension_shift,
+)
 
 STEP = 0.05  # m, level grid
 LENGTH_STEP = 0.25  # m, run lengths tried for least steel
@@ -137,6 +151,8 @@ def curtail(
     ac = math.pi * pile.diameter**2 / 4
     volume = ac / 1e6 * (head - toe)
 
+    reach = math.ceil(tension_shift(pile, settings, top_cage) / STEP - 1e-9) if pr.shift_rule else 0
+
     cages = _cages(pile, settings, top_cage, area_min)
     ok, band_util = {}, {}
     for c in cages:
@@ -148,7 +164,7 @@ def curtail(
         worst = np.maximum(strength, crack)
         band_util[c] = (strength, crack)
         ok[c] = np.concatenate([[0], np.cumsum(worst > aim + 1e-9)])  # failing bands before each index
-    cages = _prune(cages, ok)
+    cages = _prune(cages, ok, top_cage)
     if max_cages is not None and len(cages) > max_cages:
         cages = _spread(cages, top_cage, max_cages)
 
@@ -159,6 +175,32 @@ def curtail(
         return (head_may_fail and p == 0 and c == top_cage) or bad[e] - bad[p] == 0
 
     coupled = {top_cage} if head_couplers else set()
+
+    def steps(prev: Arrangement, c: Arrangement) -> np.ndarray:
+        """At each level index, the worst utilisation of the step from ``prev`` to ``c`` there under the
+        results up to the shift above it."""
+        ends = tuple(0.0 for _ in prev.rings) if prev in coupled else _laps(settings, prev, prev)
+        up, low = band_util[prev][0], band_util[c][0]
+        out = np.zeros(n_bands + 1)
+        for j in range(1, reach + 1):  # the j-th band above the step, shifted down as far as it goes
+            r = passed_on([g.area for g in prev.rings], ends, (reach - j + 1) * STEP)
+            both = shared_utilisation(up[: n_bands + 1 - j], low[: n_bands + 1 - j], r)
+            out[j:] = np.maximum(out[j:], both)
+        return out
+
+    step_memo: dict[tuple[int, int], np.ndarray] = {}
+
+    def step_ok(prev: Arrangement, c: Arrangement, p: int) -> bool:
+        if not reach or prev is c:
+            return True
+        key = (id(prev), id(c))
+        if key not in step_memo:
+            step_memo[key] = steps(prev, c)
+        return step_memo[key][p] <= aim + 1e-9
+
+    def at_step(prev: Arrangement, r: Run) -> float:
+        return float(steps(prev, r.cage)[round((head - r.top) / STEP)])
+
     runs = _search(
         pr,
         settings,
@@ -170,6 +212,9 @@ def curtail(
         coupled=coupled,
         into_slab=into_slab,
         length_step=length_step,
+        head_cage=top_cage,
+        step_ok=step_ok,
+        min_bands=reach,
     )
     unified = _search(
         pr, settings, [top_cage], fits, n_bands, head, ac, least=True, coupled=coupled, into_slab=into_slab
@@ -200,7 +245,12 @@ def curtail(
         "head_level": round(head, 2),
         "toe_level": round(toe, 2),
         "length_m": round(head - toe, 2),
-        "runs": [_run_dict(r, band_util, head) for r in runs],
+        "runs": [
+            _run_dict(r, band_util, head)
+            if not reach or i == 0 or runs[i - 1].cage == r.cage
+            else _run_dict(r, band_util, head, at_step(runs[i - 1].cage, r))
+            for i, r in enumerate(runs)
+        ],
         "weight_kg": round(weight, 1),
         "steel_ratio_kg_m3": round(weight / volume, 1),
         "unified_weight_kg": None if unified_weight is None else round(unified_weight, 1),
@@ -220,8 +270,9 @@ def _spread(cages: list[Arrangement], top_cage: Arrangement, n: int) -> list[Arr
     return rest + ([top_cage] if top_cage in cages else [])
 
 
-def _prune(cages: list[Arrangement], ok: dict) -> list[Arrangement]:
-    """Drop cages that are heavier than another cage that works everywhere they do."""
+def _prune(cages: list[Arrangement], ok: dict, top_cage: Arrangement) -> list[Arrangement]:
+    """Drop cages that are heavier than another cage that works everywhere they do. The head cage stays: one
+    set by the user can be heavier than the loads need."""
     keep = []
     for c in cages:
         works = ok[c][1:] == ok[c][:-1]
@@ -234,7 +285,7 @@ def _prune(cages: list[Arrangement], ok: dict) -> list[Arrangement]:
             and np.all((ok[d][1:] == ok[d][:-1]) | ~works)
             for d in cages
         )
-        if not dominated:
+        if not dominated or c == top_cage:
             keep.append(c)
     return keep
 
@@ -251,6 +302,9 @@ def _search(
     coupled=frozenset(),
     into_slab=0.0,
     length_step=LENGTH_STEP,
+    head_cage: Arrangement | None = None,
+    step_ok=lambda prev, c, p: True,
+    min_bands=0,
 ) -> list[Run] | None:
     """Best sequence of runs from the head (index 0) to the toe (index n_bands).
 
@@ -258,7 +312,7 @@ def _search(
     tries about a million runs, and hashing cages and building runs took most of the time."""
     standard_mode = pr.curtailment == "standard_lengths" and not least
     standard = tuple(pr.standard_bar_lengths)
-    min_q = max(1, round(pr.min_zone_length / STEP))
+    min_q = max(1, round(pr.min_zone_length / STEP), min_bands)
     q_step = round(length_step / STEP)
     max_len = pr.max_bar_length
     lap_limit = MAX_RATIO_AT_LAPS * ac * (1 + 1e-9)
@@ -290,6 +344,10 @@ def _search(
                 if prev is not None and not below[prev][ci]:
                     continue
                 c = cages[ci]
+                if prev is None and head_cage is not None and c != head_cage:
+                    continue
+                if prev is not None and not step_ok(cages[prev], c, p):
+                    continue
                 lap = laps[ci]
                 above = head_above[ci] if p == 0 else ()
                 ext = max(lap) + max(above, default=0.0)
@@ -354,11 +412,12 @@ def _search(
     return runs[::-1]
 
 
-def _run_dict(r: Run, band_util: dict, head: float) -> dict:
+def _run_dict(r: Run, band_util: dict, head: float, step: float = 0.0) -> dict:
+    """``step``: the utilisation the shift rule gives where its bars take over."""
     p = round((head - r.top) / STEP)
     e = round((head - r.bottom) / STEP)
     strength, crack = band_util[r.cage]
-    util = float(strength[p:e].max()) if e > p else 0.0
+    util = max(float(strength[p:e].max()) if e > p else 0.0, step)
     crack_util = float(crack[p:e].max()) if e > p else 0.0
     return {
         "top": r.top,

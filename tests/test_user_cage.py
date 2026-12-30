@@ -9,7 +9,7 @@ from test_design import pile_sheets, xlsx_bytes
 
 from triton.api import app
 from triton.design.piles import design_pile
-from triton.project import DesignSettings, PileInput, UserCage
+from triton.project import Casing, DesignSettings, PileInput, UserCage
 
 
 def check(cage, **pile):
@@ -28,6 +28,15 @@ def test_a_cage_set_by_the_user_is_checked_as_it_is():
     assert heavy.arrangement.label == "26Ø32 + 26Ø25 + 13Ø25" and heavy.arrangement.rows == 2.5
     assert heavy.utilisation < 1 and heavy.passed
     assert heavy.to_dict()["user_set"] and not auto.to_dict()["user_set"]
+
+
+def test_a_cage_heavier_than_needed_is_still_the_one_at_the_head():
+    # No crack width check (a casing all the way), so much lighter bars carry the loads.
+    casing = Casing(role="crack_only", top_level=1.0, bottom_level=-30.0)
+    d = check(UserCage(rows=2.5, count=26, diameter=32, inner_diameter=25), casing=casing)
+    runs = d.curtailment["runs"]
+    assert runs[0]["cage"]["label"] == d.arrangement.label == "26Ø32 + 26Ø25 + 13Ø25"
+    assert runs[-1]["cage"]["area_mm2"] < runs[0]["cage"]["area_mm2"]  # still reduced below
 
 
 def test_a_user_cage_breaking_the_spacing_rules_fails_and_says_why():
