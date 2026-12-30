@@ -49,3 +49,18 @@ def test_field_strips_fill_wider_gaps_between_column_strips():
     assert _covered(zones) == [(-1.1, 7.1)]
     field = [z for z in zones if z["label"] == "field bars"]
     assert [tuple(z["y_m"]) for z in field] == [(1.1, 4.9)]
+
+
+def test_column_strips_of_close_pile_lines_are_one_and_no_strips_overlap():
+    # Pile lines 0.7 m and 1.5 m apart (a corner): their 2.2 m column strips overlap. As the design takes
+    # them, one column strip over all three and no field strip between, so no bars are issued twice.
+    zones = _strip_zones(_deck([-2.1, -1.4, 0.1, 3.7], (-6.1, 6.0)))["top_x"]
+    spans = sorted((tuple(z["y_m"]), z["label"]) for z in zones)
+    assert _covered(zones) == [(-6.1, 6.0)]
+    for (a, _), (b, _) in zip(spans, spans[1:], strict=False):
+        assert b[0] >= a[1] - 1e-9, (a, b)  # touching, never overlapping
+    assert spans == [
+        ((-6.1, 1.2), "column bars"),
+        ((1.2, 2.6), "field bars"),
+        ((2.6, 6.0), "column bars"),
+    ]
