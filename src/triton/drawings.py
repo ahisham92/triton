@@ -1633,6 +1633,8 @@ def _beam_views(
     if phi:
         e = cover + phi / 2
         v.leader((W / 2 - e, H / 4), (x_lab, H / 4 + 1.5 * sc), _links_words(links))
+    if not phi and b["bars"]:  # none in the design: said where they would be (the caption says why)
+        v.leader((W / 2 - cover, H / 4), (x_lab, H / 4 + 1.5 * sc), "NO LINKS DESIGNED: CHECK", 1.0)
     if "sides" in groups:
         right = [x for x in groups["sides"]["bars"] if x["y_mm"] > 0] or groups["sides"]["bars"]
         tip = min(right, key=lambda x: (abs(x["z_mm"] + H / 8), -x["y_mm"]))
@@ -2377,6 +2379,9 @@ def _elevation_parts(
             v.leader(tip, at, words)
             if more:
                 v.text((at[0], y - 3.2 * s), more, 0.8)
+        if not sp and b.get("bars"):  # no links in the design: said where they would run
+            words = "NO LINKS DESIGNED: CHECK"
+            v.leader((first, 0.0), (x_end - _tw(v, words), -H / 2 - 6 * s), words, 1.0)
         # The levels, right of the part.
         if top is not None:
             x = pb + (6 if pb > length - 1.0 else 9) * s
@@ -5055,6 +5060,39 @@ def _layers_of(items: list[dict[str, Any]]) -> set[str]:
     return out
 
 
+def _flagged(views: list[View], e: dict[str, Any] | None, what: str = "") -> list[View]:
+    """The views of an element whose design did not pass or lacks bars (``design.export``'s ``passed`` and
+    ``failing``), drawn as designed, with a CHECK note over each drawing (wrapped to its width) and why in
+    the caption (in full under the first view, the others pointing to it)."""
+    import textwrap
+
+    if not e or not views or (e.get("passed") is not False and not e.get("failing")):
+        return views
+    u = e.get("utilisation")
+    over = f", utilisation {u:.2f}" if isinstance(u, (int, float)) and u > 1 else ""
+    state = " ".join(
+        f"{what} {'design not passed' if e.get('passed') is False else 'design incomplete'}".split()
+    )
+    note = f"CHECK: {state}{over} - see note below".upper()
+    why = "; ".join(str(x).rstrip(". ") for x in e.get("failing") or []) or "see the design report"
+    full = f"CHECK: {state}{over}: {why}. Drawn as designed: to be resolved before construction"
+    for k, v in enumerate(views):
+        if v._done:  # framed already (a beam elevation, sized to its sheet): framed again with the note
+            v.items, v._done = [i for i in v.items if "role" not in i], False
+        if not v.items:
+            continue
+        s = v.scale
+        x0, _, x1, y1 = box(v.items)
+        width = (x1 - x0) / s  # on paper (mm)
+        lines = textwrap.wrap(note, max(24, int(width / (CHAR_W * TEXT_MM))))
+        for i, words in enumerate(lines):
+            v.text((x0, y1 + 2 * s + (len(lines) - 1 - i) * 1.4 * TEXT_MM * s), words, 1.0)
+        line = full if k == 0 else f"CHECK: {state}{over}: see the note under {views[0].name}"
+        room = max(width + 10, 0.8 * TEXT_MM * 1.6 * len(v.heading))
+        v.caption += textwrap.wrap(line, max(30, int(room / (0.8 * TEXT_MM * 0.9))))
+    return views
+
+
 def drawings(
     project_name: str,
     results: dict[str, Any],
@@ -5083,21 +5121,24 @@ def from_cages(
     data = with_marks(without_outside(data))
     views: list[View] = _layout_view(data, settings)
     for p in data["piles"]:
-        views += _pile_views(p, settings)
-        views += _combi_views(p)  # a combi wall's king pile, after its infill's sheet (none for a pile)
+        views += _flagged(_pile_views(p, settings), p)
+        # a combi wall's king pile, after its infill's sheet (none for a pile)
+        views += _flagged(_combi_views(p), p.get("tube"), "steel tube")
     for w in data.get("diaphragm_walls") or []:
         views += _dwall_views(w, settings)
     for b in data["beams"]:
         # A corner part's beam (and deck) in its own axes, with the piles turned into them.
         local = piles_in(data["piles"], b.get("frame"))
-        own = _beam_elevation_views(b, local, settings) + _beam_views(b, settings, local)
+        own = _flagged(_beam_elevation_views(b, local, settings) + _beam_views(b, settings, local), b)
         if b.get("frame"):
             for v in own:
                 v.caption.append(_frame_words(b["frame"]))
         views += own
     for d in data["slabs"]:
         local = piles_in(data["piles"], d.get("frame"))
-        slab = _slab_views(d, local, settings, [b for b in data["beams"] if _part_name(b) == _part_name(d)])
+        slab = _flagged(
+            _slab_views(d, local, settings, [b for b in data["beams"] if _part_name(b) == _part_name(d)]), d
+        )
         if d.get("frame"):
             for v in slab:
                 v.caption.append(_frame_words(d["frame"]))
@@ -5118,7 +5159,7 @@ def from_cages(
             v.group = "slab"
         views += slab
     for a in data.get("approach") or []:
-        views += _approach_views(a)
+        views += _flagged(_approach_views(a), a)
     out = [v.as_dict() for v in views]
     # The bollard sections go after their beam's section.
     for x in extra or []:

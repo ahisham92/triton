@@ -212,7 +212,7 @@ def test_the_casing_is_drawn_marked_and_named_on_the_elevation_and_the_sections_
         i["h"] >= 2.5 * v["scale"] - 0.1
         for v in (el, sec)
         for i in v["items"]
-        if i["type"] == "text" and "CASING" in i["text"]
+        if i["type"] == "text" and "role" not in i and "CASING" in i["text"]
     )
 
 
@@ -227,3 +227,114 @@ def test_a_section_below_the_casing_has_none():
     vs = views(pile_cages("x", {"piles": [cased()]}))
     a, b = (next(v for v in vs if v["name"] == f"Pile(1) - section {k}") for k in "AB")
     assert "STEEL CASING t= 16 S355" in texts(a) and not any("CASING" in t for t in texts(b))
+
+
+# --- PILE-05 / PB-03: a design that did not pass, or lacks bars, is flagged -------------------------------
+
+
+def checks(v: dict) -> list[dict]:
+    """The lines of the CHECK note drawn on a view (not its caption)."""
+    items = v["items"]
+    at = next(
+        (k for k, i in enumerate(items) if "role" not in i and str(i.get("text")).startswith("CHECK")), None
+    )
+    if at is None:
+        return []
+    out = [items[at]]
+    for i in items[at + 1 :]:
+        if i["type"] != "text" or "role" in i or i["at"][0] != items[at]["at"][0]:
+            break
+        out.append(i)
+    return out
+
+
+def test_a_pile_that_did_not_pass_is_drawn_with_a_check_note_and_why():
+    why = [
+        "No cage within the 4% steel limit carries the loads: the strongest one reaches 1.05.",
+        "QP crack.",
+    ]
+    p = pile_result([run(2.0, -2.0, 1.0, 5.0), run(-2.0, -20.0, 0.0, 18.0)], passed=False)
+    p |= {"utilisation": 1.049, "failure": why}
+    (c,) = pile_cages("x", {"piles": [p]})["piles"]
+    assert c["passed"] is False and c["utilisation"] == 1.049 and c["failing"] == why
+    vs = views(pile_cages("x", {"piles": [p]}))
+    el, a, b = vs
+    for v in vs:
+        (note, *more) = checks(v)
+        words = " ".join(t["text"] for t in [note, *more])
+        assert "DESIGN NOT PASSED, UTILISATION 1.05" in words
+        assert all(t["h"] >= 2.5 * v["scale"] - 0.1 for t in [note, *more])  # 2.5 mm on paper at least
+        # Over the drawing, inside its frame.
+        frame = next(i for i in v["items"] if i.get("role") == "frame")
+        assert frame["a"][1] < note["at"][1] < frame["b"][1] or frame["b"][1] < note["at"][1] < frame["a"][1]
+    cap = " ".join(el["caption"])
+    assert "CHECK: design not passed, utilisation 1.05" in cap and "strongest one reaches 1.05" in cap
+    assert "QP crack" in cap
+    assert any("see the note under Pile(1) - elevation" in c for c in [" ".join(a["caption"])])
+
+
+def test_a_pile_that_passed_has_no_check():
+    (c,) = pile_cages("x", {"piles": [pile_result()]})["piles"]
+    assert c["passed"] is True and c["failing"] == []
+    assert not any(checks(v) for v in views(pile_cages("x", {"piles": [pile_result()]})))
+
+
+def test_a_king_pile_tube_that_did_not_pass_is_flagged_on_the_combi_elevation_only():
+    from test_drawings_combi import cages, infill
+
+    p = infill()
+    gov = "N/Aeff + M/Weff ≤ fy/γM0"
+    p["tube"] |= {"passed": False, "utilisation": 1.128, "failing": [f"governing: {gov} at -27.37 m"]}
+    p |= {"passed": True, "utilisation": 0.99, "failing": []}
+    out = from_cages(cages(p), DrawingSettings())["views"]
+    combi = next(v for v in out if v["name"] == "Combi Wall - elevation")
+    assert "STEEL TUBE DESIGN NOT PASSED" in " ".join(t["text"] for t in checks(combi))
+    assert gov in " ".join(combi["caption"])
+    assert not any(checks(v) for v in out if v["name"] != "Combi Wall - elevation")
+    # The bar file takes the tube's own check from the wall's result.
+    from triton.design.export import _check
+
+    tube = {"passed": False, "utilisation": 1.128, "governing": {"check": gov, "z": -27.37}}
+    assert _check(tube)["failing"] == [f"governing: {gov} at -27.37 m"]
+
+
+def test_a_beam_with_no_links_designed_says_so_where_they_go():
+    shear = {"passed": False, "utilisation": None, "notes": ["Ø12 links would be closer than 75 mm."]}
+    beam = {
+        "element": "Front Beam",
+        "kind": "front_beam",
+        "along": "Y",
+        "start_m": 0.0,
+        "end_m": 8.0,
+        "centre_m": 0.0,
+        "width_mm": 2000.0,
+        "depth_mm": 1500.0,
+        "cover_mm": 75.0,
+        "cage": {"label": "", "bars": [[y, z, 25] for y in (-900, 900) for z in (-650, 650)]},
+        "shear": shear,
+        "passed": False,
+        "utilisation": 1.0,
+    }
+    (b,) = pile_cages("x", {"beams": [beam]})["beams"]
+    assert b["links"] is None and b["passed"] is False
+    assert b["failing"] == [
+        "shear check not passed: Ø12 links would be closer than 75 mm.",
+        "no links in the design results, none drawn",
+    ]
+    d = data()
+    d["beams"][0] |= {"links": None, "passed": False, "utilisation": 1.0, "failing": b["failing"]}
+    out = [v for v in from_cages(d, DrawingSettings())["views"] if v["element"] == "Front Beam"]
+    for v in out:
+        words = texts(v)
+        assert "NO LINKS DESIGNED: CHECK" in words and checks(v), v["name"]
+        assert not any(w.startswith("LINKS ø") for w in words)
+        assert all(
+            i["h"] >= 2.5 * v["scale"] - 0.1
+            for i in v["items"]
+            if i["type"] == "text" and "role" not in i and "NO LINKS" in i["text"]
+        )
+        assert all(i["h"] >= 2.5 * v["scale"] - 0.1 for i in checks(v))
+    first = " ".join(out[0]["caption"])
+    assert "CHECK: design not passed: shear check not passed: Ø12 links would be closer than 75 mm" in first
+    # A beam that passed with its links: no note.
+    assert not any(checks(v) for v in views(data(), "Front Beam"))

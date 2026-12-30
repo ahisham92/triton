@@ -39,6 +39,10 @@ Slabs (``slabs``): per face and direction, the basic mesh and each zone of
 added bars (a plan rectangle), layer by layer with the distance of each layer
 from its face (mm), and the shear link zones.
 
+Each pile, king pile tube, beam, slab and approach slab says whether its design
+passed (``passed``, ``utilisation``) and, where it did not or lacks bars, why
+(``failing``): the drawings flag it on its views.
+
 Coordinates stay in the Plaxis model system; the script maps them to the
 Revit project base point.
 """
@@ -76,7 +80,7 @@ def pile_cages(
         if a is None:
             continue
         if part == "infill" and p["element"] in walls:
-            tube = _tube(walls[p["element"]], results)
+            tube = {**_tube(walls[p["element"]], results), **_check(walls[p["element"]].get("tube"))}
         else:
             tube = None
         runs = c.get("runs") or [_single_run(p)]
@@ -110,6 +114,7 @@ def pile_cages(
                     for z in (p.get("shear") or {}).get("zones") or []
                 ],
                 "user_set": bool(p.get("user_set")),
+                **_check(p),
                 "runs": [
                     {
                         "top_m": r["top"],
@@ -396,6 +401,7 @@ def _approach(a: dict[str, Any]) -> dict[str, Any]:
         "cover_top_mm": a.get("cover_top_mm"),
         "cover_bottom_mm": a.get("cover_bottom_mm"),
         "joint_mm": a.get("joint_mm"),
+        **_check(a),
         "bottom": {k: (a["bending"].get("bottom") or {}).get(k) for k in ("bars", "phi", "spacing_mm")},
         "top": {k: (a["bending"].get("top") or {}).get(k) for k in ("bars", "phi", "spacing_mm")},
         "distribution": {f: (a.get("distribution") or {}).get(f, {}).get("bars") for f in ("bottom", "top")},
@@ -419,6 +425,33 @@ def _approach(a: dict[str, Any]) -> dict[str, Any]:
             "links": (led.get("links") or {}).get("bars"),
             "hanger": (led.get("hanger") or {}).get("bars"),
         },
+    }
+
+
+def _check(d: dict[str, Any] | None, lacking: list[str] | None = None) -> dict[str, Any]:
+    """Whether an element's design passed (``passed``, ``utilisation``) and, where it did not or lacks bars,
+    why in plain words (``failing``: the design's own reasons, else each check that did not pass, else
+    the governing one where the result names it), so the drawings say so on its views."""
+    d = d or {}
+    why = [str(x) for x in d.get("failure") or [] if x]
+    if d.get("passed") is False and not why:
+        for k, v in d.items():
+            if isinstance(v, dict) and v.get("passed") is False:
+                u = v.get("utilisation")
+                notes = [str(n) for n in v.get("notes") or [] if n]
+                why.append(
+                    f"{k.replace('_', ' ')} check not passed"
+                    + (f" (utilisation {u:.2f})" if isinstance(u, (int, float)) else "")
+                    + (f": {notes[0]}" if notes else "")
+                )
+    g = d.get("governing") if isinstance(d.get("governing"), dict) else {}
+    if d.get("passed") is False and not why and g.get("check"):
+        z = g.get("z")
+        why.append(f"governing: {g['check']}" + (f" at {z:+.2f} m" if isinstance(z, (int, float)) else ""))
+    return {
+        "passed": d.get("passed"),
+        "utilisation": d.get("utilisation"),
+        "failing": why + list(lacking or []),
     }
 
 
@@ -500,6 +533,7 @@ def _beam(b: dict[str, Any]) -> dict[str, Any]:
             if face in ("top", "bottom") and isinstance(t, dict)
         },
         "rooms": [_room(rm) for rm in b.get("rooms") or [] if rm.get("section")],
+        **_check(b, [] if link else ["no links in the design results, none drawn"]),
     }
 
 
@@ -579,6 +613,7 @@ def _slab(d: dict[str, Any]) -> dict[str, Any]:
         "box_m": d.get("box"),
         "voids": _voids(d.get("voids")),
         "construction_joints": joints_for_drawing(d),
+        **_check(d),
         "faces": faces,
         "links": [
             {
