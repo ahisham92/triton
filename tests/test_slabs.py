@@ -562,6 +562,7 @@ def test_an_empty_least_spacing_keeps_stored_designs_fresh():
     old = p.design.model_dump(mode="json", exclude={"joints", "construction_joints"})
     del old["reinforcement"]["slab_min_bar_spacing"]
     del old["partial_factors"]["national_annex"]  # none: as before it existed
+    del old["piles"]["shift_rule"], old["piles"]["min_eccentricity"]  # both off: the same
     assert before == _hash(old)
     p.design.reinforcement.slab_min_bar_spacing = 150
     assert fingerprint(p, Section(), None)["design settings"] != before
