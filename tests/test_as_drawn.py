@@ -171,7 +171,7 @@ def test_a_beam_that_fails_says_where_and_by_how_much():
     (f,) = fails(d, "Link spacing")
     assert f["has"] == 700 and f["limit"] == 600
     assert fails(d, "Bending with axial force") and fails(d, "Restraint cracking")
-    assert "links' own leg" in fails(d, "Minimum steel across the beam, bottom")[0]["where"]
+    assert "links' own leg" in fails(d, "Minimum transverse steel, bottom")[0]["where"]
 
 
 def test_each_length_of_a_beam_is_checked_with_its_own_bars():

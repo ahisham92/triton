@@ -1314,9 +1314,7 @@ def _link_design(
         if s > s_max + 1e-6:
             findings.append(dr.finding("Link spacing", name, s, s_max, "mm", "9.2.2(6), 9.2.3(3)"))
         if gap > leg_gap_max + 1e-6:
-            findings.append(
-                dr.finding("Gap between link legs across the beam", name, gap, leg_gap_max, "mm", "9.2.2(8)")
-            )
+            findings.append(dr.finding("Gap between link legs", name, gap, leg_gap_max, "mm", "9.2.2(8)"))
         rho_w = legs * a_leg / (b * s)
         if rho_w < rho_w_min * (1 - 1e-6):
             findings.append(
@@ -1581,7 +1579,7 @@ def transverse_design(
                 what = "the links' own leg" if by_links[f] else out[f]["label"]
                 out["findings"].append(
                     dr.finding(
-                        f"Minimum steel across the beam, {f}",
+                        f"Minimum transverse steel, {f}",
                         what,
                         o[0],
                         as_min,

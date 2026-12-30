@@ -138,7 +138,7 @@ def judge(beam: BeamInput, settings: DesignSettings, q: DrawnBeamZone, r: dict, 
     out += [{**f, "where": at(f["where"])} for f in sh.get("findings") or []]
     tr = r["transverse"]
     g = tr.get("governing") or {}
-    f = dr.capacity("Bending across the beam", at(f"at {g.get('s', 0):g} m"), tr["utilisation"], "6.1")
+    f = dr.capacity("Transverse bending", at(f"at {g.get('s', 0):g} m"), tr["utilisation"], "6.1")
     if f and g:
         f["text"] += (
             f": M {g['M_kNm_per_m']:,.0f} kNm/m with N {g['N_kN_per_m']:,.0f} kN/m ({g['combination']})"
@@ -152,7 +152,7 @@ def judge(beam: BeamInput, settings: DesignSettings, q: DrawnBeamZone, r: dict, 
             out.append(dr.finding("Crack width (QP)", place, c["wk"], c["limit"], "mm", "7.3.4"))
     for face, c in (tr.get("cracks") or {}).items():
         if not c["passed"]:
-            place = at(f"{face} face, bars across the beam")
+            place = at(f"{face} face, transverse bars")
             out.append(dr.finding("Crack width (QP)", place, c["wk"], c["limit"], "mm", "7.3.4"))
     for face, c in r["restraint"]["faces"].items():
         if c["passed"]:

@@ -147,10 +147,10 @@ function pages(e) {
       }
       return `${range}<div class="drawn-two"><div><h4>Top bars</h4>${table(LAYER_BARS, z.top, `${p}.top`, ["layer", "a layer"], es)}</div>
         <div><h4>Bottom bars</h4>${table(LAYER_BARS, z.bottom, `${p}.bottom`, ["layer", "a layer"], es)}</div></div>
-        <h4>Sides, links and bars across</h4>${one("side", "Each side", [num("count", "Bars", ""), num("diameter", "Ø", "mm")])}
+        <h4>Sides, links and transverse bars</h4>${one("side", "Each side", [num("count", "Bars", ""), num("diameter", "Ø", "mm")])}
         ${one("links", "Links", [num("diameter", "Ø", "mm"), num("legs", "Vertical legs", ""), num("spacing", "Spacing", "mm")])}
-        ${optional(z.across_top, `${p}.across_top`, "Bars across the beam, top", (path) => table(MESH, [z.across_top], "", null, es, [[path, "Across, top"]]))}
-        ${optional(z.across_bottom, `${p}.across_bottom`, "Bars across the beam, bottom", (path) => table(MESH, [z.across_bottom], "", null, es, [[path, "Across, bottom"]]))}`;
+        ${optional(z.across_top, `${p}.across_top`, "Transverse bars, top", (path) => table(MESH, [z.across_top], "", null, es, [[path, "Transverse, top"]]))}
+        ${optional(z.across_bottom, `${p}.across_bottom`, "Transverse bars, bottom", (path) => table(MESH, [z.across_bottom], "", null, es, [[path, "Transverse, bottom"]]))}`;
     }];
   });
 }
@@ -178,7 +178,7 @@ function formOf(host, entry, x, h) {
         ${lengths ? `<button type="button" class="quiet" data-length>Add a length</button>${ps.length > 1 ? '<button type="button" class="quiet" data-drop>Remove this length</button>' : ""}` : ""}</div>
       <div class="drawn-page ${e.kind === "slab" ? "wide" : ""}"><div class="drawn-sketch" data-sketch></div><div>${ps[page][1](esc)}</div></div>
       <div class="row drawn-go">${page < ps.length - 1 ? '<button type="button" class="quiet" data-next>Next</button>' : ""}<button type="button" data-check>Check the drawing</button>
-        ${h.designed ? '<button type="button" class="quiet" data-refill>Fill in again from Triton's design</button>' : ""}</div></div>`;
+        ${h.designed ? '<button type="button" class="quiet" data-refill>Fill in again from Triton&#39;s design</button>' : ""}</div></div>`;
     sketch(host.querySelector("[data-sketch]"), e, page, x, h);
     wire();
   };
