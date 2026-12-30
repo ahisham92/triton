@@ -587,7 +587,7 @@ def test_the_beam_bar_rule_puts_only_beams_out_of_date():
             fresh.MATCHING_RULE,
         ]
     )
-    assert now["Pile(1)"] == fresh._hash([own["Pile(1)"], fresh.PILE_LINKS_RULE])
+    assert now["Pile(1)"] == fresh._hash([[own["Pile(1)"], fresh.PILE_LINKS_RULE], fresh.PILE_TOP_RULE])
     assert now["Deck"] == fresh._hash(
         [
             [
