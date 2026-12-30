@@ -757,3 +757,16 @@ def test_a_thickness_at_each_station():
     wrong = design_deck(station_thicknesses=[800, 1000])
     assert all(r["thickness_mm"] == 800 for r in wrong["strip_design"]["rows"] if "thickness_mm" in r)
     assert any("one thickness" in n for n in wrong["notes"])
+
+
+def test_y_bars_sit_inside_the_x_bars():
+    # X mesh Ø32, Y mesh Ø16 (Tincan Section 1): the Y mesh lies on the Ø32, so it is 32 mm in, not 16.
+    d = design_deck(
+        mesh_bottom_x=SlabMesh(diameter=32, spacing=150),
+        mesh_bottom_y=SlabMesh(diameter=16, spacing=150),
+        layout_bottom_x="mesh_only",
+        layout_bottom_y="mesh_only",
+    )
+    x = d["layers"]["bottom_x"]["mesh_bar_layers"][0]["from_face_mm"]
+    y = d["layers"]["bottom_y"]["mesh_bar_layers"][0]["from_face_mm"]
+    assert x == d["cover_bottom_mm"] + 16 and y == d["cover_bottom_mm"] + 32 + 8
