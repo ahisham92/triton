@@ -156,7 +156,7 @@ def test_pile_link_rule_and_own_links_in_the_fingerprint():
     for key in left_out + ("link_size", "link_spacing"):
         if not own.get(key):
             own.pop(key, None)
-    assert own.pop("target_utilisation") == 1.0 and own.pop("main_bars") == []
+    assert own.pop("target_utilisation") == own.pop("link_utilisation") == 1.0 and own.pop("main_bars") == []
     # Empty own links hash as before they existed, with the new link rule asking for a redesign.
     assert pile_hash() == fresh._hash([own, fresh.PILE_LINKS_RULE])
     assert pile_hash(link_size=12.0) != pile_hash()

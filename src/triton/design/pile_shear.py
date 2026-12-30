@@ -74,6 +74,32 @@ def _factors(settings: DesignSettings, accidental: np.ndarray) -> tuple[np.ndarr
 def design_shear(
     pile: PileInput, settings: DesignSettings, loads: pd.DataFrame, zones: list[CageZone]
 ) -> dict:
+    """``_design_shear``, with the pile's spare capacity: the links are designed for the shear divided by
+    ``link_utilisation``, and the results given for the shear itself."""
+    aim = 1.0 if getattr(pile, "link_size", None) else pile.link_utilisation
+    if aim >= 1:
+        return _design_shear(pile, settings, loads, zones)
+    more = loads.assign(Q_12=loads["Q_12"] / aim, Q_13=loads["Q_13"] / aim)
+    out = _design_shear(pile, settings, more, zones)
+    if not out["passed"]:
+        out = _design_shear(pile, settings, loads, zones)
+        out["notes"].append(
+            f"No links stay within the utilisation of {aim:g} asked for: designed to 1.0 instead."
+        )
+        return out
+    for t in [out, *out.get("options", [])]:
+        if t["utilisation"] is not None:
+            t["utilisation"] = round(t["utilisation"] * aim, 3)
+    out["governing"]["V_kN"] = round(out["governing"]["V_kN"] * aim, 1)
+    for row in out["profile"]:
+        row["V"] = round(row["V"] * aim, 1)
+    out["notes"].append(f"Links designed for a utilisation of at most {aim:g}.")
+    return out
+
+
+def _design_shear(
+    pile: PileInput, settings: DesignSettings, loads: pd.DataFrame, zones: list[CageZone]
+) -> dict:
     """The links of a pile: of every size from the pile's smallest link diameter up, the one that
     passes with the least link steel; or the pile's own links, checked."""
     own_size = getattr(pile, "link_size", None)
@@ -145,7 +171,7 @@ def _design_with(
     ac = math.pi * r * r
     fck = concrete(pile.concrete).fck
     fyk = REINFORCEMENT_GRADES[settings.reinforcement.grade]
-    alpha_cc = settings.partial_factors.alpha_cc
+    alpha_cc = settings.partial_factors.acc_other
     head, toe = zones[0].top, zones[-1].bottom
     asw = math.pi * link * link / 4
 
@@ -182,12 +208,13 @@ def _design_with(
 
     nu1 = 0.6 * (1 - fck / 250)
 
-    def vrd_max(cot: float) -> np.ndarray:
+    def vrd_max(cot) -> np.ndarray:
         return bw * zlev * nu1 * fcd / (cot + 1 / cot) / 1e3
 
-    # Largest cot θ (<= 2.5) with VEd <= VRd,max; NaN where even θ = 45° crushes.
-    cot = np.full(len(v_ed), 2.5)
-    vmax25 = vrd_max(2.5)
+    # Largest cot θ (<= cot_top) with VEd <= VRd,max; NaN where even θ = 45° crushes.
+    cot_top = settings.partial_factors.cot_max(n_ed)  # 2.5, or the National Annex value in tension
+    cot = cot_top.copy()
+    vmax25 = vrd_max(cot_top)
     need = v_ed > vmax25
     if need.any():
         # VRd,max = A / (c + 1/c); solve c + 1/c = A / V for the root >= 1.
@@ -195,7 +222,7 @@ def _design_with(
         disc = a * a - 4
         cot[need] = np.where(disc >= 0, (a + np.sqrt(np.maximum(disc, 0))) / 2, np.nan)
     crushed = np.isnan(cot)
-    cot = np.clip(np.nan_to_num(cot, nan=1.0), 1.0, 2.5)
+    cot = np.clip(np.nan_to_num(cot, nan=1.0), 1.0, cot_top)
     # Required hoop area per mm of pile (one bar), where links carry the shear.
     asw_s = np.where(v_ed > vrdc, v_ed * 1e3 / (legs * zlev * fywd * cot), 0.0)
 

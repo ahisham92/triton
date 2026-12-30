@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable, Collection
 from dataclasses import replace
@@ -16,7 +17,7 @@ from ..alignment import (
     tag_part,
     trim_ends,
 )
-from ..axes import infer_axes, set_signs
+from ..axes import in_global_directions, infer_axes, needs_directions, set_signs
 from ..elements import ElementType
 from ..forces import scale_forces
 from ..geometry import elements_geometry, section_geometry
@@ -97,6 +98,18 @@ def _multiplier_note(section: Section, sheets: dict[str, SheetData]) -> str | No
         f"{c} ×{section.factor_for(s.name):g}" for c, s in sheets.items() if section.factor_for(s.name) != 1.0
     ]
     return "Load multipliers applied: " + ", ".join(factored) + "." if factored else None
+
+
+def _vertical_note(name: str, wall: SheetPileInput, found: list[dict[str, Any]]) -> str | None:
+    """A note when the upload check read the wall's other local axis as the vertical one."""
+    local = next((a.get("local") or {} for a in found if a.get("element") == name), {})
+    read = next((k for k, v in local.items() if v == "Z"), None)
+    if read is None or read == wall.vertical_axis:
+        return None
+    return (
+        f"The upload check reads local {read} as vertical (Sections tab, local axes), but the wall is set to "
+        f"local {wall.vertical_axis}: set Vertical local axis to {read} if the check is right."
+    )
 
 
 def _zone_note(section: Section, trimmed: bool = True) -> str | None:
@@ -389,8 +402,23 @@ def _design(
             fy = SHEET_PILE_GRADES[wall.steel or settings.materials.sheet_pile_steel]
             if geometry is None:
                 geometry = section_geometry(workbook)
-            entry["design"] = design_spw(name, wall, fy, combos, king_piles(section, geometry))
-            entry["notes"] = [n for n in (_multiplier_note(section, combos), _zone_note(section)) if n]
+            entry["design"] = design_spw(
+                name,
+                wall,
+                fy,
+                combos,
+                king_piles(section, geometry),
+                vertical=wall.vertical_axis,
+            )
+            entry["notes"] = [
+                n
+                for n in (
+                    _multiplier_note(section, combos),
+                    _zone_note(section),
+                    _vertical_note(name, wall, getattr(workbook, "axes", None) or []),
+                )
+                if n
+            ]
         spws.append(entry)
     for name, element in section.elements.items():
         if isinstance(element, SheetPileInput) and name not in sheets and take(name):
@@ -437,6 +465,12 @@ def _design(
         a["kind"] == "plate" and a["element"] in plates and "positive" not in a for a in found
     ):
         found = infer_axes(workbook.elements())[0]  # read before Triton read the sign
+    elif needs_directions(found, plates):
+        found = infer_axes(workbook.elements())[0]  # read before Triton read which way the axes point
+    if plates:
+        # Every plate as if its local axes pointed along +X and +Y, before anything is turned.
+        by_name = {a["element"]: a for a in found if a["kind"] == "plate"}
+        sheets = {n: in_global_directions(c, by_name.get(n)) if n in plates else c for n, c in sheets.items()}
     axes = {a["element"]: a.get("local") for a in found}
     signs = set_signs({a["element"]: a for a in found if a["kind"] == "plate"}, section.elements, settings)
     parts, alignment = line if plates else ([], {"parts": [], "points": []})
@@ -698,3 +732,15 @@ def _design(
         approach_slabs.append(approach_design)
     if missing:
         skipped.append(f"Load multiplier sheets not in the workbook: {', '.join(missing)}.")
+    _where(found_so_far, sheets, section.load_factors)
+
+
+def _where(found: dict[str, Any], sheets: dict[str, Any], factors: list[Any]) -> None:
+    """Where each governing load came from (governing3d.where). Display only: a failure here never stops
+    a design."""
+    from ..governing3d import where
+
+    try:
+        where(found, sheets, factors)
+    except Exception:  # noqa: BLE001
+        logging.getLogger(__name__).exception("could not place the governing loads")

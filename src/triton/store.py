@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from . import atomic, clock
+from .changes import keep
 from .project import Project, _now
 from .validation import ImportResult
 
@@ -143,6 +144,21 @@ class ProjectStore:
             shutil.rmtree(dst, ignore_errors=True)
             raise
 
+    @property
+    def _usual(self) -> Path:
+        return self.root.parent / "usual-settings.json"
+
+    def load_usual(self) -> dict[str, Any] | None:
+        """The settings new projects may start from (None: none saved)."""
+        return json.loads(self._usual.read_text("utf-8")) if self._usual.exists() else None
+
+    def save_usual(self, data: dict[str, Any] | None) -> None:
+        """``None`` forgets them."""
+        if data is None:
+            self._usual.unlink(missing_ok=True)
+        else:
+            atomic.write_text(self._usual, json.dumps(data, indent=2))
+
     def project_lock(self, project_id: str):
         """Held while a request reads the project file, changes it and saves it again."""
         return atomic.locked(self._path(project_id).with_suffix(".lock"))
@@ -227,7 +243,11 @@ class ProjectStore:
         }
         with self.section_lock(project_id, section_id):
             self._write_json(d / "workbook.json", summary)
-            # Every result depends on the workbook: none of them is kept once it changes.
+            # Every result depends on the workbook: none of them is kept once it changes, but for the
+            # numbers the new design is compared with.
+            before = keep(self.load_before(project_id, section_id), self.load_results(project_id, section_id))
+            if before:
+                self._write_json(d / "before.json", before)
             (d / "results.json").unlink(missing_ok=True)
         return summary
 
@@ -241,6 +261,7 @@ class ProjectStore:
             "workbook_view.json",
             "workbook_axes.pkl",
             "results.json",
+            "before.json",
         ):
             (d / name).unlink(missing_ok=True)
         shutil.rmtree(d / "raw", ignore_errors=True)
@@ -318,6 +339,11 @@ class ProjectStore:
     def save_results(self, project_id: str, section_id: str, results: dict[str, Any]) -> None:
         finite(results)  # in place: the caller answers with the same results
         self._write_json(self._dir(project_id, section_id) / "results.json", results)
+
+    def load_before(self, project_id: str, section_id: str) -> dict[str, Any] | None:
+        """The main numbers of the design from the workbook before this one (``changes.keep``)."""
+        path = self._dir(project_id, section_id) / "before.json"
+        return json.loads(path.read_text("utf-8")) if path.exists() else None
 
     def delete_results(self, project_id: str, section_id: str) -> int:
         """Delete a section's design results; returns the bytes freed. Its inputs, workbook and

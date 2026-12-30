@@ -353,3 +353,37 @@ def test_the_ei_share_is_worked_out_zone_by_zone():
     g = w["infill"]["governing"]
     src = next(x for x in LOADS if abs(x[1] - g["z"]) < 1e-6)
     assert g["M_kNm"] == pytest.approx(src[3] * (1 - zone_share(w, g["z"])), rel=1e-3)
+
+
+def test_tube_forces_largest_together_or_with_the_moment():
+    # The office pipe sheet checks each zone for its largest moment with the N acting with it (Section 1:
+    # N 6,466 with M 3,930), the zone's largest compression (9,433) only in column buckling.
+    import pandas as pd
+
+    from triton.design.tube import check_tube
+
+    rows = [("A", 1, -30.0, -1000.0, 50.0, 6000.0, False), ("A", 2, -31.0, -7000.0, 50.0, 1000.0, False)]
+    loads = pd.DataFrame(rows, columns=["combination", "Node", "Z", "N", "V", "M", "filled"]).assign(
+        N_total=lambda f: f["N"]
+    )
+    column = dict(
+        top=1.0,
+        toe=-35.0,
+        filled_from=-25.0,
+        infill_diameter=1590.0,
+        fck=40.0,
+        ecm=35220.0,
+        factor=0.7,
+        curve="c",
+        firm=None,
+        column_ei=None,
+    )
+    both = check_tube(TUBE, loads, column=column)
+    own = check_tube(TUBE, loads, column=column, forces="with_moment")
+    assert both["governing"]["N_kN"] == -7000 and both["governing"]["M_kNm"] == 6000  # from two results
+    assert own["utilisation"] < both["utilisation"]
+    assert (
+        own["governing"]["M_kNm"] in (1000, 6000)
+        and own["governing"].get("envelope") is not True
+        or ("largest moment with its own N" in own["governing"]["check"])
+    )

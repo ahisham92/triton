@@ -199,13 +199,23 @@ def test_designs_without_joints_keep_their_fingerprint():
     punching = ("punching_piles", "punching_per", "punching_fix")  # empty or at their defaults
     own_keys = ("construction_joints", "manholes", "channels", "station_thicknesses", "positive_moment")
     own_keys += ("corner_zone", "corner_zone_length")  # in the strips: as before
-    own_keys += ("target_utilisation", "main_bars")  # no spare capacity, the project's bars
+    own_keys += (
+        "target_utilisation",
+        "link_utilisation",
+        "main_bars",
+    )  # no spare capacity, the project's bars
     for key in (*own_keys, *punching):
         own.pop(key, None)
     # (Slabs also carry the bar rule of 2026-09-26 and the AdSec strength and crack rule of 2026-09-27,
     # and more bars where the check with both faces fails.)
     assert before["Deck"] == fresh._hash(
-        [[[own, fresh.SLAB_BARS_RULE], fresh.SLAB_ADSEC_RULE], fresh.SLAB_SECOND_PASS_RULE]
+        [
+            [
+                [[[own, fresh.SLAB_BARS_RULE], fresh.SLAB_ADSEC_RULE], fresh.SLAB_SECOND_PASS_RULE],
+                fresh.SLAB_Y_DEPTH_RULE,
+            ],
+            fresh.PLATE_CHECK_RULE,
+        ]
     )
     with_joint = _deck_section(slab=[SlabJoint(at=-2.0)])
     assert fresh.fingerprint(Project(sections=[with_joint]), with_joint, None)["Deck"] != before["Deck"]

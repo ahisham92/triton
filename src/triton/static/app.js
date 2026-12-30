@@ -528,12 +528,18 @@ async function projectPage(id, tab, sectionId) {
     used.innerHTML = '<h2>Storage</h2><p class="status">Working out…</p>';
     host.append(used);
     storagePanel(used, id);
+    const usual = document.createElement("div");
+    usual.className = "panel";
+    usual.dataset.free = "";
+    host.append(usual);
+    usualPanel(usual, id);
     // The Project tab one block at a time, like the Design settings pages.
     pageBlocks(`project:${p.id}`, [
       { title: "Project details", els: [info] },
       { title: "Sites on the map", els: [sites] },
       { title: "Prices", els: [prices] },
       { title: "Drawing names", els: [names] },
+      { title: "Usual settings", els: [usual] },
       { title: "Storage", els: [used] },
     ]);
   }
@@ -1138,6 +1144,8 @@ function prettyOption(o) {
     lap: "Lapped", raw: "Raw values", average: "Average with neighbours", unified: "Unified", zoned: "Zoned", coupler: "Couplers", least_steel: "Least steel", standard_lengths: "Standard cut lengths",
     min_cost: "Lowest cost", en1992: "EN 1992-1-1 (Table 4.4N)", en1993_5: "EN 1993-5 (Table 4.2)", bs6349: "BS 6349-1-4 (maritime)", uniform: "Uniform slab", column_and_field: "Column and field strips",
     office: "Office sheets", ec2: "EN 1992-1-1", type: "One per pile type", head: "Each head its own", ec3: "EN 1993 (plastic filled, shell buckling empty)", ei_split: "E·I split where filled", all: "All actions on the tube",
+    eurocode: "None (recommended values)", uk: "UK (BS EN)", singapore: "Singapore (SS EN)", ireland: "Ireland (I.S. EN)",
+    largest_together: "Largest N, V and M together (safer)", shown: "Shown beside the result", counted: "Counted in the utilisation", slope: "Slope of the moment (dM/dz)", with_moment: "Largest moment with its own N and V (office sheet)",
     feltham: "Feltham", two_legs: "Two legs per hoop", peak: "Peak (as they are)", face_mean: "Face mean (each face on its own)",
     ring_mean: "Ring mean (all round the pile)", envelope_face_mean: "Envelope, then face mean",
     hidden: "Hidden", half: "50% see-through", full: "Full (parts in the ground drawn faint)", midway: "Mid-way between pile rows", at_row: "At a pile row (doubled row)", anywhere: "Anywhere" };
@@ -2965,6 +2973,55 @@ function overallRatio(st) {
 }
 
 // Results designed before their inputs changed say so, naming what changed.
+// The settings new projects start from: this project's design settings, prices and drawing names.
+async function usualPanel(box, pid) {
+  const draw = (u) => {
+    box.innerHTML = `<h2>Usual settings</h2>
+      <p class="sub">Save this project's design settings, prices and drawing names, and new projects can start from them. Projects you already have don't change. Everyone who uses this Triton shares the same usual settings.</p>
+      <p class="status">${u ? `Saved from <strong>${esc(u.project)}</strong>, ${esc(when(u.saved_at))}.` : "None saved yet: new projects start from Triton's own."}</p>
+      <div class="row"><button data-keep>Save this project's as the usual ones</button>${u ? '<button class="quiet" data-forget>Forget them</button>' : ""}<span class="status" data-said></span></div>`;
+    const said = box.querySelector("[data-said]");
+    const act = (f) => async () => {
+      try {
+        await f();
+      } catch (e) {
+        said.textContent = e.message;
+      }
+    };
+    box.querySelector("[data-keep]").onclick = act(async () => {
+      if (u && !(await cdt.confirmBox(`Replace the usual settings saved from "${u.project}"?`, { ok: "Replace them" }))) return;
+      if (state.dirty) await save();
+      if (state.errors?.length) throw new Error("Fix the inputs marked in red first.");
+      draw(await api(`${ROOT}/api/usual-settings`, { method: "PUT", body: JSON.stringify({ project_id: pid }) }));
+    });
+    const forget = box.querySelector("[data-forget]");
+    if (forget) forget.onclick = act(async () => {
+      await api(`${ROOT}/api/usual-settings`, { method: "DELETE" });
+      draw(null);
+    });
+  };
+  draw(await api(`${ROOT}/api/usual-settings`).catch(() => null));
+}
+
+// What the new workbook changed, element by element: utilisation and steel before and after.
+function workbookChangesHtml(res) {
+  const c = res?.workbook_changes;
+  if (!c) return "";
+  const num = (v, d) => (v == null ? "–" : fmt(v, d));
+  const tag = { "now fails": "flag-bad", "now passes": "flag-ok" };
+  const fails = c.rows.filter((r) => r.verdict === "now fails").length;
+  const rows = c.rows.map((r) => {
+    const d = r.change;
+    const change = d == null ? "–" : Math.abs(d) < c.small ? "no change" : `<span class="${d > 0 ? "flag-bad" : "flag-ok"}">${d > 0 ? "+" : "−"}${fmt(Math.abs(d), 2)}</span>`;
+    const verdict = r.verdict === "same" ? (r.after.passed ? "Passes, as before" : "Fails, as before") : { new: "New element", gone: "No longer designed", "now fails": "Now fails", "now passes": "Now passes" }[r.verdict];
+    return `<tr><td>${esc(r.name)}</td><td>${num(r.before?.utilisation, 2)}</td><td>${num(r.after?.utilisation, 2)}</td><td>${change}</td>
+      <td>${num(r.before?.kg_per_m3, 0)}</td><td>${num(r.after?.kg_per_m3, 0)}</td><td><span class="${tag[r.verdict] || ""}">${verdict}</span></td></tr>`;
+  }).join("");
+  return `<details class="panel" data-wb-changes ${fails ? "open" : ""}><summary><strong>What the new workbook changed</strong>${fails ? ` <span class="flag-bad">${fails} now fail${fails === 1 ? "s" : ""}</span>` : ""}</summary>
+    <p class="status">Against the design of ${esc(when(c.run_at))}, from the workbook before. Settings you changed since then count too.</p>
+    <div class="scroll"><table class="cost"><tr><th>Element</th><th>Utilisation before</th><th>Now</th><th>Change</th><th>Steel before (kg/m³)</th><th>Now</th><th>Result</th></tr>${rows}</table></div></details>`;
+}
+
 function staleHtml(res) {
   if (!res?.changed?.length) return "";
   return `<div class="stale"><strong>Inputs updated since this design:</strong> ${esc(res.changed.join(", "))}.
@@ -3855,7 +3912,7 @@ function drawCards(res, full = res, withBars = full) {
         <td>${fmt(overallRatio(p.steel), 2)}%</td><td class="${p.reinforcement_ratio_pct > (p.spacing_limits?.max_ratio_pct ?? 4) + 1e-9 ? "bad" : "muted"}">${fmt(p.reinforcement_ratio_pct, 2)}%</td><td>${fmt(kg)}</td></tr>`;
     })
     .join("");
-  out.innerHTML = `${staleHtml(full)}<p class="status">Designed ${esc(when(res.run_at))} (Cairo time).</p>
+  out.innerHTML = `${staleHtml(full)}${workbookChangesHtml(full)}<p class="status">Designed ${esc(when(res.run_at))} (Cairo time).</p>
     ${res.skipped.map((s) => `<p class="status">${esc(s)}</p>`).join("")}
     ${(() => {
       const list = alerts(res).filter((a) => a.level !== "safe");
@@ -3881,7 +3938,12 @@ function drawCards(res, full = res, withBars = full) {
   // One card that cannot be drawn shows why in its place; the others and the tiles still show.
   const put = (box, x, make) => {
     try {
-      box.append(make(x));
+      const card = make(x);
+      if (x.where?.length && card instanceof Element) {
+        card.insertAdjacentHTML("beforeend", whereHtml(x));
+        wireIssued(card, x.element);
+      }
+      box.append(card);
     } catch (e) {
       console.error(e);
       const card = document.createElement("div");
@@ -4299,7 +4361,7 @@ function combiParts(w) {
   ];
 }
 
-const DWALL_CHECK = { bending: "bending with N", shear: "shear", crack_front: "front face crack width", crack_back: "back face crack width" };
+const DWALL_CHECK = { bending: "bending with N", shear: "shear", crack_front: "front face crack width", crack_back: "back face crack width", horizontal: "horizontal bars" };
 
 function alerts(res) {
   // Unsafe first, then close to the limit, then very safe.
@@ -6487,6 +6549,63 @@ function wireFailure(card) {
     if (state.errors?.length) return (b.textContent = state.errors.map((e) => e.msg).join(" "));
     state.runDesign?.(null);
   };
+}
+
+// Where each governing load was taken: the node's place (X, Y, Z), its combination and the sheet's
+// multiplier, and the width a beam's per-metre results were integrated over (design/runner.py _where).
+function whereHtml(x) {
+  const rows = x.where.filter((w) => !/AdSec set/.test(w.check));
+  if (!rows.length) return "";
+  return `<details class="where" style="margin-top:12px"><summary>Where each governing load comes from (${rows.length})</summary>
+    <div class="scroll"><table><tr><th>Check</th><th>Combination</th><th>Forces</th><th>X</th><th>Y</th><th>Z</th>${rows.some((w) => w.width_mm != null) ? "<th>Width</th>" : ""}</tr>
+    ${rows.map((w) => `<tr><td>${esc(w.check)}</td><td>${esc(w.combination || "–")}${w.factor && Math.abs(w.factor - 1) > 1e-9 ? ` × ${fmt(w.factor, 2)}` : ""}</td>
+      <td>${esc(w.forces.split(": ").slice(1).join(": ") || w.forces)}</td><td>${fmt(w.x, 2)}</td><td>${fmt(w.y, 2)}</td><td>${fmt(w.z, 2)}</td>
+      ${rows.some((q) => q.width_mm != null) ? `<td>${w.width_mm == null ? "–" : `${fmt(w.width_mm)} mm`}</td>` : ""}</tr>`).join("")}</table></div>
+    <p class="status">X, Y, Z of the Plaxis node the load was taken at (model axes). Every pile, king pile and point along the element is checked; each row names the one that governs.${rows.some((w) => w.width_mm != null) ? " Beam results are per metre × the width shown." : ""}</p>
+    <h4>Check loads from another calculation</h4>
+    <p class="status">Paste the loads a calculation used for this element: a first line naming the Plaxis columns (for example <code>N M_2 M_3</code> for a pile, <code>N_1 M_11 M_22</code> for a plate, add <code>combination</code> to look in one combination only), then one load per line. Each is looked for among this element's results, as typed and once scaled by one factor (a width or multiplier left in or out).</p>
+    <textarea class="issued-in" rows="4" style="width:100%;font-family:monospace" placeholder="N M_2 M_3&#10;1013 3553 1358"></textarea>
+    <button type="button" class="issued-go">Check these loads</button>
+    <div class="issued-out"></div></details>`;
+}
+
+function parseIssued(text) {
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length < 2) return [];
+  const head = lines[0].split(/[\s,;]+/);
+  return lines.slice(1).map((l) => {
+    const cells = l.split(/[\s,;]+/);
+    const row = {};
+    head.forEach((h, i) => {
+      if (cells[i] == null) return;
+      if (h.toLowerCase() === "combination") row.combination = cells[i];
+      else if (Number.isFinite(Number(cells[i]))) row[h] = Number(cells[i]);
+    });
+    return row;
+  });
+}
+
+function wireIssued(card, element) {
+  const go = card.querySelector(".issued-go");
+  if (!go) return;
+  go.addEventListener("click", async () => {
+    const out = card.querySelector(".issued-out");
+    const rows = parseIssued(card.querySelector(".issued-in").value);
+    if (!rows.length) {
+      out.innerHTML = `<p class="error">Paste a line of column names, then at least one line of loads.</p>`;
+      return;
+    }
+    out.innerHTML = `<p class="status">Looking through the results…</p>`;
+    try {
+      const r = await api(`${secUrl()}/issued-check`, { method: "POST", body: JSON.stringify({ element, rows }) });
+      const at = (b) => (b ? `${esc(b.combination)}, node ${b.node ?? "–"} at X ${fmt(b.x, 2)}, Y ${fmt(b.y, 2)}, Z ${fmt(b.z, 2)}: ${Object.entries(b.values).map(([k, v]) => `${esc(k)} ${fmt(v)}`).join(", ")} (${fmt(b.misfit_pct, 1)}% off${b.factor != null ? `, × ${fmt(b.factor, 2)}` : ""})` : "–");
+      out.innerHTML = `<div class="scroll"><table><tr><th>Typed</th><th>Closest as typed</th><th>Closest once scaled</th><th>Reading</th></tr>
+        ${r.rows.map((q) => `<tr><td>${Object.entries(q.row).map(([k, v]) => `${esc(k)} ${esc(String(v))}`).join(", ")}</td>
+          ${q.error ? `<td colspan="3" class="error">${esc(q.error)}</td>` : `<td>${at(q.as_typed)}</td><td>${at(q.scaled)}</td><td>${esc(q.verdict)}${q.ignored?.length ? ` (not in the results: ${esc(q.ignored.join(", "))})` : ""}</td>`}</tr>`).join("")}</table></div>`;
+    } catch (e) {
+      out.innerHTML = `<p class="error">${esc(e.message)}</p>`;
+    }
+  });
 }
 
 function pileCard(p) {

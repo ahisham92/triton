@@ -84,13 +84,13 @@ class Laws:
         pf = settings.partial_factors
         c = concrete(grade)
         self.fck = c.fck
-        self.fcd = pf.alpha_cc * c.fck / pf.gamma_c
+        self.fcd = pf.acc_other * c.fck / pf.gamma_c
         self.fctd = 0.7 * c.fctm / pf.gamma_c  # αct = 1
         self.fyk = REINFORCEMENT_GRADES[settings.reinforcement.grade]
         self.fyd = self.fyk / pf.gamma_s
         self.nu = 0.6 * (1 - c.fck / 250)
         self.v_max = 0.5 * self.nu * self.fcd
-        self.concrete = ConcreteLaw(c.fck, pf.gamma_c, pf.alpha_cc)
+        self.concrete = ConcreteLaw(c.fck, pf.gamma_c, pf.acc_bending)
         self.steel = SteelLaw.of(self.fyk, pf.gamma_s, pf.steel_curve)
 
 

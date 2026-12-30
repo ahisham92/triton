@@ -570,7 +570,7 @@ def test_the_beam_bar_rule_puts_only_beams_out_of_date():
                 o.pop(key, None)
         if o.get("positive_moment") == "project":
             o.pop("positive_moment")
-        assert o.pop("target_utilisation") == 1.0 and o.pop("main_bars") == []
+        assert o.pop("target_utilisation") == o.pop("link_utilisation") == 1.0 and o.pop("main_bars") == []
         if o.get("punching_fix") == "bars":
             o.pop("punching_fix")
         if o.get("punching_per") == "type":
@@ -581,10 +581,18 @@ def test_the_beam_bar_rule_puts_only_beams_out_of_date():
         if o.get("corner_zone") == "strips":
             o.pop("corner_zone")
             o.pop("corner_zone_length")
-    assert now["Front Beam"] == fresh._hash([[own["Front Beam"], fresh.BEAM_BARS_RULE], fresh.BEAM_N_RULE])
+    assert now["Front Beam"] == fresh._hash(
+        [[[own["Front Beam"], fresh.BEAM_BARS_RULE], fresh.BEAM_N_RULE], fresh.PLATE_CHECK_RULE]
+    )
     assert now["Pile(1)"] == fresh._hash([own["Pile(1)"], fresh.PILE_LINKS_RULE])
     assert now["Deck"] == fresh._hash(
-        [[[own["Deck"], fresh.SLAB_BARS_RULE], fresh.SLAB_ADSEC_RULE], fresh.SLAB_SECOND_PASS_RULE]
+        [
+            [
+                [[[own["Deck"], fresh.SLAB_BARS_RULE], fresh.SLAB_ADSEC_RULE], fresh.SLAB_SECOND_PASS_RULE],
+                fresh.SLAB_Y_DEPTH_RULE,
+            ],
+            fresh.PLATE_CHECK_RULE,
+        ]
     )
     # Results designed before the rule: the beam alone is out of date, named as what changed.
     before = {**now, "Front Beam": fresh._hash(own["Front Beam"])}

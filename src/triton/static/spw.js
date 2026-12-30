@@ -40,6 +40,8 @@ export function spwCard(w, h) {
     <div class="counts" style="margin-top:0">
       <div class="count"><b class="${des.uf > 1 ? "bad" : ""}">${fu(des.uf)}</b>Uf${d.adjusted ? " as designed" : ""}: ${esc(T[g.governs])}, ${where(g)}</div>
       ${d.adjusted ? `<div class="count"><b class="${pla.uf > 1 ? "bad" : ""}">${fu(pla.uf)}</b>Uf with every Plaxis action: ${esc(T[gp.governs])}, ${where(gp)}</div>` : ""}
+      ${d.without_n ? `<div class="count"><b class="${d.without_n.uf > 1 ? "bad" : ""}">${fu(d.without_n.uf)}</b>Uf without Plaxis N (your choice): ${esc(T[d.without_n.governing.governs])}, ${where(d.without_n.governing)}</div>` : ""}
+      ${d.along ? `<div class="count"><b class="${d.along.uf > 1 ? "bad" : ""}">${fu(d.along.uf)}</b>Bending along the wall (M22 ${fmt(d.along.M, 1)} of ${fmt(d.along.MRd, 1)} kNm/m), ${d.governed_by_along ? "<b>counted, governs</b>" : s.along_wall === "counted" ? "counted" : "shown only"}: ${esc(d.along.combination)}, z ${fmt(d.along.z, 2)} m</div>` : ""}
       <div class="count"><b>${fmt(p.mass, 1)}</b>kg/m² of wall (${fmt(d.top, 2)} to ${fmt(d.toe, 2)} m)</div>
       <div class="count"><b>${fmt(s.buckling_length, 2)} m</b>buckling length${s.buckling_length_given ? "" : " (assumed)"}</div>
     </div>
@@ -74,7 +76,7 @@ export function spwCard(w, h) {
     <h3 style="margin-top:18px">By combination: leave out N or Q</h3>
     <p class="status">Where a Plaxis value is suspect (the plate smears the wall), leave N or Q out for that combination and design again. The check with every action stays on this card.</p>
     <div class="scroll" data-spw="combos"></div>
-    <details style="margin-top:12px"><summary>Uf of every AZ section and grade (Durability's Uf summary)</summary><div class="scroll" data-spw="summary"></div></details>`;
+    <details style="margin-top:12px"><summary>Uf of every AZ, AU and PU section and grade (Durability's Uf summary)</summary><div class="scroll" data-spw="summary"></div></details>`;
 
   const zonesBox = card.querySelector('[data-spw="zones"]');
   const checksBox = card.querySelector('[data-spw="checks"]');
@@ -156,10 +158,10 @@ export function spwCard(w, h) {
     }
   };
 
-  // Durability's Uf summary: every AZ section and grade for the same actions and corrosion.
+  // Durability's Uf summary: every AZ, AU and PU section and grade for the same actions and corrosion.
   const sum = d.uf_summary;
   if (sum) {
-    card.querySelector('[data-spw="summary"]').innerHTML = `<p class="status">Actions as designed, the element's corrosion zones, buckling length and settings; flange width and web angle as Triton holds them (real for AZ 14-770, estimated for the rest). Sorted by mass.</p>
+    card.querySelector('[data-spw="summary"]').innerHTML = `<p class="status">Actions as designed, the element's corrosion zones, buckling length and settings; flange width and web angle as Triton holds them (real for AZ 14-770, AU 14 and AU 25, estimated for the rest; U-piles with βB and βD as set). Sorted by mass.</p>
       <table><tr><th>Section</th><th>kg/m²</th>${sum.grades.map((gr) => `<th>${esc(gr)}</th>`).join("")}</tr>
       ${[...sum.rows].sort((a, b) => a.mass - b.mass).map((r) => `<tr${r.section === d.section ? ' class="hl"' : ""}><td>${r.section === d.section ? `<b>${esc(r.section)}</b>` : esc(r.section)}</td><td>${fmt(r.mass, 1)}</td>
         ${sum.grades.map((gr) => ufCell(r.uf[gr])).join("")}</tr>`).join("")}</table>`;

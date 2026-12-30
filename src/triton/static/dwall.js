@@ -3,8 +3,8 @@
 
 import { checkBar, zoneElevation } from "./tubeview.js";
 
-const CHECKS = ["bending", "shear", "crack_front", "crack_back"];
-const TITLES = { bending: "Bending with N (N–M)", shear: "Shear", crack_front: "Crack width, front face", crack_back: "Crack width, back face" };
+const ALL_CHECKS = ["bending", "shear", "crack_front", "crack_back", "horizontal"];
+const TITLES = { bending: "Bending with N (N–M)", shear: "Shear", crack_front: "Crack width, front face", crack_back: "Crack width, back face", horizontal: "Horizontal bars (strength and crack width)" };
 
 // Utilisations past 10 mean nothing more than "unsafe by far".
 const uf = (u, fmt, digits = 2) => (u > 10 ? "&gt; 10, unsafe by far" : fmt(u, digits));
@@ -22,6 +22,8 @@ export function dwallCard(w, h) {
     return card;
   }
   const g = d.governing;
+  // Walls designed before the horizontal bars were in the check have no value for them.
+  const CHECKS = ALL_CHECKS.filter((c) => d.zones.every((z) => z.util[c] != null));
   const st = d.steel;
   const ok = (x) => `<span class="sev ${x ? "ok" : "error"}">${x ? "passes" : "fails"}</span>`;
   const ufCell = (u) => (u == null ? `<td class="muted">–</td>` : `<td class="cell ${u <= 1 ? "ok" : "error"}">${fu(u)}</td>`);

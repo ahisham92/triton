@@ -1055,7 +1055,7 @@ def slab_check(
     h = res.get("thickness_mm") or head.host.data["thickness_mm"]
     conc = concrete(res.get("concrete") or ctx.settings.materials.concrete)
     pf = ctx.settings.partial_factors
-    fcd = pf.alpha_cc * conc.fck / pf.gamma_c
+    fcd = pf.acc_bending * conc.fck / pf.gamma_c
     e_eff = conc.ecm / (1 + ctx.settings.cracking.creep_coefficient)
     face = layer_key.split("_")[0]
     cover = res.get(f"cover_{face}_mm") or 50.0
@@ -1155,7 +1155,7 @@ def _beam_section(ctx: Ctx, head: Head, bars: list[dict]) -> RectSection:
             np.array([b["z_mm"] for b in bars], float),
             np.array([math.pi * b["diameter_mm"] ** 2 / 4 for b in bars], float),
         ),
-        ConcreteLaw(conc.fck, pf.gamma_c, pf.alpha_cc),
+        ConcreteLaw(conc.fck, pf.gamma_c, pf.acc_bending),
         SteelLaw.of(fyk, pf.gamma_s, pf.steel_curve),
         deduct=pf.deduct_bar_area,
     )
@@ -1225,7 +1225,7 @@ def pile_check(
     mm = np.array([math.hypot(s.get("M2_kNm") or 0.0, s.get("M3_kNm") or 0.0) for s in uls], float)
     pf = ctx.settings.partial_factors
     laws = (
-        ConcreteLaw(concrete(el.concrete).fck, pf.gamma_c, pf.alpha_cc),
+        ConcreteLaw(concrete(el.concrete).fck, pf.gamma_c, pf.acc_bending),
         SteelLaw.of(REINFORCEMENT_GRADES[ctx.settings.reinforcement.grade], pf.gamma_s, pf.steel_curve),
     )
 

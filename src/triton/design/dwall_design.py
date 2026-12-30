@@ -42,6 +42,7 @@ from ..elements import CombinationType, combination_type
 from ..importer import SheetData
 from ..materials import REINFORCEMENT_GRADES, STEEL_DENSITY, concrete
 from ..project import DesignSettings, DiaphragmWallInput
+from .along import envelope, thin_curve, thin_points
 from .rect import Bars, RectSection, rect_laws
 from .slabs import crack_widths, required_as
 from .stop import checkpoint
@@ -76,7 +77,8 @@ def _frame(
             continue
         if top is not None:
             f = f[f["Z"] <= top + 1e-6]
-        f = f.drop_duplicates([c for c in ("Node", "X", "Y", "Z") if c in f.columns])
+        # A node where two plates meet has a value from each: only rows that are the same throughout go.
+        f = f.drop_duplicates()
         col = _columns(f)
         parts.append(
             pd.DataFrame(
@@ -135,14 +137,15 @@ class _Ctx:
         self.conc = concrete(wall.concrete or settings.materials.concrete)
         self.fyk = REINFORCEMENT_GRADES[settings.reinforcement.grade]
         self.fyd = self.fyk / pf.gamma_s
-        self.fcd = pf.alpha_cc * self.conc.fck / pf.gamma_c
+        self.fcd = pf.acc_other * self.conc.fck / pf.gamma_c
         self.gamma_c = pf.gamma_c
+        self.cot_max = pf.cot_max
         self.e_eff = self.conc.ecm / (1 + settings.cracking.creep_coefficient)
         self.clear = settings.reinforcement.slab_min_clear_spacing
         self.bars = settings.reinforcement.bar_diameters
         self.v_opts = _options(self.bars, wall.vertical_spacings, wall.max_layers, self.clear)
         self.h_opts = _options(self.bars, wall.horizontal_spacings, 1, self.clear)
-        self.laws = rect_laws(self.conc.fck, pf.gamma_c, pf.gamma_s, pf.alpha_cc, self.fyk, pf.steel_curve)
+        self.laws = rect_laws(self.conc.fck, pf.gamma_c, pf.gamma_s, pf.acc_bending, self.fyk, pf.steel_curve)
         self.limits = {"front": wall.crack_width_limit, "back": wall.crack_width_limit_back}
 
     def need(self, m: np.ndarray, n: np.ndarray, d: float) -> float:
@@ -160,7 +163,7 @@ class _Ctx:
         for o in self.v_opts:
             d = _depth(self.h, self.cover, phi_h, o, self.clear)
             need = self.need(uls_m, uls_n, d)
-            least = max(need, self.as_min(d), 0.0005 * 1000 * self.h, floor)
+            least = max(need, self.as_min(d), 0.001 * 1000 * self.h, floor)  # 9.6.2(1), half a face
             if o[0] < least - 1e-6:
                 continue
             wk = self._wk(qp_m, qp_n, o, d, phi_h)
@@ -173,7 +176,13 @@ class _Ctx:
             o = max(self.v_opts, key=lambda x: x[0])
             d = _depth(self.h, self.cover, phi_h, o, self.clear)
             need = self.need(uls_m, uls_n, d)
-            chosen = (o, d, need, max(need, self.as_min(d)), self._wk(qp_m, qp_n, o, d, phi_h))
+            chosen = (
+                o,
+                d,
+                need,
+                max(need, self.as_min(d), 0.001 * 1000 * self.h),
+                self._wk(qp_m, qp_n, o, d, phi_h),
+            )
         o, d, need, least, wk = chosen
         return {
             "bars": label(o),
@@ -191,8 +200,8 @@ class _Ctx:
         }
 
     def _wk(self, m, n, o, d, phi_h) -> float:
-        if not len(m) or float(np.max(m)) <= 0:
-            return 0.0
+        if not len(m) or (float(np.max(m)) <= 0 and float(np.min(n)) >= 0):
+            return 0.0  # never in tension on this face
         c = self.cover + phi_h
         return float(np.max(crack_widths(m, n, o[0], o[1], o[2], self.h, d, c, self.conc, self.e_eff)))
 
@@ -211,15 +220,19 @@ class _Ctx:
             break
         if chosen is None:
             o = max(self.h_opts, key=lambda x: x[0])
-            chosen = (o, 0.0, 0.0, False)
+            d = self.h - self.cover - o[1] / 2
+            need, wk = self.need(uls_m, uls_n, d), self._wk(qp_m, qp_n, o, d, 0.0)
+            chosen = (o, need, wk, False)
         o, need, wk, ok = chosen
         return {
             "bars": label(o),
             "phi": o[1],
             "spacing": o[2],
             "area_mm2_per_m": round(o[0]),
+            "need_mm2_per_m": round(need),  # for M and N; the next one is not less than the minimum
             "required_mm2_per_m": round(max(need, floor)),
             "wk_mm": round(wk, 3),
+            "wk_limit_mm": self.limits[face],
             "found": ok,
         }
 
@@ -232,8 +245,8 @@ class _Ctx:
         v = np.maximum(0.18 / self.gamma_c * k * (100 * np.minimum(rho, 0.02) * fck) ** (1 / 3), v_min)
         return np.maximum(v + 0.15 * sigma, 0.0) * 1000 * d / 1e3
 
-    def links(self, v_ed: float, d: float) -> dict:
-        """Links for v_ed (kN/m) on a 1 m strip, 6.2.3."""
+    def links(self, v_ed: float, d: float, n: float = 0.0) -> dict:
+        """Links for v_ed (kN/m) on a 1 m strip, 6.2.3; ``n``: its axial force, tension negative."""
         nu = 0.6 * (1 - self.conc.fck / 250)
         z = 0.9 * d
         fywd = self.fyd
@@ -241,7 +254,7 @@ class _Ctx:
         def vmax(cot):
             return 1000 * z * nu * self.fcd / (cot + 1 / cot) / 1e3
 
-        cot = next((c for c in np.arange(2.5, 0.999, -0.05) if vmax(c) >= v_ed), None)
+        cot = next((c for c in np.arange(float(self.cot_max(n)), 0.999, -0.05) if vmax(c) >= v_ed), None)
         if cot is None:
             return {"crushes": True, "VRd_max_kN_per_m": round(vmax(1.0), 1), "cot_theta": 1.0}
         need = max(v_ed * 1e3 / (z * fywd * cot), 0.08 * math.sqrt(self.conc.fck) / self.fyk * 1000)  # mm²/mm
@@ -338,7 +351,7 @@ def _zone(ctx: _Ctx, uls: pd.DataFrame, qp: pd.DataFrame, phi_h: float) -> dict:
         )
         if (v > vrdc + 1e-9).any():
             dd = float(d[j])
-            lk = ctx.links(float(v.max()), dd)
+            lk = ctx.links(float(v.max()), dd, float(n[v > vrdc + 1e-9].min()))
             shear["links"] = lk
             cap = min(lk.get("VRd_s_kN_per_m") or 0.0, lk.get("VRd_max_kN_per_m") or 0.0)
             shear["util"] = round(float(v.max()) / cap, 3) if cap > 0 else 99.0
@@ -351,9 +364,16 @@ def _zone(ctx: _Ctx, uls: pd.DataFrame, qp: pd.DataFrame, phi_h: float) -> dict:
         "shear": shear["util"],
         "crack_front": round(faces["front"]["wk_mm"] / ctx.limits["front"], 3),
         "crack_back": round(faces["back"]["wk_mm"] / ctx.limits["back"], 3),
+        "horizontal": round(
+            max(
+                max(q["need_mm2_per_m"] / q["area_mm2_per_m"], q["wk_mm"] / ctx.limits[face])
+                for face, q in horiz.items()
+            ),
+            3,
+        ),
     }
     uf = min(max(util.values()), 99.0)
-    if not all(f["found"] for f in faces.values()):
+    if not all(f["found"] for f in (*faces.values(), *horiz.values())):
         uf = max(uf, 1.01)
     gi = int(np.argmax(util_m)) if len(util_m) else None
     return {
@@ -584,6 +604,17 @@ def design_diaphragm_wall(
         else pd.Series(dtype=float)
     )
     zones = _merge(zones)
+    for z in zones:  # each zone's own N–M curve and results [combination, z, N, M], for the report
+        sec = _section(ctx, z["front"], z["back"])
+        z["curves"] = {
+            "+" if s > 0 else "-": [[q, s * m] for q, m in thin_curve(sec.curve("v", s))] for s in (1, -1)
+        }
+        inside = uls[(uls["Z"] <= z["top"] + (1e3 if z is zones[0] else 0.006)) & (uls["Z"] >= z["bottom"])]
+        ends = [inside[k].to_numpy(float) for k in ("N", "M")]
+        z["points"] = [
+            [str(r.combination), round(float(r.Z), 2), round(float(r.N), 1), round(float(r.M), 1)]
+            for r in inside.iloc[thin_points(np.abs(ends[1]), ends, 500)].itertuples(index=False)
+        ]
     g = max(zones, key=lambda z: z["uf"])
     ratio = max((z["front"]["area_mm2_per_m"] + z["back"]["area_mm2_per_m"]) / (1000 * ctx.h) for z in zones)
     if ratio > 0.04:
@@ -595,6 +626,11 @@ def design_diaphragm_wall(
         notes.append(
             "No vertical bars on the list carry the moment or keep the crack width at some level: the "
             "heaviest are shown and flagged. A thicker wall, bigger bars or more layers."
+        )
+    if any(not z["horizontal"][f]["found"] for z in zones for f in FACES):
+        notes.append(
+            "No horizontal bars on the list carry the horizontal moment and force or keep the crack width "
+            "at some level: the heaviest are shown and flagged. A thicker wall, or bigger or closer bars."
         )
     crush = [z for z in zones if (z["shear"]["links"] or {}).get("crushes")]
     if crush:
@@ -655,6 +691,7 @@ def design_diaphragm_wall(
         "utilisation": {k: max(z["util"][k] for z in zones) for k in zones[0]["util"]},
         "profile": [[float(z), round(float(u), 3)] for z, u in prof.items()],
         "steel": steel,
+        "actions": envelope(uls, "Z", 0.5, {"N": "N", "M": "M", "V": "V", "Mh": "Mh"}),
         "concrete_m3_per_m": round(ctx.h / 1000 * height, 2),
         "by_combination": combos,
         "notes": notes,
@@ -666,4 +703,5 @@ CHECK_TITLES = {
     "shear": "Shear",
     "crack_front": "Crack width, front face",
     "crack_back": "Crack width, back face",
+    "horizontal": "Horizontal bars (strength and crack width)",
 }

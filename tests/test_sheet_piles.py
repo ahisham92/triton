@@ -216,7 +216,8 @@ def test_saved_walls_still_open():
     old = {"kind": "sheet_pile_wall", "section_name": "AZ 26-700", "section_class": 2, "area": 187.0}
     w = SheetPileInput.model_validate(old)
     assert w.section_name == "AZ 26-700" and w.class_from == "auto"
-    assert SheetPileInput.model_validate({"section_name": "PU 22"}).section_name == "AZ 14-770"
+    assert SheetPileInput.model_validate({"section_name": "GU 16N"}).section_name == "AZ 14-770"
+    assert SheetPileInput.model_validate({"section_name": "PU 22"}).section_name == "PU 22"
 
 
 def test_shear_beyond_vpl_is_not_astronomical():
@@ -244,3 +245,93 @@ def test_shear_beyond_vpl_is_not_astronomical():
     )
     assert r0["bending_shear"][0] == pytest.approx(751.6 / r0["Vpl"][0], rel=1e-6)
     assert np.all(np.nan_to_num(np.vstack([r[c] for c in CHECKS])) <= 99)
+
+
+def test_both_results_with_and_without_plaxis_n():
+    # Plaxis N is the designer's choice: the result always carries the wall without it too.
+    d = design_spw("SPW", SheetPileInput(buckling_length=12.0), 355.0, _sheets(n=-900.0))
+    wn = d["without_n"]
+    assert wn["governing"]["N"] == 0 and wn["uf"] < d["uf"]
+    left_out = SheetPileInput(
+        buckling_length=12.0, ignore=[{"combination": "All combinations", "ignore_n": True}]
+    )
+    assert design_spw("SPW", left_out, 355.0, _sheets(n=-900.0))["without_n"] is None  # N already left out
+
+
+def test_local_2_vertical_reads_the_2_direction_actions():
+    def swapped(sheets):
+        out = {}
+        for c, s in sheets.items():
+            f = s.frame.rename(
+                columns={"M_11": "M_22", "M_22": "M_11", "N_1": "N_2", "Q_13": "Q_23", "Q_23": "Q_13"}
+            )
+            out[c] = SheetData(s.name, None, f.assign(N_1=0.0))
+        return out
+
+    a = design_spw("SPW", SheetPileInput(buckling_length=12.0), 355.0, _sheets(n=-900.0))
+    b = design_spw(
+        "SPW",
+        SheetPileInput(buckling_length=12.0, vertical_axis="2"),
+        355.0,
+        swapped(_sheets(n=-900.0)),
+        vertical="2",
+    )
+    assert b["uf"] == pytest.approx(a["uf"]) and b["settings"]["vertical_axis"] == "2"
+    assert any("Local 2" in n for n in b["notes"])
+
+
+def test_shear_from_the_moment_slope():
+    from triton.design.spw_design import moment_slope
+
+    z = np.linspace(0.0, -10.0, 11)
+    f = pd.DataFrame({"combination": "A", "X": 0.0, "Y": 0.0, "Z": z, "M_11": 30.0 * z})
+    assert moment_slope(f) == pytest.approx(np.full(11, 30.0))
+    # Plaxis's plate shear ten times the slope: with the slope the shear is what the bending needs.
+    sheets = _sheets(v=900.0)
+    q = design_spw("SPW", SheetPileInput(buckling_length=12.0), 355.0, sheets)
+    s = design_spw("SPW", SheetPileInput(buckling_length=12.0, shear="slope"), 355.0, sheets)
+    assert q["designed"]["governing"]["V"] >= 900
+    assert s["designed"]["governing"]["V"] < 30 and s["uf"] < q["uf"]
+
+
+def test_bending_along_the_wall_shown_or_counted():
+    sheets = {c: SheetData(sh.name, None, sh.frame.assign(M_22=30.0)) for c, sh in _sheets(n=0.0).items()}
+    shown = design_spw("SPW", SheetPileInput(), 355.0, sheets, uf_summary=False)
+    a = shown["along"]
+    # AZ 14-770 at 9.5 mm less the zone's loss: t² fy / 4 per metre of height
+    assert a["MRd"] == pytest.approx(a["t"] ** 2 * 355 / 4 / 1000, abs=0.1) and a["uf"] > 1
+    assert shown["uf"] < a["uf"] and any("along its length" in n for n in shown["notes"])
+    counted = design_spw("SPW", SheetPileInput(along_wall="counted"), 355.0, sheets, uf_summary=False)
+    assert counted["uf"] == a["uf"] and counted["governed_by_along"]
+
+
+def test_au_and_pu_sections_from_the_catalogue():
+    au14, pu22 = SECTIONS["AU 14"], SECTIONS["PU 22"]
+    assert au14.kind == "U" and (au14.width, au14.h, au14.tf, au14.tw) == (750, 408, 10.0, 8.3)
+    assert (au14.area, au14.inertia, au14.wel, au14.wpl, au14.catalogue_class) == (132, 28680, 1405, 1663, 3)
+    assert pu22.kind == "U" and pu22.wpl == 2580 and normalise("pu22") == "PU 22"
+    # The idealised U (interlocks on the centre line) lands within about 1° of the catalogue drawings.
+    assert reduced("AU 20", 0.0)["alpha"] == pytest.approx(54.7, abs=1.0)
+    assert reduced("PU 28", 0.0)["alpha"] == pytest.approx(68.0, abs=1.0)
+
+
+def test_corroded_au25_close_to_durability():
+    # Durability Part C example 1.3: AU 25 after 2.35 mm: A 156.0, I 47,020, Wel 2,095, Wpl 2,400,
+    # c 252.5 (half the web, to the interlock on the centre line), Av 45.6.
+    p = reduced("AU 25", 2.35)
+    assert float(p["area"]) == pytest.approx(156.0, rel=0.005)
+    assert float(p["inertia"]) == pytest.approx(47020, rel=0.02)
+    assert float(p["wel"]) == pytest.approx(2095, rel=0.02)
+    assert float(p["wpl"]) == pytest.approx(2400, rel=0.025)
+    assert p["c"] == pytest.approx(252.5, abs=0.5) and float(p["av"]) == pytest.approx(45.6, abs=0.1)
+
+
+def test_a_u_pile_wall_takes_its_beta_factors():
+    a = design_spw("SPW", SheetPileInput(section_name="AU 25"), 355.0, _sheets(), uf_summary=False)
+    b = design_spw("SPW", SheetPileInput(section_name="AU 25", beta_b=1.0, beta_d=1.0), 355.0, _sheets(),
+                   uf_summary=False)  # fmt: skip
+    assert "error" not in a and a["uf"] > b["uf"]
+    # AZ walls ignore them.
+    z1 = design_spw("SPW", SheetPileInput(), 355.0, _sheets(), uf_summary=False)
+    z2 = design_spw("SPW", SheetPileInput(beta_b=0.5), 355.0, _sheets(), uf_summary=False)
+    assert z1["uf"] == z2["uf"]

@@ -202,7 +202,9 @@ def _tube(d: dict, nodes: _Nodes, pname, add) -> None:
             at,
             pname,
             f"Steel tube: {g.get('check') or 'governing check'}, utilisation {_f(u, 2)}",
-            f"{g['combination']}: z {_f(g.get('z'), 2)} m",
+            f"{g['combination']}: N {_f(g.get('N_kN'))} kN, M {_f(g.get('M_kNm'))} kNm, "
+            f"V {_f(g.get('V_kN'))} kN, z {_f(g.get('z'), 2)} m"
+            + (" (the zone's largest moment is here)" if g.get("envelope") else ""),
             u,
         )
 
@@ -421,3 +423,52 @@ def _dwall(d: dict, nodes: _Nodes, pname, add) -> None:
             f"{g['combination']}: zone {_f(zone[0], 2)} to {_f(zone[1], 2)} m",
             des.get("uf"),
         )
+
+
+def _combination(text: str) -> str | None:
+    head = text.split(":", 1)[0].strip()
+    return head if ":" in text and head else None
+
+
+def where(
+    results: dict[str, Any], sheets: dict[str, dict[str, Any]], factors: list[Any] | None = None
+) -> None:
+    """Stamp each element result with ``where``: every governing load with the place it was taken (plan
+    X, Y and level, from the node it names), its combination, the multiplier on that combination's sheet
+    and, for a beam or slab part, the width the per-metre results were integrated over. So a governing
+    load can be traced to the Plaxis result it came from (which pile, which part, which width)."""
+    mult = {n: float(f.factor) for f in factors or [] for n in (getattr(f, "sheets", None) or [])}
+    seen: dict[str, list[dict[str, Any]]] = {}
+    for kind in KINDS:
+        for d in results.get(kind) or []:
+            name = d.get("element")
+            if not name:
+                continue
+            if name not in seen:
+                seen[name] = element_points(results, name, sheets.get(name) or {})
+            pname = (d.get("part") or {}).get("name") if (d.get("parts") or 1) > 1 else None
+            width = None
+            if kind == "beams":
+                parts = d.get("beam_parts") or []
+                width = max((q["width_m"] * 1000 for q in parts), default=None) or d.get("model_width_mm")
+            rows = []
+            for p in seen[name]:
+                if pname is not None and p.get("part") not in (pname, None):
+                    continue
+                x, y, z = p["at"]
+                for line in p["lines"]:
+                    c = _combination(line["text"])
+                    rows.append(
+                        {
+                            "check": line["title"],
+                            "forces": line["text"],
+                            "combination": c,
+                            "x": x,
+                            "y": y,
+                            "z": z,
+                            "part": p.get("part"),
+                            "factor": mult.get(c, 1.0) if c else None,
+                            "width_mm": None if width is None else round(width),
+                        }
+                    )
+            d["where"] = rows

@@ -28,6 +28,7 @@ from . import (
     actions3d,
     adsec,
     atomic,
+    changes,
     checker,
     clash_report,
     clock,
@@ -205,6 +206,11 @@ class NewProject(BaseModel):
     design: DesignSettings | None = None
     section_name: str = "Section 1"
     element_names: list[str] = []
+    usual: bool = Field(False, description="Start from the saved usual settings, when there are any.")
+
+
+class UsualFrom(BaseModel):
+    project_id: str
 
 
 class NewSection(BaseModel):
@@ -265,8 +271,45 @@ def list_projects() -> list[ProjectSummary]:
 def create_project(body: NewProject) -> Project:
     section = Section(name=body.section_name)
     section.add_elements(body.element_names)
-    project = Project(info=body.info, design=body.design or DesignSettings(), sections=[section])
+    shared: dict = {}
+    saved = store().load_usual() if body.usual else None
+    if saved:
+        try:
+            shared = {k: Project.model_fields[k].annotation.model_validate(saved[k]) for k in USUAL}
+        except (KeyError, ValidationError):
+            raise HTTPException(
+                409, "The usual settings were saved by another version of Triton: save them again."
+            ) from None
+    if body.design is not None or "design" not in shared:
+        shared["design"] = body.design or DesignSettings()
+    project = Project(info=body.info, sections=[section], **shared)
     return store().save(project)
+
+
+# The settings kept as the usual ones: everything the sections share but the approach slab and the
+# quay furniture, which belong to one berth.
+USUAL = ("design", "prices", "drawings")
+
+
+@app.get("/api/usual-settings")
+def usual_settings() -> dict | None:
+    """Which project the usual settings were saved from, and when (None: none saved)."""
+    saved = store().load_usual()
+    return None if saved is None else {k: saved.get(k) for k in ("project", "saved_at")}
+
+
+@app.put("/api/usual-settings")
+def save_usual_settings(body: UsualFrom) -> dict:
+    """Keep a project's design settings, prices and drawing names for new projects to start from."""
+    project = _get(body.project_id)
+    data = project.model_dump(mode="json", include=set(USUAL))
+    store().save_usual({"project": project.info.name, "saved_at": clock.stamp(), **data})
+    return usual_settings()
+
+
+@app.delete("/api/usual-settings", status_code=204)
+def forget_usual_settings() -> None:
+    store().save_usual(None)
 
 
 @app.get("/api/projects/{project_id}")
@@ -1484,6 +1527,7 @@ def design_section(project_id: str, section_id: str, body: DesignRequest | None 
     changed, stale = fresh.status(results, now, every, fresh.supports(section))
     return {
         **results,
+        "workbook_changes": _workbook_changes(project_id, section_id, results),
         "changed": changed,
         "stale": stale,
         "designed": handled,
@@ -1491,6 +1535,10 @@ def design_section(project_id: str, section_id: str, body: DesignRequest | None 
         "locked": True,
         **({"stopped": True} if new.get("stopped") else {}),
     }
+
+
+def _workbook_changes(project_id: str, section_id: str, results: dict) -> dict | None:
+    return changes.compare(store().load_before(project_id, section_id), results)
 
 
 def _changed_elements(project_id, section_id, project, section, mode) -> list[str] | None:
@@ -1510,7 +1558,14 @@ def _nothing_changed(project_id, section_id, project, section) -> dict:
     if not section.locked:
         _lock_model(project_id, section_id)
     _, _, results = _results(project_id, section_id)
-    return {**results, "designed": [], "left": [], "locked": True, "unchanged": True}
+    return {
+        **results,
+        "workbook_changes": _workbook_changes(project_id, section_id, results),
+        "designed": [],
+        "left": [],
+        "locked": True,
+        "unchanged": True,
+    }
 
 
 def _design_step(project_id, section_id, project, section, workbook, summary, body, only, deadline, key):
@@ -1761,7 +1816,8 @@ def _results(project_id: str, section_id: str) -> tuple[Project, Section, dict]:
 
 @app.get(SECTION + "/design")
 def section_results(project_id: str, section_id: str) -> dict:
-    return _results(project_id, section_id)[2]
+    results = _results(project_id, section_id)[2]
+    return {**results, "workbook_changes": _workbook_changes(project_id, section_id, results)}
 
 
 def _picked(section: Section, results: dict, elements: str | None) -> tuple[Section, dict, str]:
@@ -2994,6 +3050,31 @@ def element_governing(project_id: str, section_id: str, element: str) -> dict:
     out = {"element": element, "points": governing3d.element_points(results, element, sheets or {})}
     views.put(d, f"governing-{element}", key, out)
     return out
+
+
+class IssuedLoads(BaseModel):
+    element: str
+    rows: list[dict[str, float | str | None]] = Field(default_factory=list, max_length=200)
+
+
+@app.post(SECTION + "/issued-check")
+def issued_check(project_id: str, section_id: str, body: IssuedLoads) -> dict:
+    """Loads typed in a calculation, looked for among the element's own Plaxis results (triton/issued.py):
+    the closest node as typed and once scaled (an implied width or multiplier)."""
+    from . import issued
+
+    project = _get(project_id)
+    section = _section(project, section_id)
+    wb = _workbook(project_id, section)
+    if wb is None:
+        raise HTTPException(404, "This section has no workbook.")
+    sheets = factored_elements(section, wb).get(body.element)
+    if not sheets:
+        raise HTTPException(404, f"{body.element} has no results in the workbook.")
+    rows = [
+        {k: v for k, v in r.items() if k == "combination" or isinstance(v, int | float)} for r in body.rows
+    ]
+    return {"element": body.element, "rows": issued.check(sheets, rows)}
 
 
 @app.get(SECTION + "/site")

@@ -11,6 +11,7 @@ import re
 import uuid
 from typing import Annotated, Any, Literal
 
+import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from . import clock
@@ -87,7 +88,35 @@ class ProjectInfo(_Model):
     )
 
 
+# National Annexes to EN 1992-1-1: the values that differ from the recommended ones. αcc for bending and
+# axial load (3.1.6(1)P, 1.0 for everything else), the largest cot θ where shear acts with axial tension
+# (6.2.3(2)), and punching (6.4.5): vRd,max / (ν·fcd) at the pile face and the most links can raise vRd,c.
+# UK: NA to BS EN 1992-1-1, Table NA.1. Singapore: NA to SS EN 1992-1-1 with its Amendment 1, the same
+# values. Ireland: NA to I.S. EN 1992-1-1, punching as recommended (EN 1992-1-1/A1).
+NATIONAL_ANNEXES: dict[str, dict[str, float]] = {
+    "eurocode": {"acc_bending": 1.0, "cot_tension": 2.5, "punch_face": 0.4, "punch_kmax": 1.5},
+    "uk": {"acc_bending": 0.85, "cot_tension": 1.25, "punch_face": 0.5, "punch_kmax": 2.0},
+    "singapore": {"acc_bending": 0.85, "cot_tension": 1.25, "punch_face": 0.5, "punch_kmax": 2.0},
+    "ireland": {"acc_bending": 0.85, "cot_tension": 1.25, "punch_face": 0.4, "punch_kmax": 1.5},
+}
+ANNEX_NAMES = {
+    "eurocode": "None (recommended values)",
+    "uk": "UK (BS EN)",
+    "singapore": "Singapore (SS EN)",
+    "ireland": "Ireland (I.S. EN)",
+}
+
+
 class PartialFactors(_Model):
+    national_annex: Literal["eurocode", "uk", "singapore", "ireland"] = Field(
+        "eurocode",
+        title="National Annex to EN 1992-1-1",
+        description="None (default): the recommended values, with αcc as typed below. UK, Singapore and "
+        "Ireland: αcc 0.85 in bending and axial load (1.0 in shear and the rest), and cot θ at most 1.25 "
+        "for links where the element is in tension. UK and Singapore also change punching: 0.5·ν·fcd at "
+        "the pile face, and links up to 2·vRd,c. A smaller αcc typed below is kept. The partial factors "
+        "and crack limits stay as you set them.",
+    )
     gamma_c: float = Field(1.5, title="γc concrete", gt=1)
     gamma_s: float = Field(1.15, title="γs reinforcement", gt=1)
     gamma_c_accidental: float = Field(1.2, title="γc accidental / seismic", ge=1)
@@ -117,6 +146,34 @@ class PartialFactors(_Model):
         "strain, the bars held to 4.5% (EN 1992-1-1 3.2.7(2) a); capacities land within 0.5% of the issued "
         "AdSec files. Flat: the horizontal top branch at fyd (3.2.7(2) b), 0.1-6% below AdSec.",
     )
+
+    @property
+    def _annex(self) -> dict[str, float]:
+        return NATIONAL_ANNEXES[self.national_annex]
+
+    @property
+    def acc_bending(self) -> float:
+        """αcc for bending and axial load."""
+        return min(self.alpha_cc, self._annex["acc_bending"])
+
+    @property
+    def acc_other(self) -> float:
+        """αcc for shear, torsion, punching, joints and bearing."""
+        return self.alpha_cc
+
+    @property
+    def punch_face(self) -> float:
+        """vRd,max / (ν·fcd) at the pile face, 6.4.5(3)."""
+        return self._annex["punch_face"]
+
+    @property
+    def punch_kmax(self) -> float:
+        """The most links can raise the punching resistance over vRd,c, 6.4.5(1)."""
+        return self._annex["punch_kmax"]
+
+    def cot_max(self, n: Any) -> Any:
+        """The largest cot θ of the links for each axial force ``n`` (tension negative), 6.2.3(2)."""
+        return np.where(np.asarray(n, float) < 0, self._annex["cot_tension"], 2.5)
 
 
 class ReinforcementSettings(_Model):
@@ -546,6 +603,11 @@ _PROJECT_VALUE = "Empty: the project value from Design settings (Covers and corr
 
 
 MainBar = Literal[10, 12, 14, 16, 20, 25, 28, 32, 40]
+_LINK_TARGET = (
+    "Spare capacity in the shear and torsion links, and in a slab's punching links and the bars added over "
+    "its piles: at 0.9, 10% is kept. 1.0 (default): none. Where it cannot be kept, that part is designed to "
+    "1.0 and a note says so."
+)
 _TARGET = (
     "Below 1.0 keeps spare capacity: the main bars are chosen so bending, axial force and crack width "
     "stay at or below it, e.g. 0.95 for 5% spare. Links and punching are still designed to 1.0, bars "
@@ -683,6 +745,13 @@ class PileInput(_ConcreteSection):
         le=1.0,
         description=_TARGET,
     )
+    link_utilisation: float = Field(
+        1.0,
+        title="Design links up to a utilisation of",
+        ge=0.5,
+        le=1.0,
+        description=_LINK_TARGET,
+    )
     main_bars: list[MainBar] = Field(
         default_factory=list,
         title="Main bar sizes for this element",
@@ -792,6 +861,13 @@ class CombiWallInput(_Model):
         le=1.0,
         description=_TARGET,
     )
+    link_utilisation: float = Field(
+        1.0,
+        title="Design links up to a utilisation of",
+        ge=0.5,
+        le=1.0,
+        description=_LINK_TARGET,
+    )
     main_bars: list[MainBar] = Field(
         default_factory=list,
         title="Main bar sizes for this element",
@@ -843,6 +919,15 @@ class CombiWallInput(_Model):
         title="Tube check",
         description="Office sheets: elastic, class 4 effective properties wherever d/t > 90ε², filled or "
         "not. EN 1993: plastic where filled (EN 1993-5 5.5.4(9)), shell buckling to EN 1993-1-6 where empty.",
+    )
+    tube_forces: Literal["largest_together", "with_moment"] = Field(
+        "largest_together",
+        title="Tube forces per zone",
+        description="Largest together: each zone is checked for its largest N, V and M at once, even "
+        "where they come from different results (safer). Each result: the zone's largest moment with the "
+        "N and V acting with it, as the office pipe sheet (Section 1: N 6,466 kN with M 3,930, while the "
+        "zone's largest compression, 9,433, is used only for column buckling). Every result is also "
+        "checked with its own N, V and M either way.",
     )
     corrosion_zones: list[CorrosionZone] = Field(
         default_factory=_office_tube_zones,
@@ -949,7 +1034,7 @@ _HIDDEN = {"hidden": True}
 class SheetPileInput(_Model):
     kind: Literal["sheet_pile_wall"] = "sheet_pile_wall"
     section_name: SheetPileSection = Field(
-        DEFAULT_SHEET_PILE, title="Sheet pile section", description="ArcelorMittal AZ range"
+        DEFAULT_SHEET_PILE, title="Sheet pile section", description="ArcelorMittal AZ, AU or PU range"
     )
     steel: SheetPileGrade | None = Field(None, title="Steel grade", description=_PROJECT_GRADE)
     # Kept so saved projects still open; the section's catalogue values are used.
@@ -1004,6 +1089,23 @@ class SheetPileInput(_Model):
         description="Over 5 m, fy for bending is reduced by ρP (EN 1993-5 5.2.4, Table 5.2).",
     )
     welded_interlocks: bool = Field(False, title="Welded interlocks", description="ρP = 1.0")
+    beta_b: float = Field(
+        0.8,
+        title="βB (U-piles)",
+        gt=0,
+        le=1,
+        description="Reduction of the moduli of U-piles for interlock shear (EN 1993-5 5.2.2 (2), National "
+        "Annex). 0.8 and βD 0.55: Durability's UK example for unwelded, uncrimped single piles. Not used for "
+        "AZ.",
+    )
+    beta_d: float = Field(
+        0.55,
+        title="βD (U-piles)",
+        gt=0,
+        le=1,
+        description="Reduction of the inertia of U-piles for buckling (EN 1993-5 5.2.3 (4)). "
+        "Not used for AZ.",
+    )
     top_level: float | None = _m(
         "Top level of the wall (capping beam soffit)",
         None,
@@ -1020,8 +1122,29 @@ class SheetPileInput(_Model):
         description="Top down, front and back loss of each zone down to its bottom level; the design "
         "takes front + back off every plate. The values are the office's sample run.",
     )
-    shear: Literal["Q_13", "Q_23"] = Field(
-        "Q_13", title="Shear", description="Q_13: the shear of the vertical bending (M_11)."
+    shear: Literal["Q_13", "Q_23", "slope"] = Field(
+        "Q_13",
+        title="Shear",
+        description="Q_13: Plaxis's shear of the vertical bending (M_11). Slope of the moment: the shear "
+        "the bending needs, V = dM/dz down each line of nodes (equilibrium). Plaxis plate shears can be "
+        "several times the moment slope at a fixed head, near the toe or at a bend in the wall.",
+    )
+    vertical_axis: Literal["1", "2"] = Field(
+        "1",
+        title="Vertical local axis",
+        description="Which Plaxis local axis of the wall's plates is vertical. 1: M_11, N_1 and Q_13 are the "
+        "sheet pile's bending, axial force and shear. 2: M_22, N_2 and Q_23 are. The upload check reads the "
+        "axes from the results (Workbook tab); check them in the Plaxis model when unsure.",
+    )
+    along_wall: Literal["shown", "counted"] = Field(
+        "shown",
+        title="Bending along the wall (M_22)",
+        description="A sheet pile wall has no section depth for bending along its length: what resists it is "
+        "the bending of its own flange and web plates, t² fy / 4 per metre of height. Shown: the "
+        "utilisation is shown beside the result but does not change it (EN 1993-5 checks the vertical "
+        "bending only). Counted: it counts in the wall's utilisation. A large M_22 in Plaxis usually means "
+        "the plate was given the same stiffness both ways; sheet pile plates are normally given a far "
+        "smaller EI and EA along the wall.",
     )
     ignore: list[SheetPileIgnore] = Field(
         default_factory=list,
@@ -1275,6 +1398,13 @@ class SlabInput(_ConcreteSection):
         ge=0.5,
         le=1.0,
         description=_TARGET,
+    )
+    link_utilisation: float = Field(
+        1.0,
+        title="Design links up to a utilisation of",
+        ge=0.5,
+        le=1.0,
+        description=_LINK_TARGET,
     )
     main_bars: list[MainBar] = Field(
         default_factory=list,
@@ -1710,6 +1840,13 @@ class BeamInput(_ConcreteSection):
         ge=0.5,
         le=1.0,
         description=_TARGET,
+    )
+    link_utilisation: float = Field(
+        1.0,
+        title="Design links up to a utilisation of",
+        ge=0.5,
+        le=1.0,
+        description=_LINK_TARGET,
     )
     main_bars: list[MainBar] = Field(
         default_factory=list,

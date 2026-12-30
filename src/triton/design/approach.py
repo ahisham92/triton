@@ -306,7 +306,7 @@ def design_face(
     fyk: float,
 ) -> dict[str, Any]:
     pf = settings.partial_factors
-    fcd = pf.alpha_cc * conc.fck / pf.gamma_c
+    fcd = pf.acc_bending * conc.fck / pf.gamma_c
     fyd = fyk / pf.gamma_s
     ae = E_S / (conc.ecm / (1 + settings.cracking.creep_coefficient))
     opts = _options(settings, settings.reinforcement.slab_spacings or [150.0, 200.0])
@@ -388,7 +388,7 @@ def design_ledge(
     pf = settings.partial_factors
     conc = concrete(slab.concrete or settings.materials.concrete)
     fck = conc.fck
-    fcd = pf.alpha_cc * fck / pf.gamma_c
+    fcd = pf.acc_other * fck / pf.gamma_c
     fyk = REINFORCEMENT_GRADES[settings.reinforcement.grade]
     fyd = fyk / pf.gamma_s
     nu_p = 1 - fck / 250
@@ -619,7 +619,7 @@ def design_approach(
     conc = concrete(grade)
     fyk = REINFORCEMENT_GRADES[settings.reinforcement.grade]
     fyd = fyk / pf.gamma_s
-    fcd = pf.alpha_cc * conc.fck / pf.gamma_c
+    fcd = pf.acc_other * conc.fck / pf.gamma_c
     h = slab.thickness
     c_top = slab.cover_top if slab.cover_top is not None else settings.durability.covers.slab_top
     c_bot = slab.cover_bottom

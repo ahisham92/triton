@@ -186,7 +186,7 @@ def test_slab_user_meshes_punching_depth_crane_and_peaks():
     assert plain["layers"]["top_x"]["basic"]["set_by"] == "least steel"
     (p,) = d["punching"]
     assert p["thickness_mm"] == 900 and p["thickness_from"] == "set for this pile"
-    assert p["d_mm"] == plain["punching"][0]["d_mm"] + 100
+    assert p["d_mm"] == 900 - 50 - 20  # to the mean of the Ø20 bars both ways
     assert p["r_u1_mm"] == 600 + 2 * p["d_mm"]
     # The crane adds sagging My over X -8 to -6: heavier bottom bars along Y there only.
     zones = d["layers"]["bottom_y"]["zones"]
@@ -561,6 +561,7 @@ def test_an_empty_least_spacing_keeps_stored_designs_fresh():
     # The same hash as before the setting existed: the settings without it.
     old = p.design.model_dump(mode="json", exclude={"joints", "construction_joints"})
     del old["reinforcement"]["slab_min_bar_spacing"]
+    del old["partial_factors"]["national_annex"]  # none: as before it existed
     assert before == _hash(old)
     p.design.reinforcement.slab_min_bar_spacing = 150
     assert fingerprint(p, Section(), None)["design settings"] != before
@@ -756,3 +757,16 @@ def test_a_thickness_at_each_station():
     wrong = design_deck(station_thicknesses=[800, 1000])
     assert all(r["thickness_mm"] == 800 for r in wrong["strip_design"]["rows"] if "thickness_mm" in r)
     assert any("one thickness" in n for n in wrong["notes"])
+
+
+def test_y_bars_sit_inside_the_x_bars():
+    # X mesh Ø32, Y mesh Ø16 (Tincan Section 1): the Y mesh lies on the Ø32, so it is 32 mm in, not 16.
+    d = design_deck(
+        mesh_bottom_x=SlabMesh(diameter=32, spacing=150),
+        mesh_bottom_y=SlabMesh(diameter=16, spacing=150),
+        layout_bottom_x="mesh_only",
+        layout_bottom_y="mesh_only",
+    )
+    x = d["layers"]["bottom_x"]["mesh_bar_layers"][0]["from_face_mm"]
+    y = d["layers"]["bottom_y"]["mesh_bar_layers"][0]["from_face_mm"]
+    assert x == d["cover_bottom_mm"] + 16 and y == d["cover_bottom_mm"] + 32 + 8
