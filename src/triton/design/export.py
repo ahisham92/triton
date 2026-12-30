@@ -22,7 +22,9 @@ have to repeat any design logic:
 A combi wall's infill also carries its king pile (``tube``): the steel tube as
 rolled, its toe level, the corrosion zones down it with their losses, the
 infill bottom, the king pile spacing and the sheet piles between the king
-piles. A value the results do not give is None.
+piles. A value the results do not give is None. A pile with a permanent steel
+casing carries it (``casing``): its levels and, for a casing designed with the
+pile, its wall and grade.
 
 Beams (``beams``): the straight cage between the beam's ends along global X or
 Y, each longitudinal bar at its place in the section (y across from the
@@ -143,6 +145,9 @@ def pile_cages(
         )
         if tube:
             piles[-1]["tube"] = tube
+        casing = _casing(p) if part == "pile" else None  # an infill's casing is its tube
+        if casing:
+            piles[-1]["casing"] = casing
     out = {
         "format": FORMAT,
         "project": project_name,
@@ -268,6 +273,23 @@ def _tube(w: dict[str, Any], results: dict[str, Any]) -> dict[str, Any]:
         "zones": zones,
         "spacing_m": _spacing(w.get("positions") or []),
         "sheet_piles": _sheet_piles(results),
+    }
+
+
+def _casing(p: dict[str, Any]) -> dict[str, Any] | None:
+    """A pile's permanent steel casing for the drawings: its bottom and top levels (m) and, when it is
+    designed with the pile (``structural``), its wall thickness and grade; None where the results do not
+    give them (a casing that only takes away the crack width check keeps no thickness in the results)."""
+    levels = (p.get("section") or {}).get("casing_m")
+    if not levels or len(levels) != 2:
+        return None
+    sec = ((p.get("casing") or {}).get("tube") or {}).get("section") or {}
+    return {
+        "bottom_m": min(levels),
+        "top_m": max(levels),
+        "thickness_mm": sec.get("thickness_mm"),
+        "grade": sec.get("grade"),
+        "structural": bool(p.get("casing")),
     }
 
 

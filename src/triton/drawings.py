@@ -713,6 +713,13 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
     bottom = toe if toe is not None else min(r["bottom_m"] for r in runs)
     y_head = (head if head is not None else top) * 1000
     y_toe = bottom * 1000
+    # A permanent steel casing (``design.export``'s ``casing``): its wall drawn outside the pile between its
+    # levels (at least 0.5 mm on paper), marked and named; its thickness said where the design gives it.
+    cas = p.get("casing") if not infill else None
+    if cas and (cas.get("top_m") is None or cas.get("bottom_m") is None):
+        cas = None
+    c_lo = max(cas["bottom_m"] * 1000, y_toe) if cas else 0.0
+    c_hi = cas["top_m"] * 1000 if cas else 0.0
     v = View(
         f"{el} - elevation",
         f"{el} - elevation",
@@ -781,6 +788,8 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
             feats |= {r[k] * 1000 for r in run["rows"] for k in ("bar_top_m", "bar_bottom_m")}
         for zn in p.get("link_zones") or []:
             feats |= {zn[k] * 1000 for k in ("top_m", "bottom_m") if zn.get(k) is not None}
+        if cas:
+            feats |= {c_lo, c_hi}
         for j in joints:
             for x in j["additional"] + [{}]:
                 half = (x.get("length_m") or 0.0) * 500
@@ -840,6 +849,12 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
     vline("concrete", D / 2, y_toe, y_head)
     v.line("concrete", (-D / 2, Y(y_toe)), (D / 2, Y(y_toe)))
     v.line("concrete", (-D / 2, y_head), (D / 2, y_head))
+    t_cas = max(float((cas or {}).get("thickness_mm") or 0.0), 0.5 * s)  # the casing's wall as drawn
+    if cas and c_hi > c_lo:
+        for sx in (-1, 1):
+            vline("concrete", sx * (D / 2 + t_cas), c_lo, c_hi)
+            for y in (c_lo, c_hi):
+                v.line("concrete", (sx * D / 2, Y(y)), (sx * (D / 2 + t_cas), Y(y)))
     for key, x, yb, yt, end in seen:
         vline(key, x, yb, yt)
         if end is not None:
@@ -893,6 +908,9 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
     if head is not None:
         levels[round(y_head)] = [HEAD]
     levels.setdefault(round(y_toe), []).append(TOE)
+    if cas and c_hi > c_lo:
+        levels.setdefault(round(c_hi), []).append("TOP OF STEEL CASING")
+        levels.setdefault(round(c_lo), []).append("BOTTOM OF STEEL CASING")
     if gap:
         levels.setdefault(round(soffit), []).append("SOFFIT")
     for j in joints:
@@ -984,11 +1002,13 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
     # Section marks, as the office's: a heavy short line each side of the pile, a fine one across, the
     # name on the left; each where its cage is alone (below the laps of the cage above, under the host).
     above = min(soffit, y_head) - 3 * s
+    cut_at: list[float] = []  # each section's level (mm)
     for j, run in enumerate(runs):
         hi_r, lo_r = min(run["top_m"] * 1000, above), run["bottom_m"] * 1000
         if hi_r < lo_r + 4 * s:  # all of it in laps: its middle
             hi_r, lo_r = run["top_m"] * 1000, run["bottom_m"] * 1000
-        y = Y(free(lo_r + 2 * s, hi_r - 2 * s, h, h) if hi_r - lo_r > 4 * s else (hi_r + lo_r) / 2)
+        cut_at.append(free(lo_r + 2 * s, hi_r - 2 * s, h, h) if hi_r - lo_r > 4 * s else (hi_r + lo_r) / 2)
+        y = Y(cut_at[-1])
         above = min([above] + [rw["bar_bottom_m"] * 1000 for rw in run["rows"]])
         cut = f"{code}-{_letter(j)}"
         v.line("dims", (-D / 2 - 0.5 * s, y), (D / 2 + 0.5 * s, y))
@@ -996,6 +1016,21 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
         heavy(D / 2 + 0.5 * s, D / 2 + 4 * s, y)
         v.text((-D / 2 - 5 * s - wide(cut), y - h / 2), cut)
         busy.append((y - h, y + h))
+    # The casing named on the left, beside it where nothing else is: "STEEL CASING" over its wall.
+    if cas and c_hi > c_lo:
+        t_mm = (cas or {}).get("thickness_mm")
+        words2 = ["STEEL CASING", f"t= {_mm(t_mm)} {cas.get('grade') or ''}".strip() if t_mm else "t: CHECK"]
+        bw = max(wide(t) for t in words2)
+        hi_c, lo_c = min(c_hi, soffit, y_head) - 2 * s, max(c_lo, y_toe) + 2 * s
+        if hi_c > lo_c:
+            down, up = 1.0 * s, 2.4 * h + 1.0 * s
+            y = Y(free(lo_c, hi_c, down, up))
+            busy.append((y - down, y + up))
+            x_r = -D / 2 - 2 * s
+            v.text((x_r - bw, y + 1.4 * h), words2[0])
+            v.text((x_r - bw, y), words2[1])
+            v.line("dims", (x_r - bw, y - 0.4 * s), (x_r, y - 0.4 * s))
+            v.line("dims", (x_r, y - 0.4 * s), (-D / 2 - t_cas / 2, y - 0.4 * s))
     # The spiral named on the left in each zone, where nothing else is: "SPIRAL ø12" over "PITCH 150".
     for sp, zt, zb in zones:
         words2 = [f"SPIRAL ø{_mm(link)}", f"PITCH {_mm(sp)}"]
@@ -1081,6 +1116,8 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
         words = "; ".join(x["label"] for x in j["additional"]) or "no additional bars"
         off = "" if j in joints else " (not on the pile: not drawn)"
         caption.append(f"CONSTRUCTION JOINT {j['level_m']:+.2f}: {words}{off}")
+    if cas:
+        caption.append(_casing_words(cas))
     # Each line wrapped to the drawing's width (its frame), or its title's.
     bx = box(v.items)
     room = max((bx[2] - bx[0]) / s + 10, 0.8 * TEXT_MM * 1.6 * len(v.heading))
@@ -1095,8 +1132,40 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
         sv.caption += textwrap.wrap(
             f"{_ring_label(run['rows'])} from {_f(run['top_m'])} to {_f(run['bottom_m'])}", 40
         )
+        if cas and c_lo - 1 <= cut_at[j] <= c_hi + 1:  # cut through the casing: drawn round the pile
+            _casing_section(sv, cas, D)
+            sv.caption += textwrap.wrap(_casing_words(cas, short=True), 40)
         out.append(sv)
     return out
+
+
+def _casing_words(cas: dict[str, Any], short: bool = False) -> str:
+    """A pile's steel casing in words: its levels and wall, or that the design does not give the wall."""
+    t, grade = cas.get("thickness_mm"), cas.get("grade") or ""
+    words = f"Permanent steel casing from {_f(cas['bottom_m'])} to {_f(cas['top_m'])}"
+    if t:
+        return words + f", t= {_mm(t)} mm {grade}".rstrip()
+    if short:
+        return words + ", wall: CHECK"
+    return (
+        words + ": CHECK its wall thickness and grade, not in the design results (a casing that only "
+        "takes away the crack width check)"
+    )
+
+
+def _casing_section(v: View, cas: dict[str, Any], D: float) -> None:
+    """The casing round a pile's section (centred at the origin): its outer face (at least 0.5 mm on paper
+    out) and a leader naming it, under the section on the right."""
+    s = v.scale
+    t = max(float(cas.get("thickness_mm") or 0.0), 0.5 * s)
+    R = D / 2
+    v.circle("concrete", (0.0, 0.0), R + t)
+    t_mm = cas.get("thickness_mm")
+    words = "STEEL CASING " + (f"t= {_mm(t_mm)} {cas.get('grade') or ''}".strip() if t_mm else "(t: CHECK)")
+    a = math.radians(-60)
+    v.leader(
+        ((R + t / 2) * math.cos(a), (R + t / 2) * math.sin(a)), (0.6 * R + 2 * s, -R - 4 * s), words, 1.0
+    )
 
 
 # --- combi wall king pile ----------------------------------------------------------------------------

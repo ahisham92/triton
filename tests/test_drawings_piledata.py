@@ -156,3 +156,74 @@ def test_the_rings_sit_inside_the_chosen_links_with_the_cover(chosen):
     spiral = next(i for i in fam["fallback"] if i["type"] == "circle" and i["layer"] == f"bar-{chosen:g}")
     r_bar = max(abs(complex(*b["c"])) for b in bars)
     assert r_bar + 16 == pytest.approx(spiral["r"] - chosen / 2, abs=0.2)  # bar on the links, no overlap
+
+
+# --- PILE-04: the steel casing ---------------------------------------------------------------------------
+
+
+def cased(structural: bool = True) -> dict:
+    p = pile_result([run(2.0, -2.0, 1.0, 5.0), run(-2.0, -20.0, 0.0, 18.0)])
+    p["section"]["casing_m"] = [-1.2, 2.0]
+    if structural:
+        tube = {"passed": True, "section": {"diameter_mm": 1200.0, "thickness_mm": 16.0, "grade": "S355"}}
+        p["casing"] = {"top": 2.0, "bottom": -1.2, "tube": tube, "note": ""}
+    return p
+
+
+def test_the_casing_is_in_the_bar_file_with_its_wall_where_the_design_gives_it():
+    (p,) = pile_cages("x", {"piles": [cased()]})["piles"]
+    assert p["casing"] == {
+        "bottom_m": -1.2,
+        "top_m": 2.0,
+        "thickness_mm": 16.0,
+        "grade": "S355",
+        "structural": True,
+    }
+    (q,) = pile_cages("x", {"piles": [cased(structural=False)]})["piles"]
+    assert q["casing"]["thickness_mm"] is None and not q["casing"]["structural"]
+    assert "casing" not in pile_cages("x", {"piles": [pile_result()]})["piles"][0]
+
+
+def test_the_casing_is_drawn_marked_and_named_on_the_elevation_and_the_sections_it_cuts():
+    vs = views(pile_cages("x", {"piles": [cased()]}))
+    el = next(v for v in vs if v["name"] == "Pile(1) - elevation")
+    words = texts(el)
+    assert "TOP OF STEEL CASING" in words and "BOTTOM OF STEEL CASING" in words
+    assert "STEEL CASING" in words and "t= 16 S355" in words
+    # Its wall each side of the pile, from its bottom to its top (0.5 mm on paper at the least).
+    walls = [
+        i
+        for i in el["items"]
+        if i["type"] == "line"
+        and i["layer"] == "concrete"
+        and i["a"][0] == i["b"][0]
+        and abs(i["a"][0]) > 600
+    ]
+    assert {round(abs(i["a"][0])) for i in walls} >= {625}
+    tall = [i for i in walls if abs(i["a"][0]) == 625]
+    assert min(min(i["a"][1], i["b"][1]) for i in tall) == pytest.approx(-1200)
+    assert max(max(i["a"][1], i["b"][1]) for i in tall) == pytest.approx(2000)
+    assert "steel casing from -1.20 to +2.00, t= 16 mm S355" in " ".join(el["caption"])
+    sec = next(v for v in vs if v["name"] == "Pile(1) - section A")  # cut inside the casing
+    assert any(i["type"] == "circle" and i["r"] == pytest.approx(616) for i in sec["items"])
+    assert "STEEL CASING t= 16 S355" in texts(sec)
+    # Every word on the sheet at least 2.5 mm high.
+    assert all(
+        i["h"] >= 2.5 * v["scale"] - 0.1
+        for v in (el, sec)
+        for i in v["items"]
+        if i["type"] == "text" and "CASING" in i["text"]
+    )
+
+
+def test_a_casing_without_its_wall_in_the_design_is_flagged_to_check():
+    vs = views(pile_cages("x", {"piles": [cased(structural=False)]}))
+    el = next(v for v in vs if v["name"] == "Pile(1) - elevation")
+    assert "t: CHECK" in texts(el)
+    assert "CHECK its wall thickness" in " ".join(el["caption"])
+
+
+def test_a_section_below_the_casing_has_none():
+    vs = views(pile_cages("x", {"piles": [cased()]}))
+    a, b = (next(v for v in vs if v["name"] == f"Pile(1) - section {k}") for k in "AB")
+    assert "STEEL CASING t= 16 S355" in texts(a) and not any("CASING" in t for t in texts(b))
