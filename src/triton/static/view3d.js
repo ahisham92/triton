@@ -17,6 +17,7 @@ const HEAT = [
 ];
 const UNSAFE = [127, 0, 0];
 const GREY = [170, 176, 184];
+const OUT_ALPHA = 0.35; // piles left out of the design
 
 export function heat(u) {
   if (u == null || !isFinite(u)) return `rgb(${GREY})`;
@@ -963,6 +964,9 @@ export class View3D {
             : this.legend
           ? legendHtml()
           : "";
+    const out = Object.entries(this.scene.outside || {}).filter(([, w]) => w.piles?.length);
+    if (out.length && !acting && !govern && !zoning && this.legend)
+      this.host.querySelector(".v3d-legend").insertAdjacentHTML("beforeend", `<div class="heat-legend"><div class="grey"><i style="background:rgba(${GREY},${OUT_ALPHA});border:1px solid rgba(${GREY},0.8)"></i> pale piles: outside the deck and beams, left out of the design (${out.map(([n, w]) => `${esc(n)}: ${w.piles.length}`).join(", ")})</div></div>`);
     const arrows = govern ? [] : (this.scene.arrows || []).filter((x) => x.short);
     if (arrows.length)
       this.host.querySelector(".v3d-legend").insertAdjacentHTML("beforeend", `<div class="heat-legend"><span>Local axes of ${esc(this.scene.selected || "")} (the arrows on the picture; the X Y Z key in the corner shows where Plaxis's X and Y point)</span><p>${arrows.map((x) => esc(x.label)).join("<br>")}</p></div>`);
@@ -975,6 +979,11 @@ export class View3D {
         this.draw();
       };
     this.onMode?.(this.view);
+  }
+
+  // Whether the design left this pile out, standing outside the model's deck and beams (design/edges.py).
+  _leftOut(element, x, y) {
+    return !!this.scene.outside?.[element]?.piles?.some(([a, b]) => Math.hypot(a - x, b - y) < 0.05);
   }
 
   // A plate's 1 m squares with the ones the results leave out inside it: a row no Plaxis node falls in, and
@@ -1106,7 +1115,15 @@ export class View3D {
         const lines = twins
           ? e.lines.filter((l) => near(l[0], l[1]) === l).map((l) => { const all = e.lines.filter((q) => near(q[0], q[1]) === l); return [l[0], l[1], Math.max(...all.map((q) => q[2])), Math.min(...all.map((q) => q[3]))]; })
           : e.lines;
+        // Piles outside the model's deck and beams are left out of the design: drawn pale, and never named first.
+        const named = Math.max(lines.findIndex(([x, y]) => !this._leftOut(e.element, x, y)), 0);
         lines.forEach(([x, y, top, bottom], i) => {
+          if (this._leftOut(e.element, x, y)) {
+            items.push({ kind: "line", a: [x, y, top], b: [x, y, bottom], color: `rgb(${GREY})`, width, faded, alpha: OUT_ALPHA, element: e.element,
+              tip: `${e.element} at X ${x}, Y ${y}: left out of the design (it stands outside the deck and beams)` });
+            if (i === named && !e.nolabel) items.push({ kind: "label", at: [x, y, top], text: e.element, faded, element: e.element });
+            return;
+          }
           const segs = (byPos.get(`${x.toFixed(2)},${y.toFixed(2)}`) || []).sort((a, c) => c[0] - a[0]);
           if (!segs.length) {
             items.push({ kind: "line", a: [x, y, top], b: [x, y, bottom], color: e.tint || `rgb(${GREY})`, width: e.thin ? 1.5 : width, faded, element: e.element, tip: e.tip, thin: e.thin });
@@ -1126,7 +1143,7 @@ export class View3D {
             const last = segs[segs.length - 1][0] - 0.25;
             if (last > bottom + 0.01) items.push({ kind: "line", a: [x, y, last], b: [x, y, bottom], color: `rgb(${GREY})`, width, faded, element: e.element });
           }
-          if (i === 0 && !e.nolabel) items.push({ kind: "label", at: [x, y, top], text: e.element, faded, element: e.element });
+          if (i === named && !e.nolabel) items.push({ kind: "label", at: [x, y, top], text: e.element, faded, element: e.element });
         });
       } else if (e.box && WALL_TYPES.includes(e.type) && (e.plan || (painter() && sizes?.[e.element]?.t && e.type === "sheet_pile_wall"))) {
         this._wall(items, e, src, sizes?.[e.element]?.t || 0, faded);
@@ -1216,7 +1233,8 @@ export class View3D {
     if (decks.length) {
       const z = Math.max(...decks.map((e) => (acting ? null : this.tops[e.key || e.element]) ?? e.box.Z[1])) + 0.02;
       for (const p of this.scene.elements)
-        if (p.type === "pile" && p.lines) for (const [x, y] of p.lines) items.push({ kind: "ring", at: [x, y, z], r: (this.scene.site?.sizes?.[p.element]?.round || 1) / 2, element: p.element, tip: `${p.element} at X ${x}, Y ${y}` });
+        if (p.type === "pile" && p.lines) for (const [x, y] of p.lines) items.push({ kind: "ring", at: [x, y, z], r: (this.scene.site?.sizes?.[p.element]?.round || 1) / 2, element: p.element,
+          ...(this._leftOut(p.element, x, y) ? { alpha: OUT_ALPHA, tip: `${p.element} at X ${x}, Y ${y}: left out of the design` } : { tip: `${p.element} at X ${x}, Y ${y}` }) });
     }
     if (this.view === "crack") {
       for (const e of elements) {
@@ -2086,7 +2104,7 @@ export class View3D {
       const [px, py] = this._project(it.at);
       // The pile's own size, lying on the deck; never too small to see.
       const r = Math.max(it.r || 0.5, 3.5 / this.cam.scale);
-      ctx.globalAlpha = 1;
+      ctx.globalAlpha = it.alpha ?? 1;
       ctx.beginPath();
       for (let i = 0; i < 24; i++) {
         const t = (i * Math.PI) / 12;

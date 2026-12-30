@@ -4310,7 +4310,7 @@ async function mountElementViews(res) {
     const view = new View3D(slot, { height: 380, compact: true, onSite: saveSite,
       actions: (q) => api(`${secUrl()}/actions?${new URLSearchParams(q)}`),
       governing: (q) => api(`${secUrl()}/governing?${new URLSearchParams(q)}`) });
-    view.setScene({ elements: geo.elements, bands, tension, crack, strips, selected: name, focus: name, site: null,
+    view.setScene({ elements: geo.elements, bands, tension, crack, strips, outside: res?.outside, selected: name, focus: name, site: null,
       arrows: directionArrows(el, geo.axes.find((a) => a.element === name)) });
     views.push(view);
   }
@@ -4460,7 +4460,7 @@ function alerts(res) {
   const trimmed = res.end_trim ?? null;
   for (const [name, what] of Object.entries(res.outside || {}))
     add("limit", name, what.piles
-      ? `${what.piles.length} pile${what.piles.length > 1 ? "s" : ""} stand outside the deck and beams in the workbook (${what.piles.slice(0, 4).map(([x, y]) => `X ${fmt(x, 2)} Y ${fmt(y, 2)}`).join(", ")}${what.piles.length > 4 ? " …" : ""}): left out of the design, as no designed part stands on them`
+      ? `${what.piles.length} pile${what.piles.length > 1 ? "s stand" : " stands"} outside the deck and beams in the workbook (${what.piles.slice(0, 4).map(([x, y]) => `X ${fmt(x, 2)} Y ${fmt(y, 2)}`).join(", ")}${what.piles.length > 4 ? " …" : ""}): left out of the design, as no designed part stands on them`
       : `${what.rows} results outside the deck and beams in the workbook: left out of the design`);
   if (s && res.run_at && !zone && !trimmed)
     add("limit", s.name, "no working zone set, so results up to the model's boundaries are included: set it on the Sections tab");
@@ -4837,7 +4837,7 @@ async function renderCostingTab(host) {
       if (!geo) return;
       const bands = resultBands(res);
       view = new View3D(document.getElementById("cost-3d-view"), { height: 460, onSite: saveSite, modes: ["cost", "rebar"] });
-      view.setScene({ elements: geo.elements, bands, rebar: rebarBands(res, bands), cost: costValues(last, sec().id), site });
+      view.setScene({ elements: geo.elements, bands, rebar: rebarBands(res, bands), cost: costValues(last, sec().id), outside: res?.outside, site });
     })());
     await mine;
   };
@@ -4882,7 +4882,7 @@ async function renderView3dTab(host) {
   state.pick3d = null;
   const show = () => {
     const el = geo.elements.find((e) => e.element === selected);
-    view.setScene({ elements: geo.elements, bands, tension, crack, rebar, cost, selected, site,
+    view.setScene({ elements: geo.elements, bands, tension, crack, rebar, cost, outside: res?.outside, selected, site,
       arrows: selected ? directionArrows(el, geo.axes.find((a) => a.element === selected)) : [] });
     side.querySelectorAll("[data-pick]").forEach((b) => b.classList.toggle("on", b.dataset.pick === selected));
   };
