@@ -216,3 +216,40 @@ def test_a_corner_berths_furniture_follows_the_front_beams_face():
         if "box" in f:
             plan = f["box"]["plan"]
             assert {round(q[0], 6) for q in plan} == {round(v, 6) for v in f["box"]["X"]}
+
+
+def test_a_corner_berths_sea_and_soil_turn_with_the_quay():
+    """The sea bed, the water and the soil follow the quay face round the corner, meeting on the line
+    that halves it, with the front wall and the rear beam's rail measured from that face."""
+    import math
+
+    from triton import furniture as F
+    from triton import site3d
+
+    p = project()
+    s = p.sections[0]
+    g = geometry()
+    fr = F.berth_frame(p, s, g)
+    furn = F.design(p, s, g, None)
+    turn = [-math.sin(math.radians(30)), math.cos(math.radians(30))]
+    line = [[0.0, -16.8], [0.0, 0.0], [16.8 * turn[0], 16.8 * turn[1]]]
+    out = site3d.scene(p, s, g, fr, furn, line, g)
+    assert len(out["face"]) == 3
+    for b in out["soil"] + out["water"]:
+        first, second = b["runs"]
+        # c1 and c2 of the first piece are c0 and c3 of the next: no gap and no overlap.
+        assert first["corners"][1] == second["corners"][0] and first["corners"][2] == second["corners"][3]
+        assert first["open"] == [True, False] and second["open"] == [False, True]
+    # A straight berth keeps its plain blocks.
+    assert "runs" not in site3d.scene(p, s, g, fr, furn)["soil"][0]
+
+
+def test_distance_from_a_bent_quay_face():
+    from triton.site3d import _Path
+
+    path = _Path([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], [0.0, 1.0])
+    assert path.off(4.0, 3.0) == pytest.approx(3.0)
+    assert path.off(8.0, 6.0) == pytest.approx(2.0)
+    assert path.off(4.0, -2.0) == pytest.approx(-2.0)
+    # A band on the inside of the corner stops before it folds over; on the outside it does not.
+    assert 0 < path.reach(40.0) < 10.0 and path.reach(-40.0) == -40.0

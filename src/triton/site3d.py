@@ -8,12 +8,14 @@ with drawing-only sizes (lift height, leg spacing) that are assumed.
 
 The berth frame (triton/furniture.py ``berth_frame``) gives the quay's axis: positions along the berth
 (s, from the front beam's end) and across it (d, from the quay face, inland +). A point (s, d) is at
-along = start + s and across = face + inland × d. A corner berth is drawn along its first straight.
+along = start + s and across = face + inland × d. A corner berth's soil, water and furniture follow its
+front beam round each corner (``_Path``).
 """
 
 from __future__ import annotations
 
 import math
+from statistics import median
 from typing import Any
 
 from . import existing, furniture
@@ -94,6 +96,45 @@ class _Path:
             return [round(p[0] + q * t[0] + d * n[0], 3), round(p[1] + q * t[1] + d * n[1], 3), round(z, 3)]
 
         return at
+
+    def off(self, x: float, y: float) -> float:
+        """How far a plan point is from the face (inland +), from the straight nearest to it."""
+        best = None
+        for i, (a, t, n) in enumerate(zip(self.v, self.t, self.n, strict=False)):
+            q = (x - a[0]) * t[0] + (y - a[1]) * t[1]
+            d = (x - a[0]) * n[0] + (y - a[1]) * n[1]
+            ln = self.s[i + 1] - self.s[i]
+            # Past the berth's own ends the face runs straight on.
+            past = max(-q if i else 0.0, 0.0) + max(q - ln if i < len(self.t) - 1 else 0.0, 0.0)
+            gap = math.hypot(past, d)
+            if best is None or gap < best[0] - 1e-9:
+                best = (gap, d)
+        return best[1] if best else 0.0
+
+    def reach(self, d: float) -> float:
+        """d, no further than a strip that wide can go on the inside of a corner before it folds."""
+        out = abs(d)
+        for i in range(1, len(self.v) - 1):
+            (tx, ty), (ux, uy) = self.t[i - 1], self.t[i]
+            turn = math.atan2(tx * uy - ty * ux, tx * ux + ty * uy)
+            # The inside of the bend: the side the next straight turns towards.
+            if turn * (tx * self.n[i - 1][1] - ty * self.n[i - 1][0]) * d <= 0:
+                continue
+            run = min(self.s[i] - self.s[i - 1], self.s[i + 1] - self.s[i])
+            out = min(out, 0.95 * run / max(math.tan(abs(turn) / 2), 1e-6))
+        return math.copysign(out, d)
+
+    def strips(self, d0: float, d1: float) -> list[dict[str, Any]]:
+        """The band between d0 and d1 along the face, one piece per straight, meeting on the line that
+        halves each corner. ``open``: which of its two ends is an end of the berth."""
+        d0, d1 = self.reach(d0), self.reach(d1)
+        return [
+            {
+                "corners": [self.at(s, d, 0.0)[:2] for s, d in ((a, d0), (b, d0), (b, d1), (a, d1))],
+                "open": [i == 0, i == len(self.t) - 1],
+            }
+            for i, (a, b) in enumerate(zip(self.s, self.s[1:], strict=False))
+        ]
 
     def lines(self, s0: float, s1: float, d: float, z: float) -> list[list[list[float]]]:
         """A line along the face from s0 to s1 at d, in one piece per straight."""
@@ -182,9 +223,12 @@ def scene(
     frame: dict[str, Any] | None,
     furniture: dict[str, Any] | None,
     line: list[list[float]] | None = None,
+    plan: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """What the 3D view draws round the structure. ``frame``: the berth frame (None when there is no
-    element to lay a berth on); ``furniture``: the Furniture tab's result for the section, or None."""
+    element to lay a berth on); ``furniture``: the Furniture tab's result for the section, or None.
+    ``line`` and ``plan``: a corner berth's front beam line, and its elements as the 3D view draws them
+    (part by part, walls with their plan line)."""
     site = section.site
     notes: list[str] = []
     boxes = [b for g in geometry if (b := _extent(g))]
@@ -282,6 +326,33 @@ def scene(
         # A corner berth: the furniture follows the front beam's face round each corner.
         path = _face_line(line, frame)
         fs0, fs1 = 0.0, path.length
+        # So do the sea, the soil and the wall they meet at.
+        out["face"] = [[round(v, 3) for v in q] for q in path.v]
+        wd = None
+        for g in plan or geometry:
+            el = section.elements.get(g["element"])
+            pts = g.get("lines") or g.get("plan") or []
+            if isinstance(el, CombiWallInput | SheetPileInput | DiaphragmWallInput) and pts:
+                d = median(path.off(x, y) for x, y, *_ in pts)
+                if d < 8.0 and (wd is None or abs(d) < abs(wd)):
+                    wd, wall_name = d, g["element"]
+        if wd is None:
+            wd = wall_d
+        else:
+            notes = [n for n in notes if not n.startswith("No combi, sheet pile")]
+            out["wall"]["element"] = wall_name
+        # The rear beam from the face round the corner: the berth frame has it from the box round it.
+        rear = [path.off(*_mid(g)) for g in plan or [] if g.get("type") == "rear_beam" and g.get("box")]
+        was = (frame.get("rear_beam") or {}).get("centre_m")
+        if rear and was is not None and furniture:
+            furniture = _with_rear(furniture, median(rear) - was)
+        ends = [path.off(x, y) for g in geometry for x, y, *_ in g.get("lines") or []]
+        back = max([*ends, wd]) + LAND
+        out["wall"]["d"] = round(wd, 3)
+        for b in out["soil"]:
+            b["runs"] = path.strips(wd - SEA, wd) if b["part"] == "sea" else path.strips(wd, back)
+        for w in out["water"]:
+            w["runs"] = path.strips(wd - SEA, wd)
     else:
         e = [0.0, 0.0]
         e[0 if across == "X" else 1] = inland
@@ -307,6 +378,39 @@ def scene(
         notes += lay["notes"]
     out["notes"] = notes
     return out
+
+
+def _mid(g: dict[str, Any]) -> tuple[float, float]:
+    """The middle in plan of an element's box, turned back when it is a corner berth's part."""
+    x, y = (sum(g["box"][a]) / 2 for a in "XY")
+    if t := g.get("turn"):
+        a = math.radians(-t["deg"])
+        px, py = t["pivot"]
+        dx, dy = x - px, y - py
+        x, y = px + math.cos(a) * dx - math.sin(a) * dy, py + math.sin(a) * dx + math.cos(a) * dy
+    return x, y
+
+
+def _with_rear(result: dict[str, Any], by: float) -> dict[str, Any]:
+    """The furniture's result with what stands on the rear beam moved ``by`` across the berth."""
+    lay = result.get("layout")
+    if not lay or lay.get("rail_rear_m") is None:
+        return result
+    half = (lay["rail_rear_m"] + (lay.get("rail_front_m") or 0.0)) / 2
+
+    def moved(r: dict[str, Any]) -> dict[str, Any]:
+        d = r.get("across_m")
+        if isinstance(d, list) and sum(d) / 2 > half:
+            return {**r, "across_m": [v + by for v in d]}
+        return {**r, "across_m": d + by} if isinstance(d, int | float) and d > half else r
+
+    lay = {
+        **lay,
+        "rail_rear_m": lay["rail_rear_m"] + by,
+        "rails": [moved(r) for r in lay.get("rails") or []],
+        "items": {k: [moved(r) for r in v] for k, v in lay["items"].items()},
+    }
+    return {**result, "layout": lay}
 
 
 def _corners(at, s0: float, s1: float, d0: float, d1: float) -> list[list[float]]:
