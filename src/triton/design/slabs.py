@@ -1976,11 +1976,12 @@ def design_slab_meshes(
         )
         return _with_openings(d, slab, settings, sheets, axes, sign)
     if len(spacings) < 2:
-        return _with_openings(design_slab(name, slab, settings, *args), slab, settings, sheets, axes, sign)
+        d = with_heavier_mesh(name, slab, settings, args)
+        return _with_openings(d, slab, settings, sheets, axes, sign)
     runs = {}
     for sp in spacings:
         one = settings.model_copy(update={"reinforcement": r.model_copy(update={"slab_spacings": [sp]})})
-        runs[sp] = design_slab(name, slab, one, *args)
+        runs[sp] = with_heavier_mesh(name, slab, one, args)
     options = []
     for sp, d in runs.items():
         kg = (d.get("steel") or {}).get("kg_per_m3")
@@ -1993,14 +1994,17 @@ def design_slab_meshes(
                 "passed": d.get("passed"),
             }
         )
-    # The lighter of those whose bars carry the loads (punching fails or passes with either mesh).
-    # With spare capacity asked for and no mesh enough, the one that fails by the least: its extra links
-    # must not swing the choice to a mesh further from passing.
-    spare = min(slab.target_utilisation, slab.link_utilisation) < 1
+    # The lighter of those whose bars and links carry the loads (punching fails or passes with either
+    # mesh). Where none does, the one that fails by the least.
+
+    def reaches(o: dict) -> float:
+        return max(
+            o["utilisation"] or 0, ((runs[o["spacing_mm"]].get("shear") or {}).get("utilisation")) or 0
+        )
 
     def rank(o: dict) -> tuple:
-        short = (o["utilisation"] or 0) > 1 + 1e-6
-        return (short, o["utilisation"] if short and spare else 0, o["kg_per_m3"] or math.inf)
+        short = reaches(o) > 1 + 1e-6
+        return (short, reaches(o) if short else 0, o["kg_per_m3"] or math.inf)
 
     lighter = min(options, key=rank)["spacing_mm"]
     want = choices.spacing if choices is not None else None
@@ -2018,10 +2022,10 @@ def design_slab_meshes(
     }
 
     def text(o: dict) -> str:
-        short = (o["utilisation"] or 0) > 1 + 1e-6
+        short = reaches(o) > 1 + 1e-6
         kg = "no bars" if o["kg_per_m3"] is None else f"{o['kg_per_m3']:g} kg/m³"
         return f"{kg} at {o['spacing_mm']:g} mm" + (
-            f", where the heaviest bars are not enough ({o['utilisation']:.2f})" if short else ""
+            f", where the heaviest bars or links are not enough ({reaches(o):.2f})" if short else ""
         )
 
     others = "; ".join(text(o) for o in options if o["spacing_mm"] != chosen)
@@ -2030,7 +2034,9 @@ def design_slab_meshes(
         if picked is not None and choices.spacing is not None
         else "the spacing of the bars you set"
         if picked is not None
-        else "the lighter whose bars are enough"
+        else "neither is enough: the one that fails by the least"
+        if min(reaches(o) for o in options) > 1 + 1e-6
+        else "the lighter whose bars and links are enough"
     )
     d["notes"].insert(0, f"Meshes at {chosen:g} mm ({how}; {others}). Everything below is for {chosen:g} mm.")
     if want is not None and picked is None:
@@ -2038,6 +2044,62 @@ def design_slab_meshes(
             1, f"The spacing picked ({want:g} mm) is not in Design settings: the lighter is used."
         )
     return _with_openings(d, slab, settings, sheets, axes, sign)
+
+
+def _short_layers(d: dict) -> list[str]:
+    """Layers of additional bars on a mesh Triton chose where a strip fails its final check."""
+    out = set()
+    for q in (d.get("strip_design") or {}).get("rows") or []:
+        over = max(q["ratio"] or 0, (q["wk_mm"] or 0) / q["wk_limit_mm"])
+        lay = d["layers"][q["layer"]]
+        if over > 1 + 1e-6 and not q["user_set"] and q["strip"] != "all":
+            if lay["basic"]["set_by"] != "user" and lay["mode"] != "mesh_only":
+                out.add(q["layer"])
+    return sorted(out)
+
+
+def with_heavier_mesh(name: str, slab: SlabInput, settings: DesignSettings, args: tuple) -> dict[str, Any]:
+    """``design_slab``; where a strip still fails its final check with the most additional bars its mesh
+    takes, designed again with bigger mesh bars in those layers.
+
+    The mesh is chosen for the least steel before the check with both faces' bars, so a strip can fail
+    there while a heavier mesh would pass. The least of the bigger bars that passes is kept, unless it
+    puts the slab over 4% steel (9.2.1.1(3)): that needs couplers, so it is only told, as for the piles."""
+    d = design_slab(name, slab, settings, *args)
+    failing = _short_layers(d)
+    if not failing:
+        return d
+    sizes = sorted({o[1] for o in bar_options(settings) if o[3] == 1})
+    now = {k: d["layers"][k]["basic"]["phi"] for k in failing}
+    steps = max(sum(v > phi for v in sizes) for phi in now.values())
+
+    def run(up: int) -> dict[str, Any]:
+        meshes = {k: ([v for v in sizes if v >= phi][: up + 1])[-1] for k, phi in now.items()}
+        return design_slab(name, slab, settings, *args, base_mesh=meshes)
+
+    def reaches(q: dict) -> float:
+        return max(q["utilisation"] or 0, q["shear"]["utilisation"] or 0)
+
+    if not steps or reaches(best := run(steps)) > 1 + 1e-6:
+        return d
+    for up in range(1, steps):
+        if reaches(q := run(up)) <= 1 + 1e-6:
+            best = q
+            break
+    bars = " and ".join(f"{best['layers'][k]['basic']['label']} ({LAYER_TEXT[k]})" for k in failing)
+    most = best["steel"]["max_ratio_pct"]
+    if most > 4 + 1e-6:
+        d["notes"].append(
+            f"With a heavier mesh, {bars}, the deck would reach {reaches(best):.2f}, but with {most:.1f}% "
+            "steel in places. Over 4% needs couplers (EN 1992-1-1 9.2.1.1(3)), so it is not used: set that "
+            "mesh yourself to accept it, or make the slab thicker there."
+        )
+        return d
+    best["notes"].append(
+        f"Heavier mesh than the least steel one: {bars}. With the lighter mesh a strip failed the final "
+        "check with both faces' bars, whatever its additional bars."
+    )
+    return best
 
 
 def _with_openings(d: dict, slab: SlabInput, settings: DesignSettings, sheets, axes, sign) -> dict:
@@ -2157,10 +2219,13 @@ def design_slab(
     passes: int = 0,
     drawn: DrawnSlab | None = None,
     ends: bool = False,
+    base_mesh: dict[str, int] | None = None,
 ) -> dict[str, Any]:
-    """``added``: additional bars of the strips whose final check, with both faces' bars, failed the
-    pass before ({strip key: bars}); ``passes`` counts those passes. ``drawn``: every bar and link is
-    the drawing's (``drawn_slabs.Deck``) and none is chosen; ``ends``: its bars count only where anchored."""
+    """``base_mesh``: {layer: bar Ø (mm)} of the meshes to start from instead of the least steel one
+    (``with_heavier_mesh``). ``added``: additional bars of the strips whose final check, with both
+    faces' bars, failed the pass before ({strip key: bars}); ``passes`` counts those passes.
+    ``drawn``: every bar and link is the drawing's (``drawn_slabs.Deck``) and none is
+    chosen; ``ends``: its bars count only where anchored."""
     asked = (name, slab, settings, sheets, geometry, elements, axes, pile_sheets, choices, sign)
     added = added or {}
     slab = with_project_grades(slab, settings.materials, settings.durability)
@@ -2648,6 +2713,7 @@ def design_slab(
         cell["uidx"] = first(strength_ok)
         req_eff = cell["req"].to_numpy()
         forced = options.index(meshes[layer]) if layer in meshes else None
+        heavier_mesh = None if forced is not None else (base_mesh or {}).get(layer)
         user_mesh = choices.bars.get(f"{layer}|mesh")
         if user_mesh is not None:
             if user_mesh in mesh_labels:
@@ -2718,6 +2784,8 @@ def design_slab(
                 ]
                 or [int(np.argmax(mesh_rest))]
             )
+            if heavier_mesh is not None and forced is None:
+                cands = [k for k in cands if options[k][1] == heavier_mesh] or cands
             tried = []
             for k in cands:
                 combos, dphi, labels, specs = additional_options(
@@ -3228,7 +3296,7 @@ def design_slab(
     if more and passes < OTHER_FACE_PASSES:
         # Designed again with those bars, so shear, punching, laps and the steel count them too. Bars
         # added to one face change the other face's check, hence more than one pass.
-        return design_slab(*asked, added={**added, **more}, passes=passes + 1)
+        return design_slab(*asked, added={**added, **more}, passes=passes + 1, base_mesh=base_mesh)
     if added:
         notes.append(
             f"More bars at {len(added)} strip and station face{'s' if len(added) > 1 else ''}: the bars "
@@ -3728,6 +3796,7 @@ def design_slab(
         "concrete_share": round(net, 4),
         "area_m2": round(area_m2, 1),
         "total_t": round(kg / 1000, 2),
+        "max_ratio_pct": round(100 * float(rho_cell.max()), 2) if len(rho_cell) else 0.0,
     }
     if punch_kg:
         steel["punching_bars_kg"] = round(punch_kg)
