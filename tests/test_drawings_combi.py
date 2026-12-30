@@ -325,3 +325,89 @@ def test_without_the_office_sheet_the_toe_comes_from_the_tube_profile_and_says_s
     v = elevation(from_cages(cages(p), DrawingSettings()))
     assert "Note: Tube toe -34.00 from the tube's results in 0.5 m bands" in v["caption"]
     assert not any("SHEET PILES" in x for x in texts(v))
+
+
+def _hosted(p: dict, host: str, kind: str, top: float, soffit: float, short: float = 0.0) -> dict:
+    """The infill's connection: its top bars into ``host`` (top and soffit levels), ``short`` m short of
+    their anchorage."""
+    for q in p["positions"]:
+        c = q["connection"]
+        rows = [{**r, "short_m": short} for r in c["rows"]]
+        q["connection"] = {**c, "host": host, "host_kind": kind, "host_top_m": top, "host_soffit_m": soffit}
+        q["connection"]["rows"] = rows
+    p["connections"][0] |= {"host": host, "rows": p["positions"][0]["connection"]["rows"]}
+    return p
+
+
+def concrete_flats(v: dict, y: float) -> list[dict]:
+    return [
+        i
+        for i in v["items"]
+        if i["type"] == "line" and i["layer"] == "concrete" and i["a"][1] == y and i["b"][1] == y
+    ]
+
+
+def test_the_host_is_drawn_from_its_soffit_and_a_tube_short_of_it_is_flagged():
+    """A king pile top level set under the soffit of the deck over it: the deck from its soffit (+2.80), the
+    tube's top (+1.54) marked apart and closed, and the gap flagged on the drawing and in the caption."""
+    p = _hosted(infill(top_level_set=True), "Deck", "slab", 3.5, 2.8)
+    p["head_level_m"] = 1.54
+    v = elevation(from_cages(cages(p), DrawingSettings()))
+    for x in (-R, -RI, RI, R):
+        assert max(max(i["a"][1], i["b"][1]) for i in verticals(v, "concrete", x)) == pytest.approx(1540)
+    assert any(i["a"][0] == -R and i["b"][0] == R for i in concrete_flats(v, 1540.0))  # the tube closed
+    assert any(i["a"][0] == -1600 and i["b"][0] == 1600 for i in concrete_flats(v, 2800.0))  # the soffit
+    assert concrete_flats(v, 3500.0)
+    words = texts(v)
+    assert {"+2.80 CD", "DECK SOFFIT", "+1.54 CD", "TOP OF TUBE", "TOP OF DECK"} <= set(words)
+    assert "CHECK: TOP OF TUBE 1260 BELOW SOFFIT" in words
+    caption = " ".join(v["caption"])
+    assert "CHECK: the top of the tube +1.54 is 1260 below the Deck soffit +2.80" in caption
+    assert "stop at its soffit" not in caption
+    # 40 mm into the front beam (soffit +1.50): one mark with both levels, no check.
+    p = _hosted(infill(top_level_set=True), "Front Beam", "beam", 3.5, 1.5)
+    p["head_level_m"] = 1.54
+    v = elevation(from_cages(cages(p), DrawingSettings()))
+    words = texts(v)
+    assert {"+1.54 CD", "TOP OF TUBE", "FRONT BEAM SOFFIT +1.50"} <= set(words)
+    assert not [w for w in words if w.startswith("CHECK")]
+    assert concrete_flats(v, 1500.0) and not concrete_flats(v, 1540.0)
+    assert "the spiral and the tube stop at the top of the tube +1.54, 40 into it" in " ".join(v["caption"])
+
+
+def test_with_no_king_pile_top_level_the_infill_stops_at_the_soffit_and_says_so():
+    """The infill designed up to the beam's top (+2.70, no king pile top level set) is drawn, with its
+    spiral, only up to the front beam soffit (+1.90), where its tube stops: both views say so."""
+    d = from_cages(cages(infill()), DrawingSettings())
+    v = next(x for x in d["views"] if x["name"] == "Combi Wall infill - elevation")
+    outline = verticals(v, "concrete", -795.0) + verticals(v, "concrete", 795.0)
+    assert max(max(i["a"][1], i["b"][1]) for i in outline) == pytest.approx(1900)
+    spiral = [i for i in v["items"] if i["type"] == "line" and i["layer"] == "spiral"]
+    assert spiral and max(max(i["a"][1], i["b"][1]) for i in spiral) <= 1900
+    words = texts(v)
+    assert {"+1.90 CD", "TOP OF TUBE", "FRONT BEAM SOFFIT"} <= set(words) and "+2.70 CD" not in words
+    assert "CHECK: KING PILE TOP LEVEL NOT SET" in words
+    check = "CHECK: no king pile top level is set, so the infill was designed up to +2.70, 800 above the"
+    assert check in " ".join(v["caption"])
+    king = elevation(d)
+    assert "CHECK: KING PILE TOP LEVEL NOT SET" in texts(king) and check in " ".join(king["caption"])
+    # Set: drawn up to it, nothing to check.
+    v = next(
+        x
+        for x in from_cages(cages(infill(top_level_set=True)), DrawingSettings())["views"]
+        if x["name"] == "Combi Wall infill - elevation"
+    )
+    outline = verticals(v, "concrete", -795.0)
+    assert max(max(i["a"][1], i["b"][1]) for i in outline) == pytest.approx(2700)
+    assert not [w for w in texts(v) if w.startswith("CHECK")]
+
+
+def test_infill_bars_short_of_their_anchorage_are_flagged_on_both_views():
+    p = _hosted(infill(top_level_set=True), "Front Beam", "beam", 3.5, 1.9, short=0.979)
+    p["head_level_m"] = 1.9
+    d = from_cages(cages(p), DrawingSettings())
+    line = "34ø32 979 short; hooks, couplers or a deeper beam to be checked"
+    king = elevation(d)
+    assert "CHECK: INFILL BARS SHORT OF ANCHORAGE" in texts(king) and line in " ".join(king["caption"])
+    v = next(x for x in d["views"] if x["name"] == "Combi Wall infill - elevation")
+    assert "L= 14620 (979 SHORT OF ANCHORAGE)" in texts(v) and line in " ".join(v["caption"])

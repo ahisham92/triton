@@ -301,8 +301,17 @@ def _beam_axes(d: dict) -> tuple[str, str]:
     return along, ("X" if along == "Y" else "Y")
 
 
+def _part_xy(d: dict, x: float, y: float) -> tuple[float, float]:
+    """A plan point (m) in the element's own axes: a corner berth's part gives its box, ends, centre, zones
+    and bars turned (``frame``), as the drawings turn the piles into them."""
+    from .drawings import turn  # (drawings does not import this module)
+
+    return turn(d.get("frame"), x, y)
+
+
 def _in_host(host: Host, x: float, y: float) -> bool:
     d = host.data
+    x, y = _part_xy(d, x, y)
     if host.kind == "beam":
         along, _ = _beam_axes(d)
         s, t = (y, x) if along == "Y" else (x, y)
@@ -638,6 +647,7 @@ def heads(
                     f"{host.element} ({host.top:.2f} m), so its bars are not checked there."
                 )
                 continue
+            x, y = _part_xy(host.data, x, y)  # with the bars round it, in the element's own axes
             h = Head(
                 p["element"],
                 p["part"],
@@ -676,9 +686,19 @@ def heads(
 
 
 def host_at(hosts: list[Host], x: float, y: float) -> Host | None:
-    """The element over a pile head: a beam it lies in, else the slab (the model's plates)."""
-    host = next((h for h in hosts if h.kind == "beam" and _in_host(h, x, y)), None)
-    return host or next((h for h in hosts if h.kind == "slab" and _in_host(h, x, y)), None)
+    """The element over a pile head (plan x, y): a beam it lies in, else the slab (the model's plates). On
+    a corner berth each part's boxes run on past the corner: a part's element only on its side of it (the
+    line halving the turn, where the layout plan cuts the parts)."""
+    from .drawings import _part_order, _side, corner_planes
+
+    planes = corner_planes({_part_order(h.data): h.data["frame"] for h in hosts if h.data.get("frame")})
+
+    def over(h: Host) -> bool:
+        mine = planes.get(_part_order(h.data), []) if h.data.get("frame") else []
+        return all(_side((x * 1e3, y * 1e3), pl) >= -1.0 for pl in mine) and _in_host(h, x, y)
+
+    host = next((h for h in hosts if h.kind == "beam" and over(h)), None)
+    return host or next((h for h in hosts if h.kind == "slab" and over(h)), None)
 
 
 def bar_ends(rule: ClashSettings, host: Host, top_zone: float, rows: list[dict]) -> list[dict]:
@@ -723,7 +743,7 @@ def pile_connections(rule: ClashSettings, drawing: dict, results: dict) -> dict[
                 conns.append(None)
                 continue
             if host.kind == "slab":
-                zone = _slab_top_zone(host.data, pos["x"], pos["y"])
+                zone = _slab_top_zone(host.data, *_part_xy(host.data, pos["x"], pos["y"]))
             else:
                 zone = _beam_top_zone(host.data)
             ends = bar_ends(rule, host, zone, rows)

@@ -374,3 +374,51 @@ def test_sections_stay_round_and_centred():
     assert circles and circles[0]["c"] == [0, 0] and circles[0]["r"] == p["diameter_mm"] / 2
     bars = [i for i in fam["fallback"] if i["type"] == "bar"]
     assert all(math.hypot(*b["c"]) < p["diameter_mm"] / 2 for b in bars)
+
+
+def test_the_caption_counts_every_pile_and_says_where_each_group_goes():
+    """Two groups of connected piles and one with no deck or beam over it: each line says how many of the
+    piles it covers, the second group's top bars with their L legs, and the pile with none is listed."""
+    d = data()
+    p = d["piles"][0]
+    p["positions"] = [{"x": 0.0, "y": float(y)} for y in range(4)]
+    p["count"] = 4
+    connect(p, 2.35)
+    deck = p["connections"][0]
+    legs = [{**r, "leg_m": 0.216} for r in deck["rows"]]
+    p["connections"] = [
+        {**deck, "count": 2, "positions": [0, 1]},
+        {**deck, "host": "Deck · Part 2", "shape": "L", "count": 1, "positions": [2], "rows": legs},
+    ]
+    p["positions"][2]["connection"] = {**p["positions"][2]["connection"], "host": "Deck · Part 2"}
+    del p["positions"][3]["connection"]
+    caption = " ".join(views(d)[0]["caption"])
+    assert "Top bars into the Deck: straight (2 of the 4 piles)" in caption
+    assert "1 of the 4 piles into the Deck · Part 2 (L bars): top bars 22ø32 L=" in caption
+    assert "leg 216" in caption and "1 piles" not in caption
+    assert "1 of the 4 piles: no deck or beam found over the head in the model" in caption
+    # All of them into one host: no count to add.
+    d = data()
+    d["piles"][0]["count"] = len(d["piles"][0]["positions"])
+    connect(d["piles"][0], 2.35)
+    caption = " ".join(views(d)[0]["caption"])
+    assert "Top bars into the Deck: straight" in caption and " of the " not in caption
+
+
+def test_top_bars_short_of_their_anchorage_are_flagged():
+    """Straight bars into a beam stop under its top bars: what they lack of the design's anchorage
+    (``short_m``) is written on their run and in the caption, per bar size."""
+    d = data()
+    p = d["piles"][0]
+    connect(p, 1.7, 3.7, "Rear Beam", "beam")
+    rows = p["connections"][0]["rows"]
+    rows[0]["short_m"] = rows[1]["short_m"] = 0.979
+    for q in p["positions"]:
+        q["connection"]["rows"] = rows
+    elev = views(d)[0]
+    words = [t["text"] for t in texts(elev)]
+    assert any(w.startswith("L= ") and w.endswith("(979 SHORT OF ANCHORAGE)") for w in words)
+    caption = " ".join(elev["caption"])
+    assert "CHECK: the top bars stop under the Rear Beam's top bars, short of the anchorage" in caption
+    assert "44ø32 979 short; hooks, couplers or a deeper beam to be checked" in caption
+    assert not crossing(elev)

@@ -328,12 +328,16 @@ def _connections(out: dict[str, Any], results: dict[str, Any], stored: dict[tupl
     """Each pile position's connection (``positions[i].connection``) and the positions grouped by it
     (``connections``): the slab or beam over the head, L or straight, and per row of the top run the
     real bar top, L leg and bar length ("L="). Kept with the design; worked out here (with the section's
-    Clashes settings, ``rule``) for a design made before it was."""
+    Clashes settings, ``rule``) for a design made before it was, or where the kept ones name another
+    element or other levels over a head than the settings and the model give now (kept before a change)."""
     from ..clashes import connection_groups, pile_connections  # imports this module
 
-    if not all(stored.get((p["element"], p["part"])) for p in out["piles"]):
-        found = pile_connections(rule, out, results)
-        stored = {k: stored.get(k) or v for k, v in found.items()}
+    found = pile_connections(rule, out, results)
+
+    def over(conns: list | None) -> list:
+        return [c and (c.get("host"), c.get("host_top_m"), c.get("host_soffit_m")) for c in conns or []]
+
+    stored = {k: stored[k] if stored.get(k) and over(stored[k]) == over(v) else v for k, v in found.items()}
     for p in out["piles"]:
         conns = stored.get((p["element"], p["part"])) or []
         for pos, c in zip(p["positions"], conns, strict=False):
