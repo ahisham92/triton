@@ -247,7 +247,7 @@ class Drawer:
                 self.circle(view, key, it["c"], it["r"])
             elif t == "bar":
                 self.bar(view, key, it["c"], it["d"])
-            elif t == "text":
+            elif t == "text" and it["text"].strip():  # Revit makes no empty text note
                 TextNote.Create(doc, view.Id, xyz(it["at"]), it["text"], self.text_type)
 
 

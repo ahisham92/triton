@@ -2257,7 +2257,11 @@ class DrawingSettings(_Model):
     )
     revit_view_prefix: str = Field("Triton", title="Revit drafting view names start with")
     revit_view_scale: int = Field(
-        50, title="Revit drafting view scale", ge=1, description="1:this, for the one drafting view of a run."
+        50,
+        title="Revit drafting view scale",
+        ge=1,
+        description="1:this for a drawing with no scale of its own (Revit draws each drawing in a view at its"
+        " own scale) and for the line patterns of the DXF's model layout.",
     )
     # Sheets (the PDF and the DXF's sheet layout): only drawn, never part of a design.
     sheet_size: Literal["A1", "A0"] = Field(
