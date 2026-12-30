@@ -685,16 +685,24 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
 # --- beams -------------------------------------------------------------------------------------------
 
 
-def _beam_views(b: dict[str, Any], st: DrawingSettings) -> list[View]:
+def _beam_views(
+    b: dict[str, Any], st: DrawingSettings, piles: list[dict[str, Any]] | None = None
+) -> list[View]:
+    """The beam's cross-section A-A as the office draws it (SC-502): the concrete, the links (the office's
+    Rebar_51 closed links), every bar cut, a leader to each group of bars and to the links, the cover,
+    the overall sizes and the levels of the top and the soffit."""
     W, H, cover = b["width_mm"], b["depth_mm"], b["cover_mm"] or 0
+    el = b["element"]
     v = View(
-        f"{b['element']} - section",
-        f"{b['element']}: section",
-        20,
-        b["element"],
+        f"{el} - section",
+        f"{el}: section A-A",
+        25,
+        el,
         (0.0, H / 2),
         "the top of the beam on its centre line",
     )
+    v.group = "beams"
+    v.stack = bool(_beam_parts(b))  # under the elevation that marks it
     v.rect("concrete", (-W / 2, -H / 2), (W / 2, H / 2))
     links = b.get("links") or {}
     phi = links.get("diameter_mm")
@@ -720,44 +728,42 @@ def _beam_views(b: dict[str, Any], st: DrawingSettings) -> list[View]:
     for bar in b["bars"]:
         v.bar(bar["diameter_mm"], (bar["y_mm"], bar["z_mm"]))
     sc = v.scale
+    # The labels in a column right of the beam, top to bottom, each with its leader to a bar of its group
+    # (the right-most bar of the face; the right leg of the outer link).
+    groups = _beam_groups(b)
+    x_lab = W / 2 + 9 * sc
+    if "top" in groups:
+        g = groups["top"]
+        tip = max(g["bars"], key=lambda x: (x["y_mm"], x["z_mm"]))
+        v.leader((tip["y_mm"], tip["z_mm"]), (x_lab, H / 2 + 4 * sc), g["label"])
     if phi:
         e = cover + phi / 2
-        words = f"ø{_mm(phi)} @ {_mm(links.get('spacing_mm') or 0)} ({legs} LEGS)"
-        v.leader(
-            (-W / 2 + e, -H / 2 + H * 0.3),
-            (-W / 2 - 8 * sc - 0.8 * TEXT_MM * 0.8 * sc * len(words), -H / 2 + H * 0.3 - 4 * sc),
-            words,
-            0.8,
-        )
-    # Each group of bars named by a leader, as the office labels them: "19ø25".
-    groups: dict[str, list[dict[str, Any]]] = {"top": [], "bottom": [], "sides": []}
-    if b["bars"]:
-        zt, zb = max(x["z_mm"] for x in b["bars"]), min(x["z_mm"] for x in b["bars"])
-        for bar in b["bars"]:
-            z = bar["z_mm"]
-            groups["top" if z > zt - 100 else "bottom" if z < zb + 100 else "sides"].append(bar)
-    for g, bars in groups.items():
-        if not bars:
-            continue
-        by: dict[float, int] = {}
-        for bar in bars:
-            by[bar["diameter_mm"]] = by.get(bar["diameter_mm"], 0) + 1
-        words = "+".join(f"{n}ø{_mm(d)}" for d, n in sorted(by.items(), reverse=True))
-        if g == "sides":
-            words += " (SIDES)"
-        tip = max(bars, key=lambda x: (x["y_mm"], x["z_mm"] * (1 if g == "top" else -1)))
-        dy = {"top": 5, "bottom": -6, "sides": 2}[g] * sc
-        v.leader((tip["y_mm"], tip["z_mm"]), (W / 2 + 6 * sc, tip["z_mm"] + dy), words, 0.8)
-    v.dim((-W / 2, -H / 2), (W / 2, -H / 2), -6 * v.scale)
-    v.dim((-W / 2, H / 2), (-W / 2, -H / 2), -6 * v.scale)
-    v.caption.append(f"{_mm(W)} x {_mm(H)}, {b.get('label') or ''}")
+        v.leader((W / 2 - e, H / 4), (x_lab, H / 4 + 1.5 * sc), _links_words(links))
+    if "sides" in groups:
+        right = [x for x in groups["sides"]["bars"] if x["y_mm"] > 0] or groups["sides"]["bars"]
+        tip = min(right, key=lambda x: (abs(x["z_mm"] + H / 8), -x["y_mm"]))
+        v.leader((tip["y_mm"], tip["z_mm"]), (x_lab, tip["z_mm"] + 1.5 * sc), groups["sides"]["label"])
+    if "bottom" in groups:
+        g = groups["bottom"]
+        tip = max(g["bars"], key=lambda x: (x["y_mm"], -x["z_mm"]))
+        v.leader((tip["y_mm"], tip["z_mm"]), (x_lab, -H / 2 - 6 * sc), g["label"])
+    if cover:
+        v.leader((-W / 2 + cover, H / 2 - cover), (-W / 2 + 4 * sc, H / 2 + 4 * sc), f"COVER {_mm(cover)}")
+    v.dim((-W / 2, -H / 2), (W / 2, -H / 2), -6 * sc)
+    v.dim((-W / 2, H / 2), (-W / 2, -H / 2), -6 * sc)
+    top = _beam_top(b, piles or [])
+    if top is not None:
+        x = -W / 2 - 9 * sc  # left of the depth's dimension line
+        _level_tag(v, (x, H / 2), f"{top:+.2f}", "TOP OF BEAM", -1)
+        _level_tag(v, (x, -H / 2), f"{top - H / 1000:+.2f}", "SOFFIT", -1)
+    v.caption.append(f"{_mm(W)} x {_mm(H)}, cover {_mm(cover)}")
     if phi:
         v.caption.append(
-            f"Links Ø{_mm(phi)}, {links.get('legs')} legs @ {_mm(links.get('spacing_mm') or 0)}"
-            f" (outer link {_mm(W - 2 * cover)} x {_mm(H - 2 * cover)} outside)"
+            f"Links ø{_mm(phi)} @{_mm(links.get('spacing_mm') or 0)}, {legs} legs: outer link "
+            f"{_mm(W - 2 * cover)} x {_mm(H - 2 * cover)} outside, closed links inside it"
         )
     tr = [
-        f"{face} Ø{t['diameter_mm']} @ {_mm(t['spacing_mm'] or 0)}"
+        f"{face} ø{t['diameter_mm']} @{_mm(t['spacing_mm'] or 0)}"
         + (f" in {t['layers']} layers" if t.get("layers", 1) > 1 else "")
         for face, t in (b.get("transverse") or {}).items()
         if t.get("diameter_mm")
@@ -766,7 +772,8 @@ def _beam_views(b: dict[str, Any], st: DrawingSettings) -> list[View]:
         v.caption.append("Transverse bars: " + ", ".join(tr))
     along = b.get("along") or ""
     v.caption.append(
-        f"Along {along} from {_f(b.get('start_m'))} to {_f(b.get('end_m'))} m, top at {_f(b.get('level_m'))}"
+        f"In {along} direction from {along} = {_f(b.get('start_m'))} to {_f(b.get('end_m'))} m"
+        + (f", top of beam {top:+.2f}" if top is not None else "")
     )
     for j in b.get("construction_joints") or []:
         h = j.get("height_above_soffit_mm")
@@ -774,7 +781,10 @@ def _beam_views(b: dict[str, Any], st: DrawingSettings) -> list[View]:
             v.line("zones", (-W / 2 - 4 * v.scale, -H / 2 + h), (W / 2 + 4 * v.scale, -H / 2 + h))
         for words in [x["label"] for x in j["additional"]] or ["no additional bars"]:
             v.caption.append(f"Construction joint, {j['where']}: {words}")
-    return [v] + [_room_view(b, rm) for rm in b.get("rooms") or []]
+    rooms = [_room_view(b, rm) for rm in b.get("rooms") or []]
+    for r in rooms:
+        r.group = "beams"
+    return [v] + rooms
 
 
 def _room_view(b: dict[str, Any], rm: dict[str, Any]) -> View:
@@ -843,6 +853,741 @@ def _room_view(b: dict[str, Any], rm: dict[str, Any]) -> View:
             f"each end; {rm['diagonals']}",
         )
     return v
+
+
+# --- pile layout plan and beam elevations ------------------------------------------------------------
+
+STOCK_MM = 12_000.0  # the longest stock bar: a longer run is lapped
+ELEVATION_PART_MM = 30_000.0  # a beam longer than this is drawn in parts (1:50 on a sheet)
+LINK_STRETCH_MM = 2_000.0  # the links drawn at each end of a beam elevation (they run throughout)
+LAYOUT_SMALL_MM = 25_000.0  # a plan within this each way is drawn at 1:100, else 1:200
+CHAR_W = 0.8  # text width per character, x its height, as box() counts it (the real fonts are narrower)
+
+
+def _chain(v: View, layer: str, a: tuple[float, float], b: tuple[float, float]) -> None:
+    """A chain line (long dash, gap, dot, gap: 8, 1, 0.6, 1 mm on paper) from a to b, as the office draws
+    grid lines and match lines."""
+    length = math.dist(a, b)
+    if length < 1.0:
+        return
+    ux, uy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
+    t = 0.0
+    while t < length:
+        for size, solid in ((8.0, True), (1.0, False), (0.6, True), (1.0, False)):
+            e = min(t + size * v.scale, length)
+            if solid and e - t > 1.0:
+                v.line(layer, (a[0] + ux * t, a[1] + uy * t), (a[0] + ux * e, a[1] + uy * e))
+            t = e
+            if t >= length:
+                break
+
+
+def _dashed(v: View, layer: str, a: tuple[float, float], b: tuple[float, float]) -> None:
+    """A hidden line (dashes of 2 mm, gaps of 1 mm on paper), for what is inside the concrete."""
+    length = math.dist(a, b)
+    if length < 1.0:
+        return
+    ux, uy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
+    t, dash, gap = 0.0, 2.0 * v.scale, 1.0 * v.scale
+    while t < length:
+        e = min(t + dash, length)
+        v.line(layer, (a[0] + ux * t, a[1] + uy * t), (a[0] + ux * e, a[1] + uy * e))
+        t = e + gap
+
+
+def _ctext(v: View, c: tuple[float, float], words: str, size: float = 1.0, rot: float = 0.0) -> None:
+    """Text centred on ``c`` (by an estimate of its length); ``rot`` 90: reading upward."""
+    h = TEXT_MM * size * v.scale
+    w = 0.65 * h * len(words)
+    if rot:
+        v.text((c[0] + h / 2, c[1] - w / 2), words, size, rot)
+    else:
+        v.text((c[0] - w / 2, c[1] - h / 2), words, size)
+
+
+def _tw(v: View, words: str, size: float = 1.0) -> float:
+    """How long a text is on the view (mm), as box() counts it."""
+    return CHAR_W * TEXT_MM * size * v.scale * len(words)
+
+
+def _bubble(v: View, c: tuple[float, float], label: str) -> None:
+    """A grid bubble: a circle on the grid layer with the grid's letter or number in it."""
+    v.circle("grid", c, 3.5 * v.scale)
+    _ctext(v, c, label, 1.1)
+
+
+def _arrow(v: View, a: tuple[float, float], b: tuple[float, float], layer: str = "dims") -> None:
+    """A line from a to b with an arrowhead at b (2.5 mm long on paper)."""
+    length = math.dist(a, b)
+    if length < 1.0:
+        return
+    ux, uy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
+    h, w = 2.5 * v.scale, 0.9 * v.scale
+    v.line(layer, a, b)
+    base = (b[0] - ux * h, b[1] - uy * h)
+    for s in (1, -1):
+        v.line(layer, b, (base[0] - uy * w * s, base[1] + ux * w * s))
+    v.line(layer, (base[0] - uy * w, base[1] + ux * w), (base[0] + uy * w, base[1] - ux * w))
+
+
+def _level_tag(v: View, at: tuple[float, float], level: str, words: str = "", side: int = 1) -> None:
+    """A level mark as the office draws it: an open triangle on the level line at ``at``, a short line and
+    the level ("+3.50") over it, ``words`` ("TOP OF BEAM") under it; to the right of the triangle (side 1)
+    or to its left (-1)."""
+    s = v.scale
+    x, y = at
+    v.line("zones", (x - 1.2 * s, y + 2.0 * s), (x + 1.2 * s, y + 2.0 * s))
+    v.line("zones", (x - 1.2 * s, y + 2.0 * s), (x, y))
+    v.line("zones", (x + 1.2 * s, y + 2.0 * s), (x, y))
+    w = max(_tw(v, level, 0.9), _tw(v, words, 0.7) if words else 0.0)
+    if side > 0:
+        v.line("zones", (x - 1.5 * s, y), (x + 2.5 * s + w, y))
+        tx = x + 2.0 * s
+    else:
+        v.line("zones", (x - 2.5 * s - w, y), (x + 1.5 * s, y))
+        tx = x - 2.0 * s - w
+    v.text((tx, y + 0.6 * s), level, 0.9)
+    if words:
+        v.text((tx, y - 2.6 * s), words, 0.7)
+
+
+def _table(
+    v: View, at: tuple[float, float], title: str, head: list[str], rows: list[list[str]], size: float = 0.9
+) -> tuple[float, float]:
+    """A table drawn with lines and text, its top left at ``at``: the title over it, a heading row and
+    the rows. Returns its width and height (mm on the view)."""
+    s = v.scale
+    h = TEXT_MM * size * s
+    row_h = h + 2.6 * s
+    pad = 1.5 * s
+    widths = [max(1.15 * _tw(v, str(r[i]), size) for r in [head, *rows]) + 2 * pad for i in range(len(head))]
+    x0, y0 = at
+    v.text((x0, y0 + 1.5 * s), title, 1.1)
+    total = sum(widths)
+    n = len(rows) + 1
+    for k in range(n + 1):
+        y = y0 - k * row_h
+        v.line("zones", (x0, y), (x0 + total, y))
+    v.line("zones", (x0, y0 - row_h + 0.4 * s), (x0 + total, y0 - row_h + 0.4 * s))  # under the heading
+    x = x0
+    for w in [*widths, 0.0]:
+        v.line("zones", (x, y0), (x, y0 - n * row_h))
+        x += w
+    for k, r in enumerate([head, *rows]):
+        x = x0
+        for w, cell in zip(widths, r, strict=True):
+            v.text((x + pad, y0 - (k + 1) * row_h + (row_h - h) / 2), str(cell), size)
+            x += w
+    return total, n * row_h + 4 * s
+
+
+def _pile_prefixes(piles: list[dict[str, Any]]) -> dict[tuple[str, str], str]:
+    """The mark of each pile type on the layout plan: P<n> for piles (n from the element's name when the
+    names number them, else in turn) and KP for the king piles of a combi wall (KP1, KP2 ... for more
+    than one wall)."""
+    bearing = [p for p in piles if p.get("part") != "infill"]
+    kings = [p for p in piles if p.get("part") == "infill"]
+    nums = [re.findall(r"\d+", p["element"]) for p in bearing]
+    own = [n[-1].lstrip("0") or "0" for n in nums if n]
+    use_own = len(own) == len(bearing) and len(set(own)) == len(own)
+    out = {}
+    for i, p in enumerate(bearing):
+        out[(p["element"], p.get("part", "pile"))] = f"P{own[i] if use_own else i + 1}"
+    for i, p in enumerate(kings):
+        out[(p["element"], "infill")] = "KP" if len(kings) == 1 else f"KP{i + 1}"
+    return out
+
+
+def _pile_marks(piles: list[dict[str, Any]]) -> dict[tuple[str, str, int], str]:
+    """Each pile's mark ("P1-01", "KP-03"), numbered along the berth (Y, then seaward first), by its
+    element, part and place in its ``positions``."""
+    pre = _pile_prefixes(piles)
+    out = {}
+    for p in piles:
+        pos = p.get("positions") or []
+        key = (p["element"], p.get("part", "pile"))
+        order = sorted(range(len(pos)), key=lambda i: (round(pos[i]["y"], 3), -pos[i]["x"]))
+        digits = max(2, len(str(len(pos))))
+        for k, i in enumerate(order):
+            out[(*key, i)] = f"{pre[key]}-{k + 1:0{digits}d}"
+    return out
+
+
+def _clusters(values: list[float], tol: float) -> list[float]:
+    """The values (mm) grouped where they are within ``tol`` of the one before: each group's mean."""
+    out: list[list[float]] = []
+    for x in sorted(values):
+        if out and x - out[-1][-1] <= tol:
+            out[-1].append(x)
+        else:
+            out.append([x])
+    return [sum(g) / len(g) for g in out]
+
+
+def _host_top(element: str, piles: list[dict[str, Any]]) -> float | None:
+    """The top level (m) of a slab or beam as the piles' connections found it in the model."""
+    for p in piles:
+        for q in p.get("positions") or []:
+            c = q.get("connection") or {}
+            if c.get("host") == element and c.get("host_top_m") is not None:
+                return float(c["host_top_m"])
+    return None
+
+
+def _beam_top(b: dict[str, Any], piles: list[dict[str, Any]]) -> float | None:
+    """The beam's top level (m): from a pile's connection to it, else its plate level plus half its depth
+    (the plate at mid-depth)."""
+    top = _host_top(b["element"], piles)
+    if top is not None:
+        return top
+    if b.get("level_m") is None:
+        return None
+    return float(b["level_m"]) + (b.get("depth_mm") or 0.0) / 2000
+
+
+def _links_words(links: dict[str, Any]) -> str:
+    return (
+        f"LINKS ø{_mm(links['diameter_mm'])} @{_mm(links.get('spacing_mm') or 0)}"
+        f" ({int(links.get('legs') or 2)} LEGS)"
+    )
+
+
+def _beam_groups(b: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The beam's longitudinal bars by face, as the office names them: per group ("top", "bottom",
+    "sides") the bars, their layers ((z from mid-depth, bar size), top down) and the label ("24ø20 (TOP)",
+    "48ø25 (BOTTOM, 2 LAYERS)", "2 x 11ø32 (SIDES)")."""
+    bars = b.get("bars") or []
+    if not bars:
+        return {}
+    zt, zb = max(x["z_mm"] for x in bars), min(x["z_mm"] for x in bars)
+    groups: dict[str, list[dict[str, Any]]] = {"top": [], "bottom": [], "sides": []}
+    for bar in bars:
+        z = bar["z_mm"]
+        groups["top" if z > zt - 100 else "bottom" if z < zb + 100 else "sides"].append(bar)
+
+    def count(bs: list[dict[str, Any]]) -> str:
+        by: dict[float, int] = {}
+        for x in bs:
+            by[x["diameter_mm"]] = by.get(x["diameter_mm"], 0) + 1
+        return "+".join(f"{n}ø{_mm(d)}" for d, n in sorted(by.items(), reverse=True))
+
+    out = {}
+    for g, bs in groups.items():
+        if not bs:
+            continue
+        layers: dict[int, float] = {}
+        for x in bs:
+            z = int(round(x["z_mm"]))
+            layers[z] = max(layers.get(z, 0.0), x["diameter_mm"])
+        n = len(layers)
+        if g == "sides":
+            left, right = [x for x in bs if x["y_mm"] < 0], [x for x in bs if x["y_mm"] > 0]
+            same = left and len(left) + len(right) == len(bs) and count(left) == count(right)
+            label = (f"2 x {count(left)}" if same else count(bs)) + " (SIDES)"
+        else:
+            label = f"{count(bs)} ({g.upper()}" + (f", {n} LAYERS)" if n > 1 else ")")
+        out[g] = {"bars": bs, "label": label, "layers": sorted(layers.items(), reverse=True)}
+    return out
+
+
+def _beam_parts(b: dict[str, Any]) -> list[tuple[float, float]]:
+    """The stretches (mm from the beam's start) its elevation is drawn in: one, or equal parts of at most
+    ELEVATION_PART_MM (to 100 mm) with match lines between. None: the beam's ends are not known."""
+    if b.get("along") not in ("X", "Y") or b.get("start_m") is None or b.get("end_m") is None:
+        return []
+    length = abs(b["end_m"] - b["start_m"]) * 1000
+    if length < 1.0 or not b.get("depth_mm"):
+        return []
+    n = max(1, math.ceil(length / ELEVATION_PART_MM - 1e-9))
+    cuts = [0.0] + [round(length * k / n / 100) * 100 for k in range(1, n)] + [length]
+    return list(zip(cuts[:-1], cuts[1:], strict=True))
+
+
+def _lap_zones(u0: float, u1: float, lap: float, first: float) -> list[tuple[float, float]]:
+    """Where the bars of a run from u0 to u1 (mm) lap: stock bars of STOCK_MM, the first ``first`` long
+    (a shorter first bar staggers the laps of the other half of the bars), each lap ``lap`` long."""
+    out = []
+    pos, length = u0, first
+    while pos + length < u1 - 1.0:
+        out.append((pos + length - lap, pos + length))
+        pos, length = pos + length - lap, STOCK_MM
+    return out
+
+
+def _piles_under(b: dict[str, Any], piles: list[dict[str, Any]]) -> list[tuple[float, dict[str, Any], int]]:
+    """The piles (and king piles) the beam sits on: (mm along the beam from its start, the pile type, its
+    place in ``positions``), in order along the beam."""
+    along = b.get("along")
+    s0, s1 = sorted((b["start_m"], b["end_m"]))
+    c, w = (b.get("centre_m") or 0.0), (b.get("width_mm") or 0.0) / 1000
+    out = []
+    for p in piles:
+        for i, q in enumerate(p.get("positions") or []):
+            lat, s = (q["x"], q["y"]) if along == "Y" else (q["y"], q["x"])
+            if abs(lat - c) <= w / 2 + 1e-6 and s0 - 1e-6 <= s <= s1 + 1e-6:
+                out.append(((s - s0) * 1000, p, i))
+    return sorted(out, key=lambda t: t[0])
+
+
+def _beam_elevation_views(b: dict[str, Any], piles: list[dict[str, Any]], st: DrawingSettings) -> list[View]:
+    """The beam's elevation at 1:50, seen from the sea (or with the axis to the right): the outline, every
+    layer of top, bottom and side bars as a line with its laps (45ø, staggered, past the 12 m stock
+    length), the links at their spacing, the piles under it as stubs with their marks, construction
+    joints, leaders to the bars, the levels, the length and the section mark A. Past 30 m it is drawn in
+    parts with match lines."""
+    parts = _beam_parts(b)
+    if not parts:
+        return []
+    el = b["element"]
+    W, H, cover = b["width_mm"], b["depth_mm"], b.get("cover_mm") or 0.0
+    length = parts[-1][1]
+    s0 = min(b["start_m"], b["end_m"])
+    along = b["along"]
+    top = _beam_top(b, piles)
+    links = b.get("links") or {}
+    phi = links.get("diameter_mm") or 0.0
+    groups = _beam_groups(b)
+    marks = _pile_marks(piles)
+    under = _piles_under(b, piles)
+    lap_factor = st.lap_factor
+    u0, u1 = cover, length - cover  # the bars stop at the cover from each end
+    # Each layer of bars: its line (z from mid-depth), size, which way its laps are drawn off it (into the
+    # beam) and where the bars lap: both halves of the bars, the second half staggered by half a stock bar.
+    layers = []
+    for g in ("top", "sides", "bottom"):
+        for z, d in (groups.get(g) or {}).get("layers") or []:
+            lap = _lap_mm(d, lap_factor)
+            zones = []
+            if u1 - u0 > STOCK_MM:  # one stock bar does not reach: lapped, half the bars staggered
+                zones = _lap_zones(u0, u1, lap, STOCK_MM) + _lap_zones(u0, u1, lap, STOCK_MM / 2)
+            layers.append((g, float(z), d, -1.0 if z > 0 else 1.0, sorted(zones), lap))
+    # The section mark: halfway between the two piles nearest the middle of the first part (or in it).
+    a0, a1 = parts[0]
+    stops = [a0] + [u for u, _, _ in under if a0 < u < a1] + [a1]
+    gaps = sorted(
+        zip(stops[:-1], stops[1:], strict=True),
+        key=lambda g: (-round((g[1] - g[0]) / 100), abs(g[0] + g[1] - a0 - a1)),
+    )
+    cut = (gaps[0][0] + gaps[0][1]) / 2
+    out = []
+    n = len(parts)
+    for k, (pa, pb) in enumerate(parts):
+        title = f"{el}: elevation" + (f" (part {k + 1}/{n})" if n > 1 else "")
+        name = f"{el} - elevation" + (f" part {k + 1}" if n > 1 else "")
+        base_text = (
+            f"the top of the beam at its start ({along} = {s0:+.2f} m)"
+            if k == 0
+            else f"the top of the beam at the match line, {pa / 1000:.2f} m from its start"
+        )
+        v = View(name, title, 50, el, (pa, H / 2), base_text)
+        v.group, v.stack = "beams", k > 0
+        s = v.scale
+        # The outline: its ends where the beam ends, match lines where the part does.
+        v.line("concrete", (pa, H / 2), (pb, H / 2))
+        v.line("concrete", (pa, -H / 2), (pb, -H / 2))
+        for u, end, side in ((pa, pa < 1.0, -1), (pb, pb > length - 1.0, 1)):
+            if end:
+                v.line("concrete", (u, -H / 2), (u, H / 2))
+            else:
+                _chain(v, "zones", (u, H / 2 + 8 * s), (u, -H / 2 - 8 * s))
+                other = k + (2 if side > 0 else 0)
+                words = f"MATCH LINE - SEE PART {other}/{n}"
+                tx = u + 1.5 * s if side > 0 else u - 1.5 * s - _tw(v, words, 0.8)
+                v.text((tx, H / 2 + 9 * s), words, 0.8)
+        # The links at their spacing (the first 50 mm from the end) over a typical stretch at each end of
+        # the part; the label says they run throughout.
+        if phi and links.get("spacing_mm"):
+            sp = float(links["spacing_mm"])
+            e = cover + phi / 2
+            run = max(min(LINK_STRETCH_MM, (pb - pa) / 4), 2 * sp)
+            u = 50.0
+            while u <= length - 50.0 + 1e-6:
+                if pa <= u <= pa + run or pb - run <= u <= pb:
+                    v.line(bar_key(phi), (u, -H / 2 + e), (u, H / 2 - e))
+                u += sp
+        # The bars: each layer a line, each lap a second line beside it, into the beam, as long as the lap.
+        off = 0.8 * s
+        side_laps = max((z for g, z, *_ in layers if g == "sides"), default=None)
+        for g, z, d, into, zones, _lap in layers:
+            a, c = max(u0, pa), min(u1, pb)
+            if c > a:
+                v.line(bar_key(d), (a, z), (c, z))
+            if g == "sides" and z != side_laps:
+                continue  # the side bars' laps on the top one of them (typical), the rest left clear
+            for za, zb in zones:
+                a, c = max(za, pa), min(zb, pb)
+                if c - a > 1.0:
+                    v.line(bar_key(d), (a, z + into * off), (c, z + into * off))
+        # The piles under the beam: a stub below the soffit with a break line, the part inside the beam
+        # dashed up to its head, and its mark under it.
+        stub = 1000.0
+        below = -H / 2 - stub
+        for u, p, i in under:
+            if not pa - 1.0 <= u <= pb + 1.0:
+                continue
+            r = p["diameter_mm"] / 2
+            v.line("concrete", (u - r, -H / 2), (u - r, below))
+            v.line("concrete", (u + r, -H / 2), (u + r, below))
+            zz = [(u - r, below), (u - r / 3, below + 0.8 * s), (u + r / 3, below - 0.8 * s), (u + r, below)]
+            for q0, q1 in zip(zz[:-1], zz[1:], strict=True):
+                v.line("concrete", q0, q1)
+            if top is not None and p.get("head_level_m") is not None:
+                zh = H / 2 - (top - p["head_level_m"]) * 1000
+                if -H / 2 + 1.0 < zh < H / 2:
+                    _dashed(v, "zones", (u - r, -H / 2), (u - r, zh))
+                    _dashed(v, "zones", (u + r, -H / 2), (u + r, zh))
+                    _dashed(v, "zones", (u - r, zh), (u + r, zh))
+            _ctext(v, (u, below - 3.5 * s), marks[(p["element"], p.get("part", "pile"), i)], 0.9)
+        # The distances along the beam: the ends (or match lines) and the piles, under the marks.
+        ys = below - 9 * s
+        pts = [pa] + [u for u, _, _ in under if pa + 1.0 < u < pb - 1.0] + [pb]
+        for q0, q1 in zip(pts[:-1], pts[1:], strict=True) if len(pts) > 2 else []:
+            v.dim((q0, ys), (q1, ys), 0.0)
+        v.dim(
+            (pa, H / 2), (pb, H / 2), 16 * s, f"{_mm(pb - pa)}" + ("" if n == 1 else f" (OF {_mm(length)})")
+        )
+        # Construction joints: a stop end across the beam, a level joint along it.
+        for j in b.get("construction_joints") or []:
+            if j.get("at_m") is not None:
+                u = (j["at_m"] - s0) * 1000
+                if pa <= u <= pb:
+                    _chain(v, "zones", (u, H / 2 + 5 * s), (u, -H / 2 - 5 * s))
+                    _ctext(v, (u, H / 2 + 7 * s), "C.J.", 0.9)
+            h = j.get("height_above_soffit_mm")
+            if h is not None and 0 < h < H:
+                _chain(v, "zones", (pa, -H / 2 + h), (pb, -H / 2 + h))
+                v.text((pb + 2 * s, -H / 2 + h + 0.5 * s), "C.J.", 0.9)
+        # Leaders: the labels in a column left of the part, top to bottom, each to its bars (or a link)
+        # a little into the part.
+        lapped = any(zones for *_, zones, _lap in layers)
+        rows: list[tuple[str, str]] = []
+        for g in ("top", "links", "sides", "bottom"):
+            if g == "links" and phi and links.get("spacing_mm"):
+                rows.append((g, _links_words(links) + " THROUGHOUT"))
+            elif g in groups:
+                rows.append((g, _lap_words(groups[g], lap_factor, lapped)))
+        x_end = pa - 6 * s
+        first = _first_link_after(pa + 300.0, links) if phi and links.get("spacing_mm") else pa + 300.0
+        sp = float(links.get("spacing_mm") or 0) if phi else 0.0
+        for i, (g, words) in enumerate(rows):
+            y = H / 2 - 1.0 * s - i * (H - 2.0 * s) / max(len(rows) - 1, 1)
+            if g == "links":
+                tip = (first + 2 * sp, y - 3.0 * s)
+            else:
+                zs = [z for z, _ in groups[g]["layers"]]
+                z = min(zs, key=lambda z: abs(z - y))
+                tip = (first + sp / 2 + (0 if g != "sides" else sp), z)
+            v.leader(tip, (x_end - _tw(v, words, 0.9), y), words)
+        # The levels, right of the part.
+        if top is not None:
+            x = pb + (6 if pb > length - 1.0 else 9) * s
+            _level_tag(v, (x, H / 2), f"{top:+.2f}", "TOP OF BEAM")
+            _level_tag(v, (x, -H / 2), f"{top - H / 1000:+.2f}", "SOFFIT")
+        # The section mark A, looking along the beam.
+        if pa <= cut <= pb:
+            for y0, y1 in ((H / 2 + 1.5 * s, H / 2 + 7 * s), (-H / 2 - 1.5 * s, -H / 2 - 7 * s)):
+                v.line("dims", (cut, y0), (cut, y1))
+                _arrow(v, (cut, y1), (cut + 5 * s, y1))
+                _ctext(v, (cut + 7.5 * s, y1), "A", 1.4)
+        v.caption.append(
+            f"{_mm(W)} x {_mm(H)}, {length / 1000:.2f} m long in {along} direction from {along} = {s0:+.2f} m"
+            + (f", top of beam {top:+.2f}" if top is not None else "")
+        )
+        if any(zones for *_, zones, _lap in layers):
+            v.caption.append(
+                f"Bars lapped {lap_factor:g}ø past the {STOCK_MM / 1000:g} m stock length, staggered: half"
+                f" the bars lap at every other mark ({STOCK_MM / 2000:g} m apart)"
+            )
+        if under:
+            v.caption.append(
+                "Under the beam: "
+                + ", ".join(sorted({_type_words(p) for _, p, _ in under}))
+                + " (pile layout plan)"
+            )
+        for j in b.get("construction_joints") or []:
+            for words in [x["label"] for x in j.get("additional") or []] or ["no additional bars"]:
+                v.caption.append(f"Construction joint, {j['where']}: {words}")
+        out.append(v)
+    return out
+
+
+def _first_link_after(u: float, links: dict[str, Any]) -> float:
+    """The first link at or past ``u`` (mm along the beam; the first link 50 mm from the start)."""
+    sp = float(links.get("spacing_mm") or 0) or 1.0
+    return 50.0 + math.ceil(max(u - 50.0, 0.0) / sp - 1e-9) * sp
+
+
+def _lap_mm(d: float, lap_factor: float) -> float:
+    """A lap (mm): the lap factor x Ø, up to 5 mm."""
+    return math.ceil(lap_factor * d / 5 - 1e-9) * 5.0
+
+
+def _lap_words(g: dict[str, Any], lap_factor: float, laps: bool) -> str:
+    """A bar group's label on the elevation, with its lap where its bars are lapped."""
+    d = max(dd for _, dd in g["layers"])
+    return g["label"] + (f", LAPS {_mm(_lap_mm(d, lap_factor))}" if laps else "")
+
+
+def _type_words(p: dict[str, Any]) -> str:
+    return ("king piles of the " if p.get("part") == "infill" else "") + p["element"]
+
+
+def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
+    """The section's general arrangement: one plan (1:200, 1:100 for a small section) drawn as the office
+    draws plans (``plan_pt``: the berth left to right, the sea at the bottom): the deck and beam outlines,
+    the front wall, every pile at its place with its mark, grid lines through the pile rows (lettered from
+    the sea) and columns (numbered along the berth) with their bubbles and spacings, the axes, and beside
+    the plan a table of the pile types and the setting-out of every pile. None for a wall on its own."""
+    piles = [p for p in data.get("piles") or [] if p.get("positions")]
+    beams = [
+        b
+        for b in data.get("beams") or []
+        if b.get("along") in ("X", "Y") and b.get("start_m") is not None and b.get("end_m") is not None
+    ]
+    slabs = [d for d in data.get("slabs") or [] if (d.get("box_m") or {}).get("X")]
+    walls = [w for w in data.get("diaphragm_walls") or [] if w.get("line_m")]
+    if not piles or not (slabs or beams or any(p.get("part") != "infill" for p in piles)):
+        return []
+
+    def beam_box(b: dict[str, Any]) -> tuple[float, float, float, float]:
+        """x0, x1, y0, y1 (model mm)."""
+        c, w = (b.get("centre_m") or 0.0) * 1000, b.get("width_mm") or 0.0
+        s0, s1 = sorted((b["start_m"] * 1000, b["end_m"] * 1000))
+        return (c - w / 2, c + w / 2, s0, s1) if b["along"] == "Y" else (s0, s1, c - w / 2, c + w / 2)
+
+    boxes = [beam_box(b) for b in beams]
+    for d in slabs:
+        (x0, x1), (y0, y1) = d["box_m"]["X"], d["box_m"]["Y"]
+        boxes.append((x0 * 1000, x1 * 1000, y0 * 1000, y1 * 1000))
+    for p in piles:
+        r = p["diameter_mm"] / 2
+        boxes += [
+            (q["x"] * 1000 - r, q["x"] * 1000 + r, q["y"] * 1000 - r, q["y"] * 1000 + r)
+            for q in p["positions"]
+        ]
+    for w in walls:
+        (xa, ya), (xb, yb) = w["line_m"][0], w["line_m"][-1]
+        t = (w.get("thickness_mm") or 0.0) / 2
+        boxes.append(
+            (min(xa, xb) * 1000 - t, max(xa, xb) * 1000 + t, min(ya, yb) * 1000 - t, max(ya, yb) * 1000 + t)
+        )
+    X0, X1 = min(b[0] for b in boxes), max(b[1] for b in boxes)
+    Y0, Y1 = min(b[2] for b in boxes), max(b[3] for b in boxes)
+    scale = 100 if max(X1 - X0, Y1 - Y0) <= LAYOUT_SMALL_MM else 200
+    section = data.get("section") or ""
+    v = View(
+        "Pile layout plan",
+        f"{section}: pile layout plan" if section else "Pile layout plan",
+        scale,
+        "Pile layout",
+        (0.0, 0.0),
+        "the model origin (X = 0, Y = 0)",
+    )
+    v.group = "layout"
+    s = scale
+    h = TEXT_MM * 0.9 * s
+
+    def pt(x: float, y: float) -> tuple[float, float]:
+        return plan_pt(x, y)
+
+    left, right, top, bottom = Y0, Y1, -X0, -X1  # the plan's edges on the sheet
+    # The deck: its ends between the beams, its long edges where no beam stands on them; the beams; the walls.
+    along_y = [beam_box(b) for b in beams if b["along"] == "Y"]
+    for d in slabs:
+        (x0, x1), (y0, y1) = d["box_m"]["X"], d["box_m"]["Y"]
+        x0, x1, y0, y1 = x0 * 1000, x1 * 1000, y0 * 1000, y1 * 1000
+        lo, hi = x0, x1
+        for x, is_lo in ((x0, True), (x1, False)):
+            on = [bb for bb in along_y if bb[0] - 500 <= x <= bb[1] + 500]
+            if on:
+                lo, hi = (
+                    (max(lo, max(bb[1] for bb in on)), hi)
+                    if is_lo
+                    else (lo, min(hi, min(bb[0] for bb in on)))
+                )
+            else:
+                v.line("concrete", pt(x, y0), pt(x, y1))
+        for y in (y0, y1):
+            v.line("concrete", pt(lo, y), pt(hi, y))
+    for bb in boxes[: len(beams)]:
+        v.rect("concrete", pt(bb[0], bb[2]), pt(bb[1], bb[3]))
+    for w in walls:
+        (xa, ya), (xb, yb) = w["line_m"][0], w["line_m"][-1]
+        a, b = (xa * 1000, ya * 1000), (xb * 1000, yb * 1000)
+        length = math.dist(a, b)
+        if length > 1.0:
+            t = (w.get("thickness_mm") or 0.0) / 2
+            nx, ny = -(b[1] - a[1]) / length * t, (b[0] - a[0]) / length * t
+            for sgn in (1, -1):
+                v.line("concrete", pt(a[0] + sgn * nx, a[1] + sgn * ny), pt(b[0] + sgn * nx, b[1] + sgn * ny))
+            for p0 in (a, b):
+                v.line("concrete", pt(p0[0] + nx, p0[1] + ny), pt(p0[0] - nx, p0[1] - ny))
+    # The piles; between the king piles of a combi wall its sheet piles (a double trough each gap).
+    for p in piles:
+        r = p["diameter_mm"] / 2
+        for q in p["positions"]:
+            v.circle("concrete", pt(q["x"] * 1000, q["y"] * 1000), r)
+        if p.get("part") != "infill":
+            continue
+        pos = sorted(p["positions"], key=lambda q: q["y"])
+        for qa, qb in zip(pos[:-1], pos[1:], strict=True):
+            xa, ya, xb, yb = qa["x"] * 1000, qa["y"] * 1000, qb["x"] * 1000, qb["y"] * 1000
+            gap = yb - ya - 2 * r
+            if abs(xb - xa) > 300 or not 300 < gap < 6000:
+                continue
+            dd = min(400.0, 0.25 * gap)
+            ys = [ya + r + gap * f for f in (0.0, 0.15, 0.35, 0.65, 0.85, 1.0)]
+            xs = [0.0, dd, dd, -dd, -dd, 0.0]
+            line = [pt((xa + xb) / 2 + dx, y) for dx, y in zip(xs, ys, strict=True)]
+            for c0, c1 in zip(line[:-1], line[1:], strict=True):
+                v.line("concrete", c0, c1)
+    # Grid: rows through every pile row, lettered from the sea; columns through the piles' columns
+    # (the king piles' only where there are no other piles), numbered along the berth.
+    rows = sorted(_clusters([q["x"] * 1000 for p in piles for q in p["positions"]], 300.0), reverse=True)
+    bearing = [p for p in piles if p.get("part") != "infill"] or piles
+    cols = _clusters([q["y"] * 1000 for p in bearing for q in p["positions"]], 300.0)
+    r_b = 3.5 * s
+    col_top = top + 16.5 * s
+    row_left = left - 16.5 * s
+    for i, x in enumerate(rows):
+        y = -x
+        _chain(v, "grid", (row_left, y), (right + 3 * s, y))
+        _bubble(v, (row_left - r_b, y), _letter(i))
+    for j, y in enumerate(cols):
+        _chain(v, "grid", (y, bottom), (y, col_top))
+        _bubble(v, (y, col_top + r_b), str(j + 1))
+    for y0, y1 in zip(rows[:-1], rows[1:], strict=True):
+        v.dim((left, -y0), (left, -y1), 6 * s)
+    for x0, x1 in zip(cols[:-1], cols[1:], strict=True):
+        v.dim((x0, top), (x1, top), 6 * s)
+    if len(cols) > 2:
+        v.dim((cols[0], top), (cols[-1], top), 11 * s)
+    # Each pile's mark: up and right of it, upright where its row is tight; the king piles at the sea
+    # edge upright under the plan, with their spacings under the marks.
+    marks = _pile_marks(piles)
+    low = bottom
+    for p in piles:
+        r = p["diameter_mm"] / 2
+        pos = p["positions"]
+        key = (p["element"], p.get("part", "pile"))
+        words = [marks[(*key, i)] for i in range(len(pos))]
+        w = _tw(v, words[0], 0.9)
+        ys = sorted(q["y"] * 1000 for q in pos)
+        tight = min([b - a for a, b in zip(ys[:-1], ys[1:], strict=True) if b - a > 300] or [1e9])
+        at_sea = p.get("part") == "infill" and all(X1 - q["x"] * 1000 < 2000 + r for q in pos)
+        for q, m in zip(pos, words, strict=True):
+            cx, cy = pt(q["x"] * 1000, q["y"] * 1000)
+            if at_sea:
+                ytop = min(bottom, cy - r) - 1.5 * s
+                v.text((cx + h / 2, ytop - w), m, 0.9, 90)
+                low = min(low, ytop - w)
+            elif tight < 0.75 * r + w + 2 * s:
+                v.text((cx + 0.7 * r + h, cy + 0.7 * r), m, 0.9, 90)
+            else:
+                v.text((cx + 0.8 * r + 0.5 * s, cy + 0.55 * r), m, 0.9)
+        if at_sea and len(ys) > 1:
+            yd = low - 6 * s
+            for a, b in zip(ys[:-1], ys[1:], strict=True):
+                v.dim((a, yd), (b, yd), 0.0)
+            low = yd - 2 * s
+    # The axes and the sea.
+    o = (row_left - 2 * r_b, low - 8 * s)
+    _arrow(v, o, (o[0] + 12 * s, o[1]))
+    _arrow(v, o, (o[0], o[1] - 12 * s))
+    v.text((o[0] + 14 * s, o[1] - h / 2), "Y (ALONG THE BERTH)", 0.9)
+    v.text((o[0] + 2 * s, o[1] - 12 * s), "X (TO THE SEA)", 0.9)
+    _ctext(v, ((left + right) / 2, low - 6 * s), "SEA", 1.4)
+    # What each outline is, right of the plan, level with it.
+    tags: list[tuple[float, str]] = []
+    for b in beams:
+        x0, x1, y0, y1 = beam_box(b)
+        if b["along"] == "Y":
+            tags.append((-(x0 + x1) / 2, b["element"].upper()))
+        else:  # a beam across the quay: its name up the beam near its land end, beside its centre line
+            words = b["element"].upper()
+            v.text(((y0 + y1) / 2 - 0.3 * s, -x0 - 2 * s - _tw(v, words, 0.9)), words, 0.9, 90)
+    for d in slabs:
+        (x0, x1) = d["box_m"]["X"]
+        tags.append((-(x0 + x1) * 500, d["element"].upper()))
+    for p in piles:
+        if p.get("part") == "infill":
+            tags.append(
+                (-sum(q["x"] for q in p["positions"]) / len(p["positions"]) * 1000, p["element"].upper())
+            )
+    for w in walls:
+        tags.append((-(w["line_m"][0][0] + w["line_m"][-1][0]) * 500, w["element"].upper()))
+    tags.sort(reverse=True)
+    placed: list[float] = []
+    right = box(v.items)[2]  # past the marks and grid lines that stand out of the plan
+    for y, words in tags:
+        if placed and placed[-1] - y < 1.8 * h:
+            y = placed[-1] - 1.8 * h
+        placed.append(y)
+        v.text((right + 5 * s, y - h / 2), words, 0.9)
+    tag_w = max([_tw(v, words, 0.9) for _, words in tags] or [0.0])
+    # The tables: the pile types, then the setting-out of every pile in columns as tall as the plan.
+    x_tab = right + 5 * s + tag_w + 10 * s
+    y_tab = col_top + 2 * r_b
+    pre = _pile_prefixes(piles)
+    types = []
+    for p in piles:
+        key = (p["element"], p.get("part", "pile"))
+        kind = f"{p['element'].upper()} (KING PILES)" if p.get("part") == "infill" else p["element"].upper()
+        sheet = p["element"] + (" infill" if p.get("part") == "infill" else "")
+        types.append(
+            [
+                kind,
+                pre[key],
+                f"ø{_mm(p['diameter_mm'])}",
+                str(len(p["positions"])),
+                _f(p.get("head_level_m")),
+                _f(p.get("toe_level_m")),
+                f"{sheet.upper()} SHEET",
+            ]
+        )
+    head = ["TYPE", "MARK", "DIA.", "No.", "HEAD (m)", "TOE (m)", "CAGE"]
+    _, th = _table(v, (x_tab, y_tab), "PILE TYPES", head, types)
+    rows_out = []
+    for p in piles:
+        key = (p["element"], p.get("part", "pile"))
+        rows_out += sorted(
+            [marks[(*key, i)], f"{q['x']:+.3f}", f"{q['y']:+.3f}", _f(p.get("head_level_m"))]
+            for i, q in enumerate(p["positions"])
+        )
+    y_set = y_tab - th - 10 * s
+    row_h = h + 2.6 * s
+    fit = max(10, int((y_set - min(low, bottom) + 4 * s) / row_h) - 2)
+    per = math.ceil(len(rows_out) / math.ceil(len(rows_out) / fit))
+    x = x_tab
+    for k in range(0, len(rows_out), per):
+        title = "SETTING OUT" + (" (CONT.)" if k else "")
+        w, _ = _table(v, (x, y_set), title, ["MARK", "X (m)", "Y (m)", "HEAD (m)"], rows_out[k : k + per])
+        x += w + 6 * s
+    counts = ", ".join(f"{pre[(p['element'], p.get('part', 'pile'))]} {len(p['positions'])}" for p in piles)
+    n = sum(len(p["positions"]) for p in piles)
+    v.caption.append(f"{n} piles ({counts}); marks numbered along the berth")
+    v.caption.append(
+        "Setting out in the model's axes (m): X towards the sea, Y along the berth; levels (m) as in the"
+        " model"
+    )
+    sizes = []
+    for b in beams:
+        t = _beam_top(b, data.get("piles") or [])
+        sizes.append(
+            f"{b['element']} {_mm(b.get('width_mm') or 0)} x {_mm(b.get('depth_mm') or 0)}"
+            + (f", top {t:+.2f}" if t is not None else "")
+        )
+    for d in slabs:
+        t = _host_top(d["element"], data.get("piles") or [])
+        if t is None and d.get("level_m") is not None:
+            t = d["level_m"] + (d.get("thickness_mm") or 0.0) / 2000
+        sizes.append(
+            f"{d['element']} {_mm(d.get('thickness_mm') or 0)} thick"
+            + (f", top {t:+.2f}" if t is not None else "")
+        )
+    if sizes:
+        v.caption.append("; ".join(sizes))
+    return [v]
 
 
 # --- slabs -------------------------------------------------------------------------------------------
@@ -1579,6 +2324,8 @@ def layer_names(settings: DrawingSettings, keys: set[str]) -> dict[str, dict[str
                 out[k]["revit_dimension_type"] = settings.revit_dimension_type
         elif k == "text":
             out[k] = {"cad_layer": settings.text_cad_layer, "revit_text_type": settings.revit_text_type}
+        elif k == "grid":  # the layout plan's grid lines and bubbles
+            out[k] = {"cad_layer": "TRITON-GRID", "revit_line_style": "TRITON-GRID"}
     return out
 
 
@@ -1613,13 +2360,14 @@ def from_cages(
 ) -> dict[str, Any]:
     """The drawings of the bars in a Revit bar file (``design.export.pile_cages``); ``element``: only
     these elements (one name or several; empty: all). ``extra``: finished views to add (the bollards)."""
-    views: list[View] = []
+    views: list[View] = _layout_view(data, settings)
     for p in data["piles"]:
         views += _pile_views(p, settings)
     for w in data.get("diaphragm_walls") or []:
         views += _dwall_views(w, settings)
     for b in data["beams"]:
-        views += _beam_views(b, settings)
+        views += _beam_elevation_views(b, data["piles"], settings)
+        views += _beam_views(b, settings, data["piles"])
     for d in data["slabs"]:
         views += _slab_views(d, data["piles"], settings, data["beams"])
         views += [_manhole_view(d, m) for m in d.get("manholes") or []]

@@ -40,7 +40,7 @@ def test_views_of_every_element():
     d = sample()
     assert d["format"] == FORMAT and d["units"] == "mm"
     names = [v["name"] for v in d["views"]]
-    assert names[0] == "Pile(1) - pile sheet" and "Front Beam - section" in names
+    assert names[:2] == ["Pile layout plan", "Pile(1) - pile sheet"] and "Front Beam - section" in names
     assert {
         "Deck - bottom plan M11",
         "Deck - bottom plan M22",
@@ -51,7 +51,11 @@ def test_views_of_every_element():
         "Deck - section at Pile(1)",
         "Deck - shear links",
     } <= set(names)
-    assert [v["name"] for v in sample(element="Front Beam")["views"]] == ["Front Beam - section"]
+    assert [v["name"] for v in sample(element="Front Beam")["views"]] == [
+        "Front Beam - elevation part 1",
+        "Front Beam - elevation part 2",
+        "Front Beam - section",
+    ]
     both = {v["element"] for v in sample(element=["Front Beam", "Deck"])["views"]}
     assert both == {"Front Beam", "Deck"}
 
@@ -123,11 +127,12 @@ def test_beam_section_bars():
     # Every drawing: a frame, its caption under it and the base point to copy it from.
     assert v["base"] == [0, b["depth_mm"] / 2]
     texts = [i["text"] for i in v["items"] if i["type"] == "text"]
-    assert "FRONT BEAM - SECTION" in texts and "SCALE: 1 : 20" in texts
+    assert "FRONT BEAM - SECTION A-A" in texts and "SCALE: 1 : 25" in texts
     assert any(t.startswith("BP = base point") for t in texts)
-    assert {"19ø25", "48ø25", "22ø32 (SIDES)", "ø16 @ 175 (5 LEGS)"} <= set(texts)
+    labels = {"19ø25 (TOP)", "48ø25 (BOTTOM, 2 LAYERS)", "2 x 11ø32 (SIDES)", "LINKS ø16 @175 (5 LEGS)"}
+    assert labels <= set(texts)
     frame = [i for i in v["items"] if i["type"] == "rect" and i["layer"] == "zones"][-1]
-    caption = next(i for i in v["items"] if i["type"] == "text" and i["text"] == "FRONT BEAM - SECTION")
+    caption = next(i for i in v["items"] if i["type"] == "text" and i["text"] == "FRONT BEAM - SECTION A-A")
     assert caption["at"][1] < frame["a"][1]
 
 
