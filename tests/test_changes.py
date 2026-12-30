@@ -58,6 +58,8 @@ def test_failures_come_first_and_parts_are_matched():
         ("Deck · Part 1", "new"),
     ]
     assert rows[1]["change"] == 0.4 and rows[2]["after"]["utilisation"] == 0.95
+    cracked = pile("A", 0.5, False, cracks={"wk_mm": 0.3, "limit_mm": 0.2})
+    assert changes.snapshot({"piles": [cracked]})["A"]["utilisation"] == 1.5  # the crack width counts
     # Only A designed before the next workbook: B keeps the numbers from before.
     later = changes.keep(before, {"run_at": "u", "piles": [pile("A", 1.1, False)]})
     assert later["elements"]["A"]["utilisation"] == 1.1 and later["elements"]["B"]["utilisation"] == 0.5

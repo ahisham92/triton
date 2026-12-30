@@ -20,11 +20,13 @@ def snapshot(results: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
         for e in (results or {}).get(kind) or []:
             own = e.get("design") or e
             shear = (e.get("shear") or {}).get("utilisation") if kind == "slabs" else None
-            used = [u for u in (e.get("utilisation"), own.get("uf"), shear) if u is not None]
+            wk = (e.get("cracks") or {}) if kind == "piles" else {}  # a pile's own figure is N–M alone
+            crack = wk["wk_mm"] / wk["limit_mm"] if wk.get("wk_mm") and wk.get("limit_mm") else None
+            used = [u for u in (e.get("utilisation"), own.get("uf"), shear, crack) if u is not None]
             steel = e.get("steel") or (e.get("infill") or {}).get("steel") or {}
             out[e.get("key") or e["element"]] = {
                 "element": e["element"],
-                "utilisation": max(used) if used else None,
+                "utilisation": round(max(used), 3) if used else None,
                 "passed": e.get("passed", own.get("ok")),
                 "kg_per_m3": steel.get("kg_per_m3"),
             }
