@@ -3239,10 +3239,82 @@ def _bar_sets(
     return out
 
 
+def _marked_sets(
+    d: dict[str, Any],
+    faces: list[dict[str, Any]],
+    along: str,
+    beams: list[dict[str, Any]],
+    st: DrawingSettings,
+) -> list[dict[str, Any]]:
+    """The additional bars of a face and direction (``_bar_sets`` of each of its faces), each set with its
+    mark: the face and direction and a number, in order across the slab, then along it, then by layer
+    ("BX01", "TY03"). The plans, the long sections and the bar marks table name a set by it."""
+    sets: list[dict[str, Any]] = []
+    free = _free_edges(d, along, beams)
+    for f in faces:
+        sets += _bar_sets(
+            _drawn_zones(f["zones"]), along, st, _first_layer(f["zones"]), free, f.get("cover_mm") or 50.0
+        )
+    face = (faces[0]["face"] if faces else "")[:1].upper()
+    order = sorted(sets, key=lambda x: (round(x["across"][0]), round(x["bar"][0]), x["layer"], x["phi"]))
+    for i, x in enumerate(order):
+        x["mark"] = f"{face}{along}{i + 1:02d}"
+    return sets
+
+
+def _marks_view(d: dict[str, Any], beams: list[dict[str, Any]], st: DrawingSettings) -> View | None:
+    """The slab's bar marks: a table per face and direction of every set of additional bars the plans and
+    long sections mark, with its bars, length, layer, strip and where it runs (m, in the slab's axes), as
+    the calculation's strips and zones give them. None without additional bars."""
+    tables = []
+    for face, along in (("bottom", "X"), ("bottom", "Y"), ("top", "X"), ("top", "Y")):
+        faces = [f for f in d["faces"] if f["face"] == face and f["bars_along"] == along]
+        sets = _marked_sets(d, faces, along, beams, st) if faces else []
+        if not sets:
+            continue
+        rows = []
+        for x in sorted(sets, key=lambda x: x["mark"]):
+            (b0, b1), (a0, a1) = x["bar"], x["across"]
+            (xs, ys) = ((b0, b1), (a0, a1)) if along == "X" else ((a0, a1), (b0, b1))
+            strip = {"column": "C.S.", "field": "F.S."}.get(x["strip"], "")
+            rows.append(
+                [
+                    x["mark"],
+                    f"ø{_mm(x['phi'])} @{_mm(x['sp'])}",
+                    _mm(x["L"]),
+                    x["name"],
+                    "PUNCHING" if x["punching"] else strip,
+                    f"{xs[0] / 1000:+.2f} TO {xs[1] / 1000:+.2f}",
+                    f"{ys[0] / 1000:+.2f} TO {ys[1] / 1000:+.2f}",
+                ]
+            )
+        words = f"{face.upper()} BARS IN {along} DIRECTION ({'M11' if along == 'X' else 'M22'})"
+        tables.append((words, rows))
+    if not tables:
+        return None
+    v = View(f"{d['element']} - bar marks", f"{d['element']}: additional bar marks", 100, d["element"], None)
+    s = v.scale
+    head = ["MARK", "BARS", "L (mm)", "LAYER", "STRIP", "X (m)", "Y (m)"]
+    x = 0.0
+    tallest = 0.0
+    for words, rows in tables:
+        w, h = _table(v, (x, 0.0), words, head, rows, 1.0)
+        x += w + 8 * s
+        tallest = max(tallest, h)
+    v.caption.append(
+        "Each set of additional bars on the plans and long sections by its mark: B or T for bottom or top, X"
+        " or Y for the bars' direction, then a number; X and Y (m) where the bars run, laps included, to"
+        " compare with the calculation's strips and zones"
+    )
+    v.group = "slab"
+    return v
+
+
 def _add_words(s: dict[str, Any]) -> tuple[str, str, str]:
-    """An additional bar's label as the office writes it: two lines ("ø16 @150", "L = 4000 (ADD.)") and
-    the same on one line, the layer named past the first ("ø32 @150 L = 7400 (ADD.) L2")."""
-    one = f"ø{_mm(s['phi'])} @{_mm(s['sp'])}"
+    """An additional bar's label as the office writes it, with its mark: two lines ("BX01 ø16 @150",
+    "L = 4000 (ADD.)") and the same on one line, the layer named past the first ("BX02 ø32 @150 L = 7400
+    (ADD.) L2")."""
+    one = (f"{s['mark']} " if s.get("mark") else "") + f"ø{_mm(s['phi'])} @{_mm(s['sp'])}"
     two = f"L = {_mm(s['L'])} (ADD.)"
     tail = f" {s['suffix']}" if s["suffix"] else ""
     return one + tail, two, f"{one} {two}{tail}"
@@ -3629,7 +3701,10 @@ def _place_sets(
             P("Distribution|Distribution Length", mm=w1 - w0),
             P("Top No.", n=x["layer"]),
             P("TOP REINF.", n=1 if face == "top" else 0),
-            P("Comments", text=f"{count} bars, {x['name']}{strip}{piece}"),
+            P(
+                "Comments",
+                text=f"{x['mark'] + ', ' if x.get('mark') else ''}{count} bars, {x['name']}{strip}{piece}",
+            ),
             *({**P(n, n=0), "only": "yesno"} for n in HOOKS),
         ]
         v.family(
@@ -3699,11 +3774,8 @@ def _slab_plan(
         words = "; ".join(x["label"] for x in j["additional"]) or "no additional bars"
         p = pt(c, min(r0, r1))
         v.text((p[0] + 2 * s, p[1] + 2 * s), f"Construction joint: {words}", 0.8)
-    sets: list[dict[str, Any]] = []
     free = _free_edges(d, along, beams)
-    for f in faces:
-        zones = _drawn_zones(f["zones"])
-        sets += _bar_sets(zones, along, st, _first_layer(f["zones"]), free, f.get("cover_mm") or 50.0)
+    sets = _marked_sets(d, faces, along, beams, st)
     # The strips' widths along the plan's top edge (or its left edge for bars across the sheet), as SC-201.
     strips = sorted({(round(x["across"][0]), round(x["across"][1]), x["strip"]) for x in sets if x["strip"]})
     bx = box(v.items)
@@ -3809,6 +3881,9 @@ def _slab_views(
         if faces:
             views.append(_slab_plan(d, face, along, faces, piles, beams, st, base, base_text))
     views += _slab_cuts(d, piles, beams, st)
+    marks = _marks_view(d, beams, st)
+    if marks:
+        views.append(marks)
     views += _slab_pile_section(d, piles, st)
     if d.get("links"):
         v = View(
@@ -4095,16 +4170,11 @@ def _long_section(
         # The additional bars as the plans have them (merged, lapped, stopped at free edges), those the cut
         # meets.
         along_x = f["bars_along"] == "X"
+        # Marked as the plans mark them: all the faces of this face and direction at once, with the first.
+        same = [g for g in d["faces"] if g["face"] == f["face"] and g["bars_along"] == f["bars_along"]]
         sets = [
             x
-            for x in _bar_sets(
-                _drawn_zones(f["zones"]),
-                f["bars_along"],
-                st,
-                _first_layer(f["zones"]),
-                _free_edges(d, f["bars_along"], beams),
-                f.get("cover_mm") or 50.0,
-            )
+            for x in (_marked_sets(d, same, f["bars_along"], beams, st) if same[0] is f else [])
             if x["z"] is not None
             and (x["across"] if along_x else x["bar"])[0] - 1
             <= yc
@@ -4117,7 +4187,7 @@ def _long_section(
         for group in groups.values():
             for j, x in enumerate(group):
                 tail = f" {x['suffix']}" if x["suffix"] else ""
-                words = [f"ø{_mm(x['phi'])} mm @{_mm(x['sp'])}{tail}", f"L={_mm(x['L'])}mm"]
+                words = [f"{x['mark']} ø{_mm(x['phi'])} mm @{_mm(x['sp'])}{tail}", f"L={_mm(x['L'])}mm"]
                 if along_x:  # along the cut: the bar at its length and place
                     xa, xb = -x["bar"][1], -x["bar"][0]
                     va, vb = max(xa, sx0), min(xb, sx1)

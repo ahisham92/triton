@@ -165,8 +165,11 @@ def test_slab_plans_bottom_and_top_with_the_additional_bar_family():
     # Drawn with lines: one bar of its length down the sheet (X towards the sea) and its label.
     (bar,) = [i for i in f["fallback"] if i["type"] == "line" and i["layer"] == f"bar-{phi}"]
     assert bar["a"][0] == bar["b"][0] and bar["b"][1] - bar["a"][1] == pytest.approx(p["L"]["mm"])
-    words = [i["text"] for i in f["fallback"] if i["type"] == "text"]
+    words = [re.sub(r"^[BT][XY]\d{2} ", "", i["text"]) for i in f["fallback"] if i["type"] == "text"]
     assert sorted(words) == sorted([f"ø{phi} @{extra['spacing_mm']:.0f}", f"L = {p['L']['mm']:.0f} (ADD.)"])
+    assert re.match(
+        r"^BX\d{2} ø", next(i["text"] for i in f["fallback"] if i["type"] == "text" and "ø" in i["text"])
+    )
     # The mesh is drawn by hand: only in the caption, no mesh lines across the slab.
     x0, x1 = (x * 1000 for x in d["box_m"]["X"])
     assert not [

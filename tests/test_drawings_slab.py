@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import re
 from pathlib import Path
 
 import pytest
@@ -156,8 +157,12 @@ def texts(v: dict) -> list[dict]:
     return out
 
 
+MARK = re.compile(r"^[BT][XY]\d{2} ")  # an additional bar set's mark at the start of its label
+
+
 def words(v: dict) -> list[str]:
-    return [t["text"] for t in texts(v)]
+    """The view's words, the bar marks taken off the labels (their own test checks them)."""
+    return [MARK.sub("", t["text"]) for t in texts(v)]
 
 
 def test_plans_are_drawn_with_the_berth_left_to_right_and_the_sea_at_the_bottom():
@@ -277,8 +282,11 @@ def test_labels_of_stacked_layers_never_overlap():
     assert len(lines) == 5
     tip = lines[-1]["b"]
     assert tip[0] == 150.0 and bar_line(f)["a"][1] < tip[1] < bar_line(f)["b"][1]
-    labels = [t["text"] for t in texts(v) if t["text"].startswith("ø25 @150")]
+    labels = [w for w in words(v) if w.startswith("ø25 @150")]
     assert sorted(labels) == [f"ø25 @150 L = 6300 (ADD.){n}" for n in ("", " L2", " L3")]
+    # Each set by its own mark, numbered by layer.
+    marked = sorted(t["text"] for t in texts(v) if MARK.match(t["text"]))
+    assert [m[:4] for m in marked] == ["TX01", "TX02", "TX03"]
     # The check finds words that do overlap.
     a = {"type": "text", "at": [0, 0], "text": "ø25 @150", "h": 175}
     assert text_overlaps([a, {**a, "at": [300, 50]}]) == [("ø25 @150", "ø25 @150")]
@@ -492,7 +500,7 @@ def test_bars_past_the_longest_stock_bar_are_lapped_and_stop_at_a_free_edge():
         assert any("free edge (Y -8.40, +8.40 m) the bars stop at the cover" in c for c in v["caption"])
     v = view(out, "Deck - top plan M22")
     comments = sorted(params(f)["Comments"]["text"] for f in families(v))
-    assert comments == ["20 bars, L1, bar 1 of 2", "20 bars, L1, bar 2 of 2"]
+    assert comments == ["TY01, 20 bars, L1, bar 1 of 2", "TY02, 20 bars, L1, bar 2 of 2"]
     ticks = [
         i for i in v["items"] if i["type"] == "line" and i["layer"] == "bar-16" and i["a"][0] == i["b"][0]
     ]
@@ -580,3 +588,21 @@ def test_the_typical_connection_shows_the_links_of_the_zone_at_the_pile():
     ]
     assert any(i["layer"] == "bar-20" for i in links) and not any(i["layer"] == "bar-12" for i in links)
     assert text_overlaps(v["items"]) == []
+
+
+def test_each_set_of_additional_bars_has_its_mark_on_the_plan_the_long_section_and_the_table():
+    out = draw()
+    plan = view(out, "Deck - top plan M11")
+    marks = {t["text"][:4] for t in texts(plan) if MARK.match(t["text"])}
+    comments = {params(f)["Comments"]["text"][:4] for f in families(plan)}
+    assert marks and comments <= marks and all(m.startswith("TX") for m in marks)
+    table = view(out, "Deck - bar marks")
+    assert table["group"] == "slab"
+    cells = [t["text"] for t in texts(table)]
+    assert "TOP BARS IN X DIRECTION (M11)" in cells and "BOTTOM BARS IN X DIRECTION (M11)" in cells
+    assert marks <= set(cells)  # every mark on the plan is in the table
+    # The long section at the piles strip names the bars it cuts by the plans' marks.
+    cut = view(out, "Deck - slab reinforcement at piles strip")
+    in_cut = {t["text"][:4] for t in texts(cut) if MARK.match(t["text"])}
+    assert in_cut and in_cut <= set(cells)
+    assert {m for m in in_cut if m.startswith("TX")} <= marks
