@@ -338,3 +338,60 @@ def test_a_beam_with_no_links_designed_says_so_where_they_go():
     assert "CHECK: design not passed: shear check not passed: Ø12 links would be closer than 75 mm" in first
     # A beam that passed with its links: no note.
     assert not any(checks(v) for v in views(data(), "Front Beam"))
+
+
+# --- PILE-09 / PB-08: twin positions (the model's twin nodes) are one pile --------------------------------
+
+
+def with_twin_king_piles() -> dict:
+    """The sample section with a combi wall's king piles under its front beam, one read twice 10 mm apart."""
+    from test_drawings_combi import infill
+
+    d = data()
+    p = infill()
+    conn = p["positions"][0]["connection"]
+    p["positions"] = [{"x": 0.0, "y": y, "connection": conn} for y in (-3.2, 0.0, 0.01, 3.2)]
+    p["count"] = 4
+    p["connections"][0] |= {"count": 4, "positions": [0, 1, 2, 3]}
+    p["tube"]["spacing_m"] = 3.19  # as the bar file works it out with the twin
+    d["piles"].append(p)
+    return d
+
+
+def test_twin_positions_are_merged_into_one_pile_and_listed():
+    from triton.drawings import without_twins
+
+    d = without_twins(with_twin_king_piles())
+    kp = d["piles"][-1]
+    assert [(q["x"], q["y"]) for q in kp["positions"]] == [(0.0, -3.2), (0.0, 0.0), (0.0, 3.2)]
+    assert kp["count"] == 3 and kp["connections"][0]["positions"] == [0, 1, 2]
+    assert kp["connections"][0]["count"] == 3 and "connection" in kp["positions"][1]
+    assert kp["positions"][1]["twins"] == [{"x": 0.0, "y": 0.01, "gap_mm": 10}]
+    assert kp["tube"]["spacing_m"] == 3.2
+    assert d["piles"][0] == with_twin_king_piles()["piles"][0]  # no twins: as it was
+    # Piles of one type 0.1 m or more apart stay apart.
+    far = with_twin_king_piles()
+    far["piles"][-1]["positions"][2]["y"] = 0.1
+    assert len(without_twins(far)["piles"][-1]["positions"]) == 4
+
+
+def test_twin_king_piles_are_drawn_and_counted_once_and_noted():
+    out = from_cages(with_twin_king_piles(), DrawingSettings())["views"]
+    plan = next(v for v in out if v["name"] == "Pile layout plan")
+    words = " ".join(" ".join(texts(plan)).split())  # the notes' lines run on
+    assert "KP-04" not in words and "KP-03" in words
+    assert "TWIN POSITIONS IN THE DESIGN DATA DRAWN AND COUNTED AS ONE PILE" in words
+    assert "KP-02 AT X +0.000 Y +0.000 ALSO AT X +0.000 Y +0.010 (10 MM AWAY)" in words
+    assert "KP 3" in " ".join(plan["caption"])
+    combi = next(v for v in out if v["name"] == "Combi Wall - elevation")
+    cap = " ".join(combi["caption"])
+    assert "3 No. king piles" in cap and "3.20 m apart" in cap and "KP-02 at X +0.000 Y +0.000" in cap
+    infill = next(v for v in out if v["name"] == "Combi Wall infill - elevation")
+    assert "3 No. ø1590 infills" in " ".join(infill["caption"]) and "twin" in " ".join(infill["caption"])
+    # The front beam's elevation: one stub and one mark there, no 10 mm in the chain of spacings.
+    beam = [v for v in out if v["element"] == "Front Beam" and "elevation" in v["name"]]
+    marks = [t for v in beam for t in texts(v) if t.startswith("KP-")]
+    assert sorted(marks) == ["KP-01", "KP-02", "KP-03"]
+    dims = [i["text"] for v in beam for i in v["items"] if i["type"] == "dim"]
+    assert "10" not in dims
+    assert any("KP-02 (a twin 10 mm away)" in c for v in beam for c in v["caption"])

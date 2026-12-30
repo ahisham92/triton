@@ -1118,6 +1118,9 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
         caption.append(f"CONSTRUCTION JOINT {j['level_m']:+.2f}: {words}{off}")
     if cas:
         caption.append(_casing_words(cas))
+    twin = [_twin_words(p, i) for i, q in enumerate(p.get("positions") or []) if q.get("twins")]
+    if twin:
+        caption.append(f"CHECK: {TWIN_WORDS}: " + "; ".join(twin))
     # Each line wrapped to the drawing's width (its frame), or its title's.
     bx = box(v.items)
     room = max((bx[2] - bx[0]) / s + 10, 0.8 * TEXT_MM * 1.6 * len(v.heading))
@@ -1561,6 +1564,9 @@ def _combi_views(p: dict[str, Any]) -> list[View]:
         )
     if t.get("corroded_through"):
         notes.append("The tube is corroded through over the design life (see the combi wall's design)")
+    twin = [_twin_words(p, i) for i, q in enumerate(p.get("positions") or []) if q.get("twins")]
+    if twin:
+        notes.append(f"{TWIN_WORDS[0].upper()}{TWIN_WORDS[1:]}: " + "; ".join(twin))
     v.caption += [f"Note: {x}" for x in notes]
     return [v]
 
@@ -1977,6 +1983,64 @@ def without_outside(data: dict[str, Any]) -> dict[str, Any]:
     return {**data, "piles": piles, "left_off": left}
 
 
+TWIN_M = 0.1  # m: positions of one pile type closer than this are one pile (the model's twin nodes)
+
+
+def without_twins(data: dict[str, Any]) -> dict[str, Any]:
+    """The bar file with the positions of a pile type closer than TWIN_M to an earlier one taken as that one
+    pile (the same king pile read from two result sheets at Y 0.51 and 0.52: two tubes cannot stand 10 mm
+    apart), drawn and counted once. The first is kept, with its connection; the others are listed on it
+    (``twins``: x, y, how far, mm) for the drawings' notes, to be put right in the model. Counts, connection
+    groups and a king pile's spacing follow the positions kept."""
+    from .design.export import _spacing
+
+    piles = []
+    for p in data.get("piles") or []:
+        pos = p.get("positions") or []
+        keep: list[int] = []
+        twins: dict[int, list[dict[str, Any]]] = {}
+        for i, q in enumerate(pos):
+            near = [k for k in keep if math.hypot(q["x"] - pos[k]["x"], q["y"] - pos[k]["y"]) < TWIN_M]
+            if not near:
+                keep.append(i)
+                continue
+            gap = math.hypot(q["x"] - pos[near[0]]["x"], q["y"] - pos[near[0]]["y"]) * 1000
+            twins.setdefault(near[0], []).append({"x": q["x"], "y": q["y"], "gap_mm": round(gap)})
+        if not twins:
+            piles.append(p)
+            continue
+        new = {old: k for k, old in enumerate(keep)}
+        groups = []
+        for g in p.get("connections") or []:
+            at = [new[i] for i in g.get("positions") or [] if i in new]
+            if at:
+                groups.append({**g, "positions": at, "count": len(at)})
+        kept = [{**pos[i], "twins": twins[i]} if i in twins else pos[i] for i in keep]
+        out = {**p, "positions": kept, "count": len(kept)}
+        if "connections" in p:
+            out["connections"] = groups
+        if p.get("tube"):
+            out["tube"] = {**p["tube"], "spacing_m": _spacing([(q["x"], q["y"]) for q in kept])}
+        piles.append(out)
+    return {**data, "piles": piles}
+
+
+TWIN_WORDS = "twin positions in the design data drawn and counted as one pile (to be put right in the model)"
+
+
+def _twin_words(p: dict[str, Any], i: int, where: bool = True) -> str:
+    """A position's twins in the design data: its mark, where it is and where they are ("KP-04 at X ... Y ...
+    also at X ... Y ... (10 mm away)"), or (``where`` False, in a part's own axes) only how far."""
+    q = p["positions"][i]
+    twins = q.get("twins") or []
+    mark = q.get("mark") or p["element"]
+    if not where:
+        return f"{mark} (" + ", ".join(f"a twin {_mm(t['gap_mm'])} mm away" for t in twins) + ")"
+    return f"{mark} at X {q['x']:+.3f} Y {q['y']:+.3f} also at " + ", ".join(
+        f"X {t['x']:+.3f} Y {t['y']:+.3f} ({_mm(t['gap_mm'])} mm away)" for t in twins
+    )
+
+
 def with_marks(data: dict[str, Any]) -> dict[str, Any]:
     """The bar file with each pile position's mark on it (``mark``), so a corner part's drawings, which
     take the piles turned into its axes, name them as the layout plan does."""
@@ -2381,7 +2445,7 @@ def _elevation_parts(
                 v.text((at[0], y - 3.2 * s), more, 0.8)
         if not sp and b.get("bars"):  # no links in the design: said where they would run
             words = "NO LINKS DESIGNED: CHECK"
-            v.leader((first, 0.0), (x_end - _tw(v, words), -H / 2 - 6 * s), words, 1.0)
+            v.leader((first + 300.0, -H / 2 + cover), (x_end - _tw(v, words), -H / 2 - 6 * s), words, 1.0)
         # The levels, right of the part.
         if top is not None:
             x = pb + (6 if pb > length - 1.0 else 9) * s
@@ -2408,6 +2472,13 @@ def _elevation_parts(
                 + ", ".join(sorted({_type_words(p) for _, p, _ in under}))
                 + " (pile layout plan)"
             )
+        twin = [
+            _twin_words(p, i, False)
+            for u, p, i in under
+            if pa - 1.0 <= u <= pb + 1.0 and p["positions"][i].get("twins")
+        ]
+        if twin:
+            v.caption.append(f"CHECK: {TWIN_WORDS}: " + ", ".join(twin))
         if low_heads and top is not None:
             v.caption.append(
                 f"Pile heads below the soffit ({top - H / 1000:+.2f}) as designed, to be checked: "
@@ -2986,6 +3057,9 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
             + "; ".join(f"{k} AT " + ", ".join(v) for k, v in by.items())
             + "."
         )
+    twin = [_twin_words(p, i) for p in piles for i, q in enumerate(p["positions"]) if q.get("twins")]
+    if twin:
+        notes.append(f"{TWIN_WORDS}: {'; '.join(twin)}.".upper())
     chars = max(30, int(max(tab_w, 90 * s) / (CHAR_W * TEXT_MM * 0.9 * s)))
     y = y_tab - th - 8 * s
     v.text((x_tab, y + 1.5 * s), "NOTES", 1.2)
@@ -5118,7 +5192,7 @@ def from_cages(
 ) -> dict[str, Any]:
     """The drawings of the bars in a Revit bar file (``design.export.pile_cages``); ``element``: only
     these elements (one name or several; empty: all). ``extra``: finished views to add (the bollards)."""
-    data = with_marks(without_outside(data))
+    data = with_marks(without_twins(without_outside(data)))
     views: list[View] = _layout_view(data, settings)
     for p in data["piles"]:
         views += _flagged(_pile_views(p, settings), p)
