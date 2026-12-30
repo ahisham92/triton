@@ -171,6 +171,9 @@ def fingerprint(project: Project, section: Section, workbook: dict[str, Any] | N
             own.pop("vertical_axis")  # the default: walls designed before it keep their hash
         if own.get("along_wall") == "shown":
             own.pop("along_wall")  # the default: walls designed before it keep their hash
+        if own.get("beta_b") == 0.8 and own.get("beta_d") == 0.55:
+            own.pop("beta_b")  # the defaults (U-piles only): walls designed before them keep their hash
+            own.pop("beta_d")
         if own.get("tube_forces") == "largest_together":
             own.pop("tube_forces")  # the default: combi walls designed before it keep their hash
         if own.get("punching_fix") == "bars":
