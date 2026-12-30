@@ -430,6 +430,7 @@ def _model(p: Project) -> dict:
         s.pop("user_cages", None)  # set on the Design tab, then checked
         s.pop("beam_cages", None)
         s.pop("slab_strips", None)
+        s.pop("drawn", None)  # a drawing's bars entered on the Design tab, then checked
         s.pop("clashes", None)  # the Clashes tab never changes the design
         s.pop("furniture", None)  # designed on its own tab, from the element design
         s.pop("site", None)  # seabed, water and soil as drawn in 3D
@@ -623,6 +624,7 @@ WORKBOOK_OWN = {
     "user_cages",
     "beam_cages",
     "slab_strips",
+    "drawn",
 }
 
 

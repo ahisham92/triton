@@ -30,6 +30,7 @@ _SECTION_OWN = {
     "user_cages",
     "beam_cages",
     "slab_strips",
+    "drawn",
     "clashes",
     "checks",
     "furniture",
@@ -224,7 +225,15 @@ def fingerprint(project: Project, section: Section, workbook: dict[str, Any] | N
             value = [value, PLATE_CHECK_RULE]
         if isinstance(element, DiaphragmWallInput):
             value = [value, WALL_CHECK_RULE]
-        parts[name] = _hash([value, sorted(each.items())] if each else value)
+        value = [value, sorted(each.items())] if each else value
+        # What is entered from a drawing counts only while it is checked: an element Triton designs keeps
+        # the hash it had before. The drawing's number changes no result.
+        drawn = {
+            k: d.model_dump(mode="json", exclude={"drawing", "use"})
+            for k, d in section.drawn.items()
+            if d.use and (k == name or k.startswith(f"{name} · "))
+        }
+        parts[name] = _hash([value, "as drawn", sorted(drawn.items())] if drawn else value)
     if project.approach is not None:
         rear = _rear_beam(section)
         parts[APPROACH] = _hash(

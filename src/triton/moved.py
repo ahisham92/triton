@@ -45,6 +45,7 @@ from .axes import in_global_directions, infer_axes, needs_directions, sag_factor
 from .design.grillage import Grid, Solver, Spring, actions, sample
 from .design.runner import run_section
 from .design.slabs import _map
+from .drawn_inputs import in_use
 from .materials import E_STRUCTURAL_STEEL, concrete
 from .project import (
     BeamCage,
@@ -804,7 +805,7 @@ def as_designed(section: Section, results: dict[str, Any]) -> tuple[Section, lis
 
     for p in results.get("piles") or []:
         name = p["element"]
-        if name in section.user_cages or name not in elements:
+        if name in section.user_cages or name not in elements or in_use(section.drawn, name):
             continue
         cage = cage_of(p.get("arrangement") if isinstance(p.get("arrangement"), dict) else None)
         if cage is None:
@@ -815,7 +816,7 @@ def as_designed(section: Section, results: dict[str, Any]) -> tuple[Section, lis
         user_cages[name] = cage
     for w in results.get("combi_walls") or []:
         name = w["element"]
-        if name in section.user_cages or name not in elements:
+        if name in section.user_cages or name not in elements or in_use(section.drawn, name):
             continue
         infill = w.get("infill") or {}
         cage = cage_of(infill.get("arrangement") if isinstance(infill.get("arrangement"), dict) else None)
@@ -826,6 +827,8 @@ def as_designed(section: Section, results: dict[str, Any]) -> tuple[Section, lis
     for b in results.get("beams") or []:
         key = b.get("key") or b["element"]
         if key in section.beam_cages or b["element"] not in elements:
+            continue
+        if in_use(section.drawn, key, b["element"]):  # checked as drawn: the drawing's bars stay
             continue
         c = b.get("cage") or {}
         try:
@@ -841,6 +844,11 @@ def as_designed(section: Section, results: dict[str, Any]) -> tuple[Section, lis
         key = d.get("key") or name
         slab = elements.get(name)
         if not isinstance(slab, SlabInput):
+            continue
+        if in_use(section.drawn, key, name):  # checked as drawn: only the strips stay where they are
+            mine = section.slab_strips.get(key) or SlabStrips()
+            lines = (d.get("strip_design") or {}).get("lines") or None
+            slab_strips[key] = mine.model_copy(update={"lines": lines})
             continue
         meshes = {}
         for layer, info in (d.get("layers") or {}).items():

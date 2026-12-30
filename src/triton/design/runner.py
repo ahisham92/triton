@@ -18,6 +18,7 @@ from ..alignment import (
     trim_ends,
 )
 from ..axes import in_global_directions, infer_axes, needs_directions, set_signs
+from ..drawn_inputs import in_use
 from ..elements import ElementType
 from ..forces import scale_forces
 from ..geometry import elements_geometry, section_geometry
@@ -334,7 +335,13 @@ def _design(
         count = element.count or len(positions) or 1
         if isinstance(element, CombiWallInput):
             wall = design_combi_wall(
-                name, element, with_main_bars(settings, element), own, section.user_cages.get(name), standard
+                name,
+                element,
+                with_main_bars(settings, element),
+                own,
+                section.user_cages.get(name),
+                standard,
+                in_use(section.drawn, name),
             )
             wall["notes"][:0] = notes
             wall["peaks"] = peaks
@@ -359,7 +366,13 @@ def _design(
             walls.append(wall)
             continue
         d = design_pile(
-            name, element, with_main_bars(settings, element), own, section.user_cages.get(name), standard
+            name,
+            element,
+            with_main_bars(settings, element),
+            own,
+            section.user_cages.get(name),
+            standard,
+            in_use(section.drawn, name),
         )
         d.notes[:0] = notes
         out = d.to_dict()
