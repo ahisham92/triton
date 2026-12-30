@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from typing import Any
 
 from .design.export import pile_cages
@@ -847,10 +847,86 @@ def _room_view(b: dict[str, Any], rm: dict[str, Any]) -> View:
 
 # --- slabs -------------------------------------------------------------------------------------------
 
+STOCK_MAX_MM = 12000.0  # the longest stock bar: zones of one strip are merged into one bar up to this length
+LABEL = 0.7  # the additional bars' labels on the slab plans (x 2.5 mm on paper)
+NOTE = 0.8  # leaders and notes on the slab sections
+CHAR = 0.9  # a character's width over the text's height, laying out the slab drawings' words (with room)
+
+
+def _text_box(it: dict[str, Any], char: float = 0.8) -> tuple[float, float, float, float]:
+    """A text's box (x0, y0, x1, y1), by the estimate box() makes: ``char`` x its height a character."""
+    (x, y), h = it["at"], it["h"]
+    w = char * h * len(it["text"])
+    if abs(it.get("rot", 0) - 90) < 1:  # reading upward: the letters stand to the left of ``at``
+        return (x - h, y, x, y + w)
+    return (x, y, x + w, y + h)
+
+
+def text_boxes(
+    items: list[dict[str, Any]], skip: Collection[str] = ("bp", "frame"), char: float = 0.8
+) -> list[tuple[tuple[float, float, float, float], str]]:
+    """Every text of a drawing (inside families and dimensions too, as AutoCAD draws them) with its box;
+    items with a ``role`` in ``skip`` left out (the base point is for copying in CAD only)."""
+    out = []
+    for it in items:
+        if it.get("role") in skip:
+            continue
+        if "fallback" in it:
+            out += text_boxes(it["fallback"], skip, char)
+        elif it["type"] == "text":
+            out.append((_text_box(it, char), it["text"]))
+    return out
+
+
+def _hit(a: tuple[float, ...], b: tuple[float, ...], gap: float = 0.0) -> bool:
+    """Whether two boxes overlap, or come closer than ``gap``."""
+    e = 1e-6
+    return a[0] < b[2] + gap - e and b[0] < a[2] + gap - e and a[1] < b[3] + gap - e and b[1] < a[3] + gap - e
+
+
+def text_overlaps(items: list[dict[str, Any]], gap: float = 0.0) -> list[tuple[str, str]]:
+    """The texts of a drawing that overlap (or come closer than ``gap`` mm): pairs of their words. Empty:
+    every word can be read."""
+    boxes = sorted(text_boxes(items), key=lambda b: b[0][0])
+    out = []
+    for i, (a, ta) in enumerate(boxes):
+        for b, tb in boxes[i + 1 :]:
+            if b[0] > a[2] + gap:
+                break
+            if _hit(a, b, gap):
+                out.append((ta, tb))
+    return out
+
+
+def _clear_spot(
+    bb: tuple[float, float, float, float],
+    taken: list[tuple[float, float, float, float]],
+    region: tuple[float, float, float, float],
+    prefer: tuple[float, float],
+    step: float,
+    gap: float = 0.0,
+) -> tuple[float, float] | None:
+    """How far to move a thing whose box is ``bb`` so it stays inside ``region``, clear of every box in
+    ``taken`` by ``gap``: the move nearest to ``prefer`` on a grid of ``step``. None: no room."""
+    nx = int((region[2] - region[0] - (bb[2] - bb[0])) // step) + 1
+    ny = int((region[3] - region[1] - (bb[3] - bb[1])) // step) + 1
+    if nx <= 0 or ny <= 0:
+        return None
+    moves = [
+        (region[0] - bb[0] + i * step, region[1] - bb[1] + j * step) for i in range(nx) for j in range(ny)
+    ]
+    moves.sort(key=lambda m: (m[0] - prefer[0]) ** 2 + (m[1] - prefer[1]) ** 2)
+    for dx, dy in moves:
+        b = (bb[0] + dx, bb[1] + dy, bb[2] + dx, bb[3] + dy)
+        if not any(_hit(b, t, gap) for t in taken):
+            return dx, dy
+    return None
+
 
 def _manhole_view(d: dict[str, Any], m: dict[str, Any]) -> View:
-    """A manhole in plan (mm from its centre): the opening, the trimmer bars each side and the corner
-    diagonals. Top and bottom trimmers are the same lines; the text gives both."""
+    """A manhole in plan (mm from its centre; the berth left to right, the sea at the bottom, as every plan):
+    the opening, the trimmer bars each side and the corner diagonals. Top and bottom trimmers are the same
+    lines; the text gives both."""
     v = View(
         f"{d['element']} - {m['name']}",
         f"{d['element']}: {m['name']} in plan",
@@ -858,10 +934,11 @@ def _manhole_view(d: dict[str, Any], m: dict[str, Any]) -> View:
         d["element"],
         base_text="the opening's centre",
     )
-    a, b = m["size_x_mm"] / 2, m["size_y_mm"] / 2
-    v.rect("concrete", (-a, -b), (a, b))
-    v.dim((-a, -b), (a, -b), -3 * v.scale)
-    v.dim((-a, b), (-a, -b), -3 * v.scale)
+    v.group = "slab"
+    a, b = m["size_x_mm"] / 2, m["size_y_mm"] / 2  # half the opening in X and in Y
+    v.rect("concrete", plan_pt(-a, -b), plan_pt(a, b))
+    v.dim(plan_pt(a, -b), plan_pt(a, b), -3 * v.scale)
+    v.dim(plan_pt(a, -b), plan_pt(-a, -b), 3 * v.scale)
     lines = []
     for along, faces in m["trimmers"].items():
         t = faces["top"] if faces["top"]["count"] >= faces["bottom"]["count"] else faces["bottom"]
@@ -870,13 +947,13 @@ def _manhole_view(d: dict[str, Any], m: dict[str, Any]) -> View:
         for side in (1, -1):
             for k in range(t["count"]):
                 off = side * ((b if along == "X" else a) + 75 + k * gap)
-                if along == "X":
-                    v.line(bar_key(t["phi"]), (-half, off), (half, off))
+                if along == "X":  # in X direction, beside the opening's sides along the berth
+                    v.line(bar_key(t["phi"]), plan_pt(-half, off), plan_pt(half, off))
                 else:
-                    v.line(bar_key(t["phi"]), (off, -half), (off, half))
+                    v.line(bar_key(t["phi"]), plan_pt(off, -half), plan_pt(off, half))
         lines.append(
-            f"Along {along}: top {faces['top']['count']}Ø{faces['top']['phi']}, bottom "
-            f"{faces['bottom']['count']}Ø{faces['bottom']['phi']} each side, {_mm(t['length_mm'])} long"
+            f"IN {along} DIRECTION: top {faces['top']['count']}ø{faces['top']['phi']}, bottom "
+            f"{faces['bottom']['count']}ø{faces['bottom']['phi']} each side, L = {_mm(t['length_mm'])}"
         )
     dg = m.get("diagonals") or {}
     if dg.get("phi"):
@@ -885,8 +962,15 @@ def _manhole_view(d: dict[str, Any], m: dict[str, Any]) -> View:
             for sy in (1, -1):
                 cx, cy = sx * (a + 100), sy * (b + 100)
                 # Square to the line from the opening's centre through the corner.
-                v.line(bar_key(dg["phi"]), (cx - r, cy + r * sx * sy), (cx + r, cy - r * sx * sy))
-    v.caption.append(f"Opening {_mm(2 * a)} x {_mm(2 * b)} at X {m.get('x_m', 0):g}, Y {m.get('y_m', 0):g} m")
+                v.line(
+                    bar_key(dg["phi"]),
+                    plan_pt(cx - r, cy + r * sx * sy),
+                    plan_pt(cx + r, cy - r * sx * sy),
+                )
+    _axes_key(v, (box(v.items)[2] + 4 * v.scale, box(v.items)[1]))
+    v.caption.append(
+        f"Opening {_mm(2 * a)} (X) x {_mm(2 * b)} (Y) at X {m.get('x_m', 0):g}, Y {m.get('y_m', 0):g} m"
+    )
     v.caption += lines + ([dg["diagonals"]] if dg.get("diagonals") else [])
     return v
 
@@ -908,16 +992,105 @@ def _add_length(span: float, phi: float, st: DrawingSettings) -> float:
     return math.ceil((span + 2 * st.lap_factor * phi) / 100.0 - 1e-9) * 100.0
 
 
+def _drawn_zones(zones: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """With column and field strips, only the strips' zones (and the punching bars over the heads)."""
+    if any(z.get("strip") for z in zones):
+        return [z for z in zones if z.get("strip") or z.get("punching")]
+    return zones
+
+
+def _first_layer(zones: list[dict[str, Any]]) -> int:
+    """A face's first layer of additional bars: its labels carry no layer name, the further layers do."""
+    return min(
+        (
+            lay["layer"]
+            for z in zones
+            if not z.get("punching")
+            for lay in z["layers"]
+            for b in lay["bars"]
+            if not (lay["layer"] == 1 and b["kind"] == "mesh")
+        ),
+        default=1,
+    )
+
+
+def _bar_sets(
+    zones: list[dict[str, Any]], along: str, st: DrawingSettings, first: int | None = None
+) -> list[dict[str, Any]]:
+    """The additional bars of a face, a set per zone, layer and bar (mm: ``span`` along the bars,
+    ``across`` them). Within one strip (or zone row) zones that touch end to end with the same bars (layer,
+    Ø, spacing) are one set, one longer bar, as long as it stays within the longest stock bar."""
+    if first is None:
+        first = _first_layer(zones)
+    raw = []
+    for z in zones:
+        xs = [x * 1000 for x in z["x_m"]]
+        ys = [y * 1000 for y in z["y_m"]]
+        span, across = (xs, ys) if along == "X" else (ys, xs)
+        for lay in z["layers"]:
+            for b in lay["bars"]:
+                if lay["layer"] == 1 and b["kind"] == "mesh":
+                    continue  # the mesh: drawn by hand
+                raw.append(
+                    {
+                        "span": [min(span), max(span)],
+                        "across": [min(across), max(across)],
+                        "layer": lay["layer"],
+                        "phi": b["diameter_mm"],
+                        "sp": b["spacing_mm"] or 150.0,
+                        "kind": b["kind"],
+                        "strip": z.get("strip") or "",
+                        "punching": bool(z.get("punching")),
+                        "z": lay.get("above_soffit_mm"),
+                    }
+                )
+    groups: dict[tuple, list[dict[str, Any]]] = {}
+    for s in raw:
+        key = (round(s["across"][0]), round(s["across"][1]), s["strip"], s["punching"])
+        groups.setdefault(key + (s["layer"], s["phi"], s["sp"], s["kind"]), []).append(s)
+    out: list[dict[str, Any]] = []
+    for g in groups.values():
+        g.sort(key=lambda s: s["span"][0])
+        cur: dict[str, Any] | None = None
+        for s in g:
+            if (
+                cur
+                and abs(s["span"][0] - cur["span"][1]) < 1.0
+                and _add_length(s["span"][1] - cur["span"][0], s["phi"], st) <= STOCK_MAX_MM
+            ):
+                cur["span"][1] = s["span"][1]
+                cur["zones"] += 1
+            else:
+                cur = {**s, "span": list(s["span"]), "zones": 1}
+                out.append(cur)
+    for s in out:
+        s["L"] = _add_length(s["span"][1] - s["span"][0], s["phi"], st)
+        s["name"] = layer_name(s["layer"])
+        s["suffix"] = "(PUNCHING)" if s["punching"] else (s["name"] if s["layer"] > first else "")
+    out.sort(key=lambda s: (s["across"][0], s["span"][0], s["layer"]))
+    return out
+
+
+def _add_words(s: dict[str, Any]) -> tuple[str, str, str]:
+    """An additional bar's label as the office writes it: two lines ("ø16 @150", "L = 4000 (ADD.)") and
+    the same on one line, the layer named past the first ("ø32 @150 L = 7400 (ADD.) L2")."""
+    one = f"ø{_mm(s['phi'])} @{_mm(s['sp'])}"
+    two = f"L = {_mm(s['L'])} (ADD.)"
+    tail = f" {s['suffix']}" if s["suffix"] else ""
+    return one + tail, two, f"{one} {two}{tail}"
+
+
 def _plan_context(
     v: View,
     box: tuple[float, float, float, float],
     piles: list[dict[str, Any]],
     beams: list[dict[str, Any]],
-) -> None:
-    """What the office shows under the bars of a slab plan: the piles with their grid lines (dash-dot in
-    the office; the zones layer here) and the beams at the slab's edges."""
+) -> tuple[list[float], list[float]]:
+    """What the office shows under the bars of a slab plan, drawn as every plan (``plan_pt``: the berth
+    left to right, the sea at the bottom): the piles with their grid lines (dash-dot in the office; the
+    zones layer here) and the beams at the slab's edges, named. Returns the grid lines' X and Y (mm)."""
     X0, Y0, X1, Y1 = box
-    m = 1500.0
+    m, g = 1500.0, 1000.0  # piles this far past the slab are drawn; grid lines run this far past it
     xs: set[float] = set()
     ys: set[float] = set()
     for p in piles:
@@ -926,26 +1099,37 @@ def _plan_context(
         for q in p.get("positions") or []:
             x, y = q["x"] * 1000, q["y"] * 1000
             if X0 - m <= x <= X1 + m and Y0 - m <= y <= Y1 + m:
-                v.circle("concrete", (x, y), p["diameter_mm"] / 2)
+                v.circle("concrete", plan_pt(x, y), p["diameter_mm"] / 2)
                 xs.add(round(x))
                 ys.add(round(y))
-    for x in sorted(xs):
-        v.line("zones", (x, Y0 - m), (x, Y1 + m))
-    for y in sorted(ys):
-        v.line("zones", (X0 - m, y), (X1 + m, y))
+    for x in sorted(xs):  # a row of piles along the berth: across the sheet
+        v.line("zones", plan_pt(x, Y0 - g), plan_pt(x, Y1 + g))
+    for y in sorted(ys):  # a line of piles across the quay: up the sheet
+        v.line("zones", plan_pt(X0 - g, y), plan_pt(X1 + g, y))
+    s = v.scale
     for b in beams:
         c, w = (b.get("centre_m") or 0.0) * 1000, b.get("width_mm") or 0.0
-        s0, s1 = (b.get("start_m") or 0.0) * 1000, (b.get("end_m") or 0.0) * 1000
+        lo, hi = (Y0, Y1) if b.get("along") == "Y" else (X0, X1)
+        s0 = b["start_m"] * 1000 if b.get("start_m") is not None else lo
+        s1 = b["end_m"] * 1000 if b.get("end_m") is not None else hi
+        s0, s1 = max(min(s0, s1), lo), min(max(s0, s1), hi)
+        if not w or s1 <= s0:
+            continue
+        words = b["element"].upper()
         if b.get("along") == "Y" and X0 - m <= c <= X1 + m:
-            v.rect("concrete", (c - w / 2, max(s0, Y0)), (c + w / 2, min(s1, Y1)))
-            v.text((c - w / 2 + v.scale, (Y0 + Y1) / 2), b["element"].upper(), 0.8, 90)
+            v.rect("concrete", plan_pt(c - w / 2, s0), plan_pt(c + w / 2, s1))
+            h = TEXT_MM * 0.9 * s
+            v.text((s0 + 0.2 * (s1 - s0), -c - h / 2), words, 0.9)
         elif b.get("along") == "X" and Y0 - m <= c <= Y1 + m:
-            v.rect("concrete", (max(s0, X0), c - w / 2), (min(s1, X1), c + w / 2))
-            v.text(((X0 + X1) / 2, c - w / 2 + v.scale), b["element"].upper(), 0.8)
+            v.rect("concrete", plan_pt(s0, c - w / 2), plan_pt(s1, c + w / 2))
+            h = TEXT_MM * 0.9 * s
+            v.text((c + h / 2, -s1 + 0.2 * (s1 - s0)), words, 0.9, 90)
+    return sorted(xs), sorted(ys)
 
 
 def _mesh_symbol(v: View, at: tuple[float, float], phi: float, sp: float, face: str, along: str) -> None:
-    """The office's mesh note: a hatched circle (lines the way the bars run) and "ø16 mm @ 150 (BOT)"."""
+    """The office's mesh note: a circle hatched the way the bars run on the plan (bars in X direction
+    run up the sheet) and "ø16 mm @ 150 (BOT)" / "IN X DIRECTION" under it."""
     r = 5 * v.scale
     cx, cy = at
     v.circle(bar_key(phi), at, r)
@@ -953,14 +1137,353 @@ def _mesh_symbol(v: View, at: tuple[float, float], phi: float, sp: float, face: 
         t = k * r / 5
         h = math.sqrt(max(r * r - t * t, 0.0))
         if along == "X":
-            v.line(bar_key(phi), (cx - h, cy + t), (cx + h, cy + t))
-        else:
             v.line(bar_key(phi), (cx + t, cy - h), (cx + t, cy + h))
+        else:
+            v.line(bar_key(phi), (cx - h, cy + t), (cx + h, cy + t))
     w1 = f"ø{_mm(phi)} mm @ {_mm(sp)} ({'BOT' if face == 'bottom' else 'TOP'})"
     w2 = f"IN {along} DIRECTION"
     for i, words in enumerate((w1, w2)):
-        tw = 0.8 * TEXT_MM * 0.9 * v.scale * len(words)
-        v.text((cx - tw / 2, cy - r - (2.8 + 2.8 * i) * v.scale), words, 0.9)
+        tw = CHAR * TEXT_MM * 0.9 * v.scale * len(words)
+        v.text((cx - tw / 2, cy - r - (3.0 + 2.8 * i) * v.scale), words, 0.9)
+
+
+def _arrow(v: View, a: tuple[float, float], b: tuple[float, float]) -> None:
+    """A line from a with an arrow head at b."""
+    v.line("zones", a, b)
+    length = math.dist(a, b)
+    ux, uy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
+    t = 1.5 * v.scale
+    for sgn in (1, -1):
+        v.line("zones", b, (b[0] - t * ux - sgn * 0.5 * t * uy, b[1] - t * uy + sgn * 0.5 * t * ux))
+
+
+def _axes_key(v: View, at: tuple[float, float]) -> None:
+    """The model axes as every plan has them, the key's corner at ``at`` (its top left): X down the sheet,
+    towards the sea; Y to the right, along the berth."""
+    s = v.scale
+    o = (at[0] + 1.5 * s, at[1] - 1.5 * s)
+    _arrow(v, o, (o[0] + 9 * s, o[1]))
+    _arrow(v, o, (o[0], o[1] - 9 * s))
+    v.circle("zones", o, 0.5 * s)
+    v.text((o[0] + 10 * s, o[1] - 1.0 * s), "Y", 0.9)
+    v.text((o[0] + 1.2 * s, o[1] - 10.5 * s), "X (SEA)", 0.9)
+
+
+def _plan_frame(v: View, slab: tuple[float, float, float, float]) -> None:
+    """Round a slab plan: the sea side marked under it, the slab's length and width dimensioned and the
+    axes key at its bottom right."""
+    X0, Y0, X1, Y1 = slab
+    s = v.scale
+    x0, yb, x1, _ = box(v.items)
+    words = "SEA SIDE"
+    v.text(((Y0 + Y1) / 2 - 0.4 * TEXT_MM * s * len(words), yb - 4.5 * s), words, 1.0)
+    v.dim((Y0, yb - 6 * s), (Y1, yb - 6 * s), -4 * s)
+    v.dim((x1 + 2 * s, -X1), (x1 + 2 * s, -X0), -3 * s)
+    b = box(v.items)
+    _axes_key(v, (b[2] - 14 * s, b[1] - 2 * s))
+
+
+def _place_sets(
+    v: View,
+    sets: list[dict[str, Any]],
+    vertical: bool,
+    fam: str,
+    face: str,
+    avoid: Collection[float] = (),
+) -> list[tuple[float, float, float, float]]:
+    """The additional bars of a plan, as the office's RFT_ADD family draws them: per set one bar of its
+    length through its zone, the strip's width it is spread over (a line with ticks) and its label along
+    the bar. Sets whose lengths overlap in a strip sit side by side across it, each in its own share; a
+    label too long for its zone runs on along its bar where that is clear, and one that finds no room
+    goes to a clear spot with a leader. ``vertical``: the bars run up the sheet (in X direction);
+    ``avoid``: grid lines along the bars (their place across), kept off the bar and its words. Returns the
+    boxes the bars and labels take."""
+    s = v.scale
+    h = TEXT_MM * LABEL * s
+    up = -1.0 if vertical else 1.0  # where a label's letters stand from its baseline, across the bar
+    rot = 90.0 if vertical else 0.0
+
+    def at(u: float, w: float) -> tuple[float, float]:
+        """A point on the sheet from u along the bars and w across them."""
+        return (w, u) if vertical else (u, w)
+
+    def thin(p: tuple[float, float], q: tuple[float, float]) -> tuple[float, float, float, float]:
+        e = 0.3 * h
+        return (min(p[0], q[0]) - e, min(p[1], q[1]) - e, max(p[0], q[0]) + e, max(p[1], q[1]) + e)
+
+    def words_at(x: dict[str, Any], label: list[str], start: float) -> list[dict[str, Any]]:
+        """A label's lines from ``start`` along the bar, the last line next to it."""
+        w_bar = x["w_bar"](label)
+        return [
+            {
+                "type": "text",
+                "at": list(at(start, w_bar + up * (0.4 + 1.4 * j) * h)),
+                "text": t,
+                "h": h,
+                "rot": rot,
+            }
+            for j, t in enumerate(reversed(label))
+        ]
+
+    def clear_of(texts: list[dict[str, Any]]) -> bool:
+        return not any(_hit(_text_box(t, CHAR), b, 0.2 * h) for t in texts for b in taken)
+
+    def put(x: dict[str, Any], label: list[str], texts: list[dict[str, Any]], dist_u: float) -> None:
+        x.update(label=label, texts=texts, dist_u=dist_u, mode="put")
+        taken.extend(_text_box(t, CHAR) for t in texts)
+
+    taken = [b for b, _ in text_boxes(v.items, char=CHAR)]
+    region = box(v.items)
+    region = [region[0] - 30 * s, region[1] - 30 * s, region[2] + 30 * s, region[3] + 30 * s]
+    # Across: each set's share of its strip, the bar and its words in it clear of the grid lines.
+    strips: dict[tuple[int, int], list[dict[str, Any]]] = {}
+    for x in sets:
+        (s0, s1), (a0, a1) = x["span"], x["across"]
+        x["u"], x["w"] = ((-s1, -s0), (a0, a1)) if vertical else ((s0, s1), (-a1, -a0))
+        strips.setdefault((round(x["w"][0]), round(x["w"][1])), []).append(x)
+    for key in sorted(strips):
+        group = sorted(strips[key], key=lambda x: (x["u"][0], x["layer"]))
+        w0, w1 = group[0]["w"]
+        clusters: list[list[dict[str, Any]]] = []
+        for x in group:
+            if clusters and x["u"][0] < max(y["u"][1] for y in clusters[-1]) - 1.0:
+                clusters[-1].append(x)
+            else:
+                clusters.append([x])
+        for cl in clusters:
+            slots: list[list[dict[str, Any]]] = []
+            for x in sorted(cl, key=lambda x: (x["layer"], x["u"][0])):
+                k = next(
+                    (
+                        i
+                        for i, sl in enumerate(slots)
+                        if all(x["u"][0] >= y["u"][1] - 1.0 or x["u"][1] <= y["u"][0] + 1.0 for y in sl)
+                    ),
+                    len(slots),
+                )
+                if k == len(slots):
+                    slots.append([])
+                slots[k].append(x)
+                x["slot"] = k
+            cell = (w1 - w0) / len(slots)
+            room = 2 if cell >= 3.6 * h else 1 if cell >= 2.2 * h else 0  # label lines side by side
+            for x in cl:
+                one, two, single = _add_words(x)
+                mid = w0 + (x["slot"] + 0.5) * cell
+                share = (w0 + x["slot"] * cell, w0 + (x["slot"] + 1) * cell)
+
+                def w_bar(label: list[str], mid: float = mid, share: tuple = share) -> float:
+                    """Where the bar goes across: it and its words mid share, off the grid lines."""
+                    c = 1.4 * h * len(label)
+
+                    def clear(dw: float) -> bool:
+                        lo, hi = mid + dw - c / 2 - 0.4 * h, mid + dw + c / 2 + 0.4 * h
+                        return share[0] <= lo and hi <= share[1] and not any(lo < a < hi for a in avoid)
+
+                    moves = [0.0] + sorted(
+                        (
+                            d
+                            for a in avoid
+                            for d in (a + 0.4 * h - (mid - c / 2), a - 0.4 * h - (mid + c / 2))
+                        ),
+                        key=abs,
+                    )
+                    return mid + next((d for d in moves if clear(d)), 0.0) - up * c / 2
+
+                x.update(
+                    mid=mid,
+                    w_bar=w_bar,
+                    uc=sum(x["u"]) / 2,
+                    labels=[[one, two], [single]][2 - room :] if room else [],
+                    label=[single],
+                    texts=[],
+                    dist_u=x["u"][1] - 0.5 * h,
+                    mode="",
+                )
+    # Along: the labels that fit their zone first (two lines, else one), then those that run on along
+    # their bar past the zone's end, then leaders to a clear spot.
+    for x in sets:
+        u0, u1 = x["u"]
+        lo, hi = u0 + 0.5 * h, u1 - 1.0 * h  # clear of the bar's end and its spread line
+        for label in x["labels"]:
+            tl = CHAR * h * max(len(t) for t in label)
+            texts = words_at(x, label, (lo + hi) / 2 - tl / 2)
+            if tl <= hi - lo and clear_of(texts):
+                put(x, label, texts, u1 - 0.5 * h)
+                break
+    for x in sets:
+        if x["mode"]:
+            continue
+        (u0, u1), b0, b1 = x["u"], x["uc"] - x["L"] / 2 + 0.5 * h, x["uc"] + x["L"] / 2 - 0.5 * h
+        for label in x["labels"]:
+            tl = CHAR * h * max(len(t) for t in label)
+            for start, dist_u in ((u0 + 1.0 * h, u0 + 0.4 * h), (u1 - 1.0 * h - tl, u1 - 0.4 * h)):
+                texts = words_at(x, label, start)
+                if b0 <= start and start + tl <= b1 and clear_of(texts):
+                    put(x, label, texts, dist_u)
+                    break
+            if x["mode"]:
+                break
+    for x in sets:
+        if x["mode"]:
+            continue
+        x["mode"] = "leader"  # no room by the bar: the words where they are clear, a leader to the bar
+        tip = at(x["uc"], x["w_bar"]([]))
+        tw = CHAR * h * len(x["label"][0])
+        bb = (0.0, -0.6 * s, tw, h)
+        move = _clear_spot(bb, taken, tuple(region), (tip[0] + 2 * s, tip[1] + 2 * s), 1.5 * s, h)
+        x["spot"] = move if move is not None else (region[2], tip[1])
+        taken.append((x["spot"][0], x["spot"][1] - 0.6 * s, x["spot"][0] + tw, x["spot"][1] + h))
+    # Each set drawn as the family draws it (its fallback), and the family.
+    lines: list[tuple[float, float, float, float]] = []
+    for x in sets:
+        L, phi, uc, ud = x["L"], x["phi"], x["uc"], x["dist_u"]
+        w_bar = x["w_bar"](x["label"] if x["mode"] == "put" else [])
+        w0, w1 = x["w"]
+        fb = v.sub()
+        fb.line(bar_key(phi), at(uc - L / 2, w_bar), at(uc + L / 2, w_bar))
+        fb.line("zones", at(ud, w0), at(ud, w1))
+        t = 0.6 * s
+        for w in (w0, w1):
+            fb.line("zones", at(ud - t, w - t), at(ud + t, w + t))
+        lines += [thin(at(uc - L / 2, w_bar), at(uc + L / 2, w_bar)), thin(at(ud, w0), at(ud, w1))]
+        for it in x["texts"]:
+            fb.text(tuple(it["at"]), it["text"], LABEL, rot)
+        if x["mode"] == "leader":
+            fb.leader(at(uc, w_bar), x["spot"], x["label"][0], LABEL)
+        strip = {"column": " C.S.", "field": " F.S."}.get(x["strip"], "")
+        a0, a1 = x["across"]
+        count = len(_grid(a0, a1, x["sp"], a0 + x["sp"] / 2))
+        dist = w1 - w0
+        params = [
+            P("L", mm=L),
+            P("Spacing", mm=x["sp"]),
+            P("Diameter", mm=phi),
+            P("Distribution|Distribution Length", mm=dist),
+            P("Top No.", n=x["layer"]),
+            P("TOP REINF.", n=1 if face == "top" else 0),
+            P("Comments", text=f"{count} bars, {x['name']}{strip}"),
+            *({**P(k, n=0), "only": "yesno"} for k in HOOKS),
+        ]
+        v.family(
+            fam,
+            at(uc, x["mid"]),
+            params,
+            fb,
+            align="center",
+            expect=(dist, L) if vertical else (L, dist),
+        )
+    return taken + lines
+
+
+def _slab_plan(
+    d: dict[str, Any],
+    face: str,
+    along: str,
+    faces: list[dict[str, Any]],
+    piles: list[dict[str, Any]],
+    beams: list[dict[str, Any]],
+    st: DrawingSettings,
+    base: tuple[float, float],
+    base_text: str,
+) -> View:
+    """One face's bars in one direction, as SC-201's plans: the berth left to right and the sea at the
+    bottom, so bars in X direction run up the sheet; the strips' widths along the top, the mesh by its
+    symbol, each set of additional bars by the RFT_ADD family (HL horizontal on the plan, VL vertical)."""
+    X0, X1 = (x * 1000 for x in d["box_m"]["X"])
+    Y0, Y1 = (y * 1000 for y in d["box_m"]["Y"])
+    m = "M11" if along == "X" else "M22"
+    vertical = along == "X"
+    v = View(
+        f"{d['element']} - {face} plan {m}",
+        f"{d['element']}: typical slab {face} reinforcement plan - {m} bars in {along} direction",
+        100,
+        d["element"],
+        base,
+        base_text,
+    )
+    s = v.scale
+    v.rect("concrete", plan_pt(X0, Y0), plan_pt(X1, Y1))
+    gx, gy = _plan_context(v, (X0, Y0, X1, Y1), piles, beams)
+    for j in d.get("construction_joints") or []:
+        ln = j.get("line") or {}
+        if ln.get("along") != along or ln.get("at_m") is None or not ln.get("range_m"):
+            continue
+        c = ln["at_m"] * 1000
+        r0, r1 = (t * 1000 for t in ln["range_m"])
+
+        def pt(a: float, b: float) -> tuple[float, float]:
+            """A point a along the bars (model mm) and b across them."""
+            return plan_pt(a, b) if along == "X" else plan_pt(b, a)
+
+        v.line("zones", pt(c, r0), pt(c, r1))
+        for x in j["additional"]:
+            half = x.get("length_m", 0) * 500
+            s0 = (x["from_m"] if x.get("from_m") is not None else ln["range_m"][0]) * 1000
+            s1 = (x["to_m"] if x.get("to_m") is not None else ln["range_m"][1]) * 1000
+            for g in _grid(s0, s1, x["spacing_mm"], s0 + x["spacing_mm"] / 4):
+                v.line(bar_key(x["diameter_mm"]), pt(c - half, g), pt(c + half, g))
+        words = "; ".join(x["label"] for x in j["additional"]) or "no additional bars"
+        p = pt(c, min(r0, r1))
+        v.text((p[0] + 2 * s, p[1] + 2 * s), f"Construction joint: {words}", 0.8)
+    sets: list[dict[str, Any]] = []
+    for f in faces:
+        sets += _bar_sets(_drawn_zones(f["zones"]), along, st, _first_layer(f["zones"]))
+    # The strips' widths along the plan's top edge (or its left edge for bars across the sheet), as SC-201.
+    strips = sorted({(round(x["across"][0]), round(x["across"][1]), x["strip"]) for x in sets if x["strip"]})
+    bx = box(v.items)
+    hd = TEXT_MM * 0.9 * s
+    for a0, a1, kind in strips:
+        tag = "C.S." if kind == "column" else "F.S."
+        tw = CHAR * TEXT_MM * 0.8 * s * len(tag)
+        if vertical:
+            y = bx[3] + 1 * s
+            v.dim((a0, y), (a1, y), 3 * s, _mm(a1 - a0))
+            v.text(((a0 + a1) / 2 - tw / 2, y + 3.6 * s + hd + 0.6 * s), tag, 0.8)
+        else:
+            x0 = bx[0] - 1 * s
+            v.dim((x0, -a1), (x0, -a0), 3 * s, _mm(a1 - a0))
+            wd = CHAR * hd * len(_mm(a1 - a0))
+            v.text((x0 - 3.8 * s - wd - 1.0 * s - tw, (-a1 - a0) / 2), tag, 0.8)
+    fam = st.additional_bars_y_family if vertical else st.additional_bars_x_family
+    taken = _place_sets(v, sets, vertical, fam, face, gy if vertical else [-x for x in gx])
+    taken += [tuple(box([it])) for it in v.items if it["type"] == "circle"]  # the piles
+    e = 0.3 * TEXT_MM * s
+    taken += [(-1e9, -x - e, 1e9, -x + e) for x in gx] + [(y - e, -1e9, y + e, 1e9) for y in gy]  # grid
+    # The mesh's symbol where the plan is clear (beside it if it is not).
+    sx0, sy0 = plan_pt(X1, Y0)
+    sx1, sy1 = plan_pt(X0, Y1)
+    inside = (min(sx0, sx1) + s, min(sy0, sy1) + s, max(sx0, sx1) - s, max(sy0, sy1) - s)
+    mesh_text = []
+    for f in faces:
+        sub = v.sub()
+        _mesh_symbol(
+            sub,
+            (0.0, 0.0),
+            f["mesh"].get("diameter_mm") or 0,
+            f["mesh"].get("spacing_mm") or 150.0,
+            face,
+            along,
+        )
+        bb = tuple(box(sub.items))
+        centre = ((inside[0] + inside[2]) / 2, (inside[1] + inside[3]) / 2)
+        move = _clear_spot(bb, taken, inside, centre, 2.5 * s, 1.0 * s)
+        if move is None:
+            b = box(v.items)
+            move = (b[2] + 8 * s - bb[0], centre[1])
+        v.merge(sub, *move)
+        taken.append((bb[0] + move[0], bb[1] + move[1], bb[2] + move[0], bb[3] + move[1]))
+        layers = " + ".join(f"{layer_name(lay['layer'])} {lay['text']}" for lay in f["mesh"]["layers"])
+        mesh_text.append(f"Mesh in {along} direction ({m}): {layers}, cover {_mm(f.get('cover_mm') or 0)}")
+    _plan_frame(v, (X0, Y0, X1, Y1))
+    side = "VL, vertical" if vertical else "HL, horizontal"
+    v.caption += mesh_text + [
+        f"Additional bars: the office RFT_ADD family ({side} on the plan), one per strip and bar set",
+        f"Zones of a strip with the same bars are one bar (up to {STOCK_MAX_MM / 1000:g} m long): "
+        f"L = length + 2 x {st.lap_factor:g}ø, rounded up to 100 mm",
+        "Mesh drawn by hand to suit the plan. X towards the sea (down the sheet), Y to the right (the berth)",
+    ]
+    return v
 
 
 def _slab_views(
@@ -969,191 +1492,28 @@ def _slab_views(
     st: DrawingSettings,
     beams: list[dict[str, Any]] | None = None,
 ) -> list[View]:
+    """A slab's drawings: a plan per face and direction, the long sections at a piles strip and between
+    piles strips, the connection to a pile and the shear links, all on the slab sheets."""
     bx = d.get("box_m") or {}
     if not bx.get("X") or not bx.get("Y"):
         return []
+    beams = beams or []
     X0, X1 = (v * 1000 for v in bx["X"])
     Y0, Y1 = (v * 1000 for v in bx["Y"])
     inside = X0 <= 0 <= X1 and Y0 <= 0 <= Y1
-    base = (0.0, 0.0) if inside else (X0, Y0)
+    base = (0.0, 0.0) if inside else plan_pt(X1, Y0)
     base_text = (
-        "the model origin (X 0, Y 0)" if inside else f"the slab corner X {X0 / 1000:g}, Y {Y0 / 1000:g}"
+        "the model origin (X 0, Y 0)"
+        if inside
+        else f"the slab's corner on the sea side, X {X1 / 1000:g}, Y {Y0 / 1000:g}"
     )
     views = []
-    # One plan per face and moment direction, as Ahmed reads them: M11 bars run along X, M22 along Y.
-    for face, bars_along in (("bottom", "X"), ("bottom", "Y"), ("top", "X"), ("top", "Y")):
-        faces = [f for f in d["faces"] if f["face"] == face and f["bars_along"] == bars_along]
-        if not faces:
-            continue
-        m = "M11" if bars_along == "X" else "M22"
-        v = View(
-            f"{d['element']} - {face} plan {m}",
-            f"{d['element']}: {face} reinforcement plan - {m} bars (along {bars_along})",
-            100,
-            d["element"],
-            base,
-            base_text,
-        )
-        v.rect("concrete", (X0, Y0), (X1, Y1))
-        _plan_context(v, (X0, Y0, X1, Y1), piles, beams or [])
-        mesh_text = []
-        for i, f in enumerate(faces):
-            along = f["bars_along"]  # the direction the bars run
-            s_mesh = f["mesh"].get("spacing_mm") or 150.0
-            lo = Y0 if along == "X" else X0
-
-            def draw(
-                w: View,
-                phi: float,
-                spacing: float,
-                offset: float,
-                span: tuple[float, float],
-                across: tuple[float, float],
-                lo: float = lo,
-                along: str = along,
-            ) -> None:
-                for c in _grid(across[0], across[1], spacing, lo + offset):
-                    p, q = (span[0], c), (span[1], c)
-                    w.line(bar_key(phi), p if along == "X" else p[::-1], q if along == "X" else q[::-1])
-
-            layers = " + ".join(f"{layer_name(lay['layer'])} {lay['text']}" for lay in f["mesh"]["layers"])
-            mesh_text.append(f"Mesh along {along}: {layers}, cover {_mm(f.get('cover_mm') or 0)}")
-            fam = st.additional_bars_x_family if along == "X" else st.additional_bars_y_family
-            _mesh_symbol(
-                v,
-                (X0 + (X1 - X0) * (0.3 + 0.4 * i), Y0 + (Y1 - Y0) * (0.62 - 0.24 * i)),
-                f["mesh"].get("diameter_mm") or 0,
-                s_mesh,
-                face,
-                along,
-            )
-            # With column and field strips, only the strips' bars (and any punching bars over the heads):
-            # the strips' widths dimensioned along the plan's edge, "C.S." / "F.S." beside them.
-            zones = f["zones"]
-            if any(z.get("strip") for z in zones):
-                zones = [z for z in zones if z.get("strip") or z.get("punching")]
-                strips = sorted(
-                    {
-                        (tuple(z["y_m"] if along == "X" else z["x_m"]), z["strip"])
-                        for z in zones
-                        if z.get("strip")
-                    }
-                )
-                for (t0, t1), kind in strips:
-                    a, b = t0 * 1000, t1 * 1000
-                    tag = "C.S." if kind == "column" else "F.S."
-                    if along == "X":
-                        v.dim((X0, b), (X0, a), -14 * v.scale, _mm(b - a))
-                        v.text((X0 - 30 * v.scale, (a + b) / 2), tag, 0.8)
-                    else:
-                        v.dim((a, Y1), (b, Y1), 14 * v.scale, _mm(b - a))
-                        v.text(((a + b) / 2, Y1 + 20 * v.scale), tag, 0.8)
-            for z in zones:
-                zx0, zx1 = (x * 1000 for x in z["x_m"])
-                zy0, zy1 = (y * 1000 for y in z["y_m"])
-                span = (zx0, zx1) if along == "X" else (zy0, zy1)
-                across = (zy0, zy1) if along == "X" else (zx0, zx1)
-                strip = {"column": " C.S.", "field": " F.S."}.get(z.get("strip") or "", "")
-                k = 0
-                shown = sum(
-                    1 for lay in z["layers"] for b in lay["bars"] if lay["layer"] > 1 or b["kind"] != "mesh"
-                )
-                for lay in z["layers"]:
-                    for b in lay["bars"]:
-                        if lay["layer"] == 1 and b["kind"] == "mesh":
-                            continue  # the mesh: drawn by hand
-                        # Added layers sit behind the mesh bars (bars between them only in
-                        # designs from before that was dropped).
-                        off = s_mesh / 2 + (s_mesh / 2 if b["kind"] == "between the mesh bars" else 0)
-                        if lay["layer"] > 1:
-                            off += 2 * b["diameter_mm"]  # beside the layer under it, to be seen
-                        phi, sp = b["diameter_mm"], b["spacing_mm"]
-                        count = len(_grid(across[0], across[1], sp, lo + off))
-                        length = _add_length(span[1] - span[0], phi, st)
-                        name = layer_name(lay["layer"])
-                        # As the office's RFT_ADD family draws it: one bar of its length through the
-                        # zone, the width it is spread over with ticks, "ø25 @150 L=4000 (ADD.)".
-                        fb = v.sub()
-                        cx, cy = (zx0 + zx1) / 2, (zy0 + zy1) / 2
-                        # Bars sharing a zone sit 6 mm apart on paper, so their labels do not overlap.
-                        k_off = (k - (shown - 1) / 2) * 6 * v.scale
-                        w1 = f"ø{_mm(phi)} @{_mm(sp)}" + ("" if lay["layer"] == 1 else f" {name}")
-                        w2 = f"L={_mm(length)} (ADD.){strip}"
-                        tw = 0.8 * TEXT_MM * 0.7 * v.scale * max(len(w1), len(w2))
-                        th = TEXT_MM * 0.7 * v.scale
-                        if along == "X":
-                            yb = cy + k_off
-                            fb.line(bar_key(phi), (cx - length / 2, yb), (cx + length / 2, yb))
-                            xd = cx + k_off
-                            fb.line("zones", (xd, zy0), (xd, zy1))
-                            for yy in (zy0, zy1):
-                                fb.line("zones", (xd - 0.8 * v.scale, yy), (xd + 0.8 * v.scale, yy))
-                            fb.text((cx - tw / 2, yb + 0.5 * v.scale), w1, 0.7)
-                            fb.text((cx - tw / 2, yb - 0.5 * v.scale - th), w2, 0.7)
-                        else:
-                            xb = cx + k_off
-                            fb.line(bar_key(phi), (xb, cy - length / 2), (xb, cy + length / 2))
-                            yd = cy + k_off
-                            fb.line("zones", (zx0, yd), (zx1, yd))
-                            for xx in (zx0, zx1):
-                                fb.line("zones", (xx, yd - 0.8 * v.scale), (xx, yd + 0.8 * v.scale))
-                            fb.text((xb - 0.5 * v.scale, cy - tw / 2), w1, 0.7, 90)
-                            fb.text((xb + 0.5 * v.scale + th, cy - tw / 2), w2, 0.7, 90)
-                        k += 1
-                        params = [
-                            P("L", mm=length),
-                            P("Spacing", mm=sp),
-                            P("Diameter", mm=phi),
-                            P("Distribution|Distribution Length", mm=across[1] - across[0]),
-                            P("Top No.", n=lay["layer"]),
-                            P("TOP REINF.", n=1 if face == "top" else 0),
-                            P("Comments", text=f"{count} bars, {name}{strip}"),
-                            *({**P(h, n=0), "only": "yesno"} for h in HOOKS),
-                        ]
-                        dist = across[1] - across[0]
-                        v.family(
-                            fam,
-                            (cx, cy + k_off) if along == "X" else (cx + k_off, cy),
-                            params,
-                            fb,
-                            align="center",
-                            expect=(length, dist) if along == "X" else (dist, length),
-                        )
-            for j in d.get("construction_joints") or []:
-                ln = j.get("line") or {}
-                if ln.get("along") != along or ln.get("at_m") is None or not ln.get("range_m"):
-                    continue
-                c = ln["at_m"] * 1000
-                r0, r1 = (t * 1000 for t in ln["range_m"])
-                p, q = (c, r0), (c, r1)
-                v.line("zones", p if along == "X" else p[::-1], q if along == "X" else q[::-1])
-                for x in j["additional"]:
-                    half = x.get("length_m", 0) * 500
-                    s0 = (x["from_m"] if x.get("from_m") is not None else ln["range_m"][0]) * 1000
-                    s1 = (x["to_m"] if x.get("to_m") is not None else ln["range_m"][1]) * 1000
-                    draw(
-                        v,
-                        x["diameter_mm"],
-                        x["spacing_mm"],
-                        x["spacing_mm"] / 4,
-                        (c - half, c + half),
-                        (s0, s1),
-                    )
-                words = "; ".join(x["label"] for x in j["additional"]) or "no additional bars"
-                at = (
-                    (c + 2 * v.scale, r0 + 2 * v.scale)
-                    if along == "X"
-                    else (r0 + 2 * v.scale, c + 2 * v.scale)
-                )
-                v.text(at, f"Construction joint: {words}", 0.8)
-        v.dim((X0, Y0), (X1, Y0), -6 * v.scale)
-        v.dim((X0, Y1), (X0, Y0), -6 * v.scale)
-        v.caption += mesh_text + [
-            "Mesh drawn by hand to suit the plan. Additional bars: one family per zone and direction, "
-            f"L = zone + 2 x {st.lap_factor:g}Ø, rounded up to 100 mm. Model X to the right, Y up."
-        ]
-        views.append(v)
-    views += _slab_cuts(d)
+    # One plan per face and moment direction, as Ahmed reads them: M11 bars in X direction, M22 in Y.
+    for face, along in (("bottom", "X"), ("bottom", "Y"), ("top", "X"), ("top", "Y")):
+        faces = [f for f in d["faces"] if f["face"] == face and f["bars_along"] == along]
+        if faces:
+            views.append(_slab_plan(d, face, along, faces, piles, beams, st, base, base_text))
+    views += _slab_cuts(d, piles, beams, st)
     views += _slab_pile_section(d, piles, st)
     if d.get("links"):
         v = View(
@@ -1164,24 +1524,455 @@ def _slab_views(
             base,
             base_text,
         )
-        v.rect("concrete", (X0, Y0), (X1, Y1))
+        v.rect("concrete", plan_pt(X0, Y0), plan_pt(X1, Y1))
+        _plan_context(v, (X0, Y0, X1, Y1), piles, beams)
         for z in d["links"]:
             zx0, zx1 = (x * 1000 for x in z["x_m"])
             zy0, zy1 = (y * 1000 for y in z["y_m"])
-            v.rect(bar_key(z["diameter_mm"] or 10), (zx0, zy0), (zx1, zy1))
-            v.text(
-                ((zx0 + zx1) / 2 - 20 * v.scale, (zy0 + zy1) / 2),
-                f"Links Ø{z['diameter_mm']} @ {_mm(z['sx_mm'] or 0)} x {_mm(z['sy_mm'] or 0)}",
+            p, q = plan_pt(zx0, zy0), plan_pt(zx1, zy1)
+            v.rect(bar_key(z["diameter_mm"] or 10), p, q)
+            words = (
+                f"SHEAR LINKS ø{_mm(z['diameter_mm'] or 0)} @{_mm(z['sx_mm'] or 0)} (X)"
+                f" x {_mm(z['sy_mm'] or 0)} (Y)"
             )
-        v.caption.append("Shear link zones in plan; the links are drawn as lines in the section at a pile.")
+            h = TEXT_MM * 0.8 * v.scale
+            v.text(((p[0] + q[0]) / 2 - CHAR / 2 * h * len(words), (p[1] + q[1]) / 2 - h / 2), words, 0.8)
+        _plan_frame(v, (X0, Y0, X1, Y1))
+        v.caption.append(
+            "Shear link zones in plan, spacing in X x spacing in Y; the links are drawn in the long sections."
+        )
         views.append(v)
+    for v in views:
+        v.group = "slab"
     return views
 
 
+def _host_levels(piles: list[dict[str, Any]], host: str) -> tuple[float, float] | None:
+    """The soffit and top (m) of a slab or beam as the piles' connections found them, if any did."""
+    for p in piles:
+        for q in p.get("positions") or []:
+            c = (q or {}).get("connection") or {}
+            if (
+                c.get("host") == host
+                and c.get("host_soffit_m") is not None
+                and c.get("host_top_m") is not None
+            ):
+                return c["host_soffit_m"], c["host_top_m"]
+    return None
+
+
+def _note(
+    lines: list[str],
+    xs: list[float],
+    prefer: float,
+    y: Callable[[float], float] | float,
+    side: int = 1,
+) -> dict[str, Any]:
+    """A leader to place: its words, where its tip may go (``xs``, along a bar or at its dots), the place it
+    would rather, the tip's height (a function of x, or a number) and the side its words go (1: right)."""
+    return {"lines": lines, "xs": list(xs), "prefer": prefer, "y": y, "side": side}
+
+
+def _callouts(v: View, items: list[dict[str, Any]], y0: float, up: bool, size: float = NOTE) -> float:
+    """Leaders as the office draws them on a section (``_note`` each), the words set in tiers above
+    (``up``) or below the line ``y0``: each in the nearest tier, its tip nearest the place it would rather,
+    where neither its words nor its leader cross another's. Returns the tiers' far edge."""
+    s = v.scale
+    h = TEXT_MM * size * s
+    g = 0.4 * h
+    step = 2 * 1.4 * h + 1.4 * h
+    placed: list[tuple[int, float, float, float]] = []
+    far = y0
+
+    def clear(k: int, x: float, x0: float, x1: float) -> bool:
+        return not any(
+            (kk == k and a < x1 + 2 * h and x0 - 2 * h < b)  # words beside words
+            or (kk > k and x0 - g < lx < x1 + g)  # a leader from further out through the words
+            or (kk < k and a - g < x < b + g)  # the leader through nearer words
+            or abs(x - lx) < 1.5 * h  # two leaders side by side
+            for kk, a, b, lx in placed
+        )
+
+    for c in sorted(items, key=lambda c: (len(c["xs"]), c["prefer"])):
+        if not c["xs"]:
+            continue
+        w = CHAR * h * max(len(t) for t in c["lines"])
+        xs = sorted(c["xs"], key=lambda x: abs(x - c["prefer"]))
+
+        def span(x: float, w: float = w, side: int = c["side"]) -> tuple[float, float]:
+            return (x, x + g + w) if side > 0 else (x - g - w, x)
+
+        where = next(
+            ((k, x) for k in range(12) for x in xs if clear(k, x, *span(x))),
+            (1 + max((p[0] for p in placed), default=-1), xs[0]),
+        )
+        k, x = where
+        x0, x1 = span(x)
+        placed.append((k, x0, x1, x))
+        n = len(c["lines"])
+        if up:
+            yu = y0 + k * step
+            bases = [yu + 0.4 * h + (n - 1 - i) * 1.4 * h for i in range(n)]
+            far = max(far, bases[0] + h)
+        else:
+            bases = [y0 - k * step - h - i * 1.4 * h for i in range(n)]
+            yu = bases[-1] - 0.4 * h
+            far = min(far, yu)
+        tip = (x, c["y"](x) if callable(c["y"]) else c["y"])
+        v.line("dims", (x0, yu), (x1, yu))
+        v.line("dims", (x, yu), tip)
+        for words, yb in zip(c["lines"], bases, strict=True):
+            tx = x + g if c["side"] > 0 else x0
+            v.text((tx, yb), words, size)
+    return far
+
+
+def _break(v: View, x0: float, x1: float, y: float) -> None:
+    """A break line across from x0 to x1 at y (a pile cut short)."""
+    xm, t = (x0 + x1) / 2, 0.06 * (x1 - x0) + 0.5 * v.scale
+    pts = [(x0 - t, y), (xm - t, y), (xm - t / 2, y + t), (xm + t / 2, y - t), (xm + t, y), (x1 + t, y)]
+    for a, b in zip(pts[:-1], pts[1:], strict=True):
+        v.line("concrete", a, b)
+
+
+def _long_section(
+    d: dict[str, Any],
+    piles: list[dict[str, Any]],
+    beams: list[dict[str, Any]],
+    st: DrawingSettings,
+    yc: float,
+    name: str,
+    where: str,
+) -> View:
+    """A section of the slab cut in X direction at Y = ``yc`` (mm), as SC-201's long sections: the front
+    beam on the left (x on the sheet = -X), heights from the slab's soffit; the beams' outlines, the pile
+    heads cut, the mesh (bars in X direction as lines, in Y as dots), every additional bar of the strip at
+    its layer with its real length and place, the shear links, each named by a leader."""
+    el, h = d["element"], d["thickness_mm"]
+    X0, X1 = (x * 1000 for x in d["box_m"]["X"])
+    lv = _host_levels(piles, el)
+    if lv is None:
+        lm = d.get("level_m")
+        lv = (lm - h / 2000, lm + h / 2000) if lm is not None else (0.0, h / 1000)
+    soffit = lv[0]
+    base = (0.0, 0.0) if X0 - 3000 <= 0 <= X1 + 3000 else (-X1, 0.0)
+    v = View(
+        f"{el} - {name}",
+        f"{el}: {name}",
+        50,
+        el,
+        base,
+        "model X 0 at the slab soffit"
+        if base == (0.0, 0.0)
+        else f"the slab's sea edge (X {X1 / 1000:g}) at its soffit",
+    )
+    s = v.scale
+    into = st.pile_into_slab
+    # The beams at the ends: (beam, centre X, width, soffit and top above the slab's soffit).
+    ends: dict[str, tuple[dict[str, Any], float, float, float, float]] = {}
+    for b in beams:
+        w = b.get("width_mm") or 0.0
+        if b.get("along") != "Y" or not w:
+            continue
+        lo = b["start_m"] if b.get("start_m") is not None else -math.inf
+        hi = b["end_m"] if b.get("end_m") is not None else math.inf
+        if not min(lo, hi) - 0.01 <= yc / 1000 <= max(lo, hi) + 0.01:
+            continue
+        c = (b.get("centre_m") or 0.0) * 1000
+        kind = {"front_beam": "front", "rear_beam": "rear"}.get(b.get("kind") or "")
+        kind = kind or ("front" if c > (X0 + X1) / 2 else "rear")
+        edge = X1 if kind == "front" else X0
+        if abs(c - edge) > w / 2 + 3000:
+            continue
+        depth = b.get("depth_mm") or h
+        blv = _host_levels(piles, b["element"])
+        if blv is None:
+            lm = b.get("level_m") if b.get("level_m") is not None else d.get("level_m")
+            blv = (lm - depth / 2000, lm + depth / 2000) if lm is not None else (lv[1] - depth / 1000, lv[1])
+        ends.setdefault(kind, (b, c, w, (blv[0] - soffit) * 1000, (blv[1] - soffit) * 1000))
+    x_sea = ends["front"][1] - ends["front"][2] / 2 if "front" in ends else X1
+    x_land = ends["rear"][1] + ends["rear"][2] / 2 if "rear" in ends else X0
+    sx0, sx1 = -x_sea, -x_land  # the slab's ends on the sheet
+    v.line("concrete", (sx0, 0.0), (sx1, 0.0))
+    v.line("concrete", (sx0, h), (sx1, h))
+    for kind, sx in (("front", sx0), ("rear", sx1)):
+        if kind not in ends:
+            v.line("concrete", (sx, 0.0), (sx, h))
+    for kind, (_, c, w, ys, yt) in ends.items():
+        inner, outer = (-(c - w / 2), -(c + w / 2)) if kind == "front" else (-(c + w / 2), -(c - w / 2))
+        v.line("concrete", (outer, ys), (outer, yt))
+        v.line("concrete", (outer, yt), (inner, yt))
+        v.line("concrete", (outer, ys), (inner, ys))
+        if yt > h:
+            v.line("concrete", (inner, h), (inner, yt))
+        if ys < 0:
+            v.line("concrete", (inner, ys), (inner, 0.0))
+    # The piles the cut passes through, cut short under the slab or beam they are built into.
+    heads: list[tuple[float, float]] = []  # under the slab: (x on the sheet, half its width in the cut)
+    cut: list[tuple[float, float]] = []  # every pile drawn, the same way
+    stub = 12 * s
+    for p in piles:
+        if p.get("part") not in ("pile", "infill"):
+            continue
+        r = p["diameter_mm"] / 2
+        for q in p.get("positions") or []:
+            dy = abs(q["y"] * 1000 - yc)
+            if dy >= r:
+                continue
+            half, x = math.sqrt(r * r - dy * dy), q["x"] * 1000
+            if x_land <= x <= x_sea:
+                top = into
+                heads.append((-x, half))
+            else:
+                host = next((e for e in ends.values() if abs(x - e[1]) <= e[2] / 2), None)
+                if host is None:
+                    continue
+                top = host[3] + into
+            px, yb = -x, top - into - stub
+            cut.append((px, half))
+            v.line("concrete", (px - half, yb), (px - half, top))
+            v.line("concrete", (px + half, yb), (px + half, top))
+            v.line("concrete", (px - half, top), (px + half, top))
+            _break(v, px - half, px + half, yb)
+    bottom_mesh = [
+        (lay["above_soffit_mm"], lay)
+        for f in d["faces"]
+        if f["face"] == "bottom"
+        for lay in f["mesh"]["layers"]
+        if lay.get("above_soffit_mm") is not None
+    ]
+    top_mesh = [
+        lay["above_soffit_mm"]
+        for f in d["faces"]
+        if f["face"] == "top"
+        for lay in f["mesh"]["layers"]
+        if lay.get("above_soffit_mm") is not None
+    ]
+    lowest = min((z - max(b["diameter_mm"] for b in lay["bars"]) / 2 for z, lay in bottom_mesh), default=None)
+    shift = max(0.0, into + CLEAR_OVER_PILE - lowest) if lowest is not None and heads else 0.0
+    run = CRANK_SLOPE * shift
+
+    def lift(x: float) -> float:
+        """How much the bottom bars are raised at x: over a pile head and down its cranks at 1:6."""
+        if run <= 0:
+            return 0.0
+        return max(shift * min(1.0, max(0.0, (half + 50 + run - abs(x - px)) / run)) for px, half in heads)
+
+    def bar(phi: float, xa: float, xb: float, z: float, bottom: bool) -> None:
+        xs = {xa, xb}
+        if bottom and run > 0:
+            for px, half in heads:
+                for e in (half + 50, half + 50 + run):
+                    xs |= {x for x in (px - e, px + e) if xa < x < xb}
+        pts = [(x, z + (lift(x) if bottom else 0.0)) for x in sorted(xs)]
+        for a, b in zip(pts[:-1], pts[1:], strict=True):
+            v.line(bar_key(phi), a, b)
+
+    def reach(kind: str, phi: float) -> float:
+        """How far a slab bar runs on past the slab's end into the beam there (to 50 short of it if none)."""
+        return min(st.lap_factor * phi, ends[kind][2] - 75.0) if kind in ends else -50.0
+
+    top_notes: list[dict[str, Any]] = []
+    bottom_notes: list[dict[str, Any]] = []
+    length = sx1 - sx0
+    hn = TEXT_MM * NOTE * s
+
+    def along(a: float, b: float) -> list[float]:
+        """Where a leader's tip may go on a bar from a to b (the part in the slab, clear of its ends)."""
+        a, b = max(a, sx0), min(b, sx1)
+        a, b = a + min(0.1 * (b - a), 3 * hn), b - min(0.1 * (b - a), 3 * hn)
+        n = max(int((b - a) // hn), 0)
+        return [a + i * (b - a) / n for i in range(n + 1)] if n else [(a + b) / 2]
+
+    for f in d["faces"]:
+        bottom = f["face"] == "bottom"
+        notes = bottom_notes if bottom else top_notes
+        for lay in f["mesh"]["layers"]:
+            z = lay.get("above_soffit_mm")
+            if z is None:
+                continue
+
+            def height(x: float, z: float = z, bottom: bool = bottom) -> float:
+                return z + (lift(x) if bottom else 0.0)
+
+            for b in lay["bars"]:
+                phi, sp = b["diameter_mm"], b["spacing_mm"] or 150.0
+                words = [f"ø{_mm(phi)} mm @{_mm(sp)}"]
+                if f["bars_along"] == "X":
+                    bar(phi, sx0 - reach("front", phi), sx1 + reach("rear", phi), z, bottom)
+                    notes.append(_note(words, along(sx0, sx1), sx0 + 0.05 * length, height))
+                else:
+                    xs = _grid(sx0 + 50, sx1 - 50, sp, sx0 + sp / 2)
+                    for x in xs:
+                        v.bar(phi, (x, height(x)))
+                    notes.append(_note(words, xs, sx0 + 0.55 * length, height))
+        zones = [
+            z for z in _drawn_zones(f["zones"]) if z["y_m"][0] * 1000 - 1 <= yc <= z["y_m"][1] * 1000 + 1
+        ]
+        sets = [
+            x for x in _bar_sets(zones, f["bars_along"], st, _first_layer(f["zones"])) if x["z"] is not None
+        ]
+        spans: dict[tuple[int, int], list[dict[str, Any]]] = {}
+        for x in sets:
+            spans.setdefault((round(x["span"][0]), round(x["span"][1])), []).append(x)
+        for group in spans.values():
+            for j, x in enumerate(group):
+
+                def height(x: float, z: float = x["z"], bottom: bool = bottom) -> float:
+                    return z + (lift(x) if bottom else 0.0)
+
+                tail = f" {x['suffix']}" if x["suffix"] else ""
+                words = [f"ø{_mm(x['phi'])} mm @{_mm(x['sp'])}{tail}", f"L={_mm(x['L'])}mm"]
+                if f["bars_along"] == "X":  # along the cut: the bar at its length and place
+                    c = (x["span"][0] + x["span"][1]) / 2
+                    xa, xb = -(c + x["L"] / 2), -(c - x["L"] / 2)
+                    bar(x["phi"], xa, xb, x["z"], bottom)
+                    va, vb = max(xa, sx0), min(xb, sx1)
+                    notes.append(
+                        _note(words, along(xa, xb), va + (j + 1) / (len(group) + 1) * (vb - va), height)
+                    )
+                else:  # across the cut: dots over the width the bars are spread
+                    a0, a1 = x["across"]
+                    xs = _grid(max(-a1, sx0 - 1000), min(-a0, sx1 + 1000), x["sp"], -a1 + x["sp"] / 2)
+                    for xx in xs:
+                        v.bar(x["phi"], (xx, height(xx)))
+                    if xs:
+                        notes.append(_note(words, xs, xs[(j + 1) * len(xs) // (len(group) + 1)], height))
+    # The shear links of the strip, straight between the outer bars, past the pile heads.
+    zt = max(top_mesh, default=h - 50.0)
+    zb = min((z for z, _ in bottom_mesh), default=50.0)
+    links = []
+    for lz in d.get("links") or []:
+        if not (lz["y_m"][0] * 1000 - 1 <= yc <= lz["y_m"][1] * 1000 + 1) or not lz.get("diameter_mm"):
+            continue
+        sx = lz.get("sx_mm") or 0.0
+        a0, a1 = (x * 1000 for x in lz["x_m"])
+        xa, xb = max(-a1, sx0), min(-a0, sx1)
+        if sx <= 0 or xb <= xa:
+            continue
+        for x in _grid(xa, xb, sx, xa + sx / 2):
+            if not any(abs(x - px) < half + 50 for px, half in heads):
+                v.line(bar_key(lz["diameter_mm"]), (x, zb + lift(x)), (x, zt))
+        links.append((xa, xb, lz))
+    # The words: the top bars' above, the bottom bars' below, the links' spread under them, the beams' notes.
+    top_y = max([h] + [e[4] for e in ends.values()]) + 4 * s
+    _callouts(v, top_notes, top_y, True)
+    far = _callouts(v, bottom_notes, box(v.items)[1] - 3 * s, False)
+    yl = far - 4 * s
+    used: list[tuple[int, float, float]] = []
+    for xa, xb, lz in links:
+        sx, sy = lz.get("sx_mm") or 0.0, lz.get("sy_mm") or 0.0
+        w1 = f"ø{_mm(lz['diameter_mm'])} @{_mm(sx)}" + (f" @{_mm(sy)}" if sy and abs(sy - sx) > 0.5 else "")
+        w2 = f"DISTRIBUTION = {_mm(xb - xa)}mm"
+        tw = CHAR * hn * max(len(w1), len(w2))
+        xm = (xa + xb) / 2
+        k = 0
+        while any(kk == k and a < xm + tw / 2 + hn and xm - tw / 2 - hn < b for kk, a, b in used):
+            k += 1
+        used.append((k, xm - tw / 2, xm + tw / 2))
+        y = yl - k * 4.2 * hn
+        v.line("dims", (xa, y), (xb, y))
+        t = 0.6 * s
+        for x in (xa, xb):
+            v.line("dims", (x - t, y - t), (x + t, y + t))
+        v.text((xm - CHAR / 2 * hn * len(w1), y + 0.5 * s), w1, NOTE)
+        v.text((xm - CHAR / 2 * hn * len(w2), y - 0.5 * s - hn), w2, NOTE)
+    beam_notes = []
+    for kind, (_, c, w, ys, _) in ends.items():
+        # The leader to the beam's soffit, clear of the piles under it, near its outer face.
+        outer = -(c + w / 2) if kind == "front" else -(c - w / 2)
+        xs = [
+            x
+            for x in (-c + (i / 10 - 0.5) * 0.8 * w for i in range(11))
+            if not any(abs(x - px) < half + hn for px, half in cut)
+        ] or [-c]
+        beam_notes.append(
+            _note(
+                [f"FOR {kind.upper()} BEAM DETAILS", "SEE THE BEAMS SHEETS"],
+                xs,
+                outer,
+                ys,
+                1 if kind == "front" else -1,
+            )
+        )
+    _callouts(v, beam_notes, box(v.items)[1] - 3 * s, False)
+    v.caption += [
+        f"Cut in X direction {where}; front beam (sea side) on the left, rear beam on the right",
+        f"{_mm(h)} slab, soffit {_f(lv[0])}, top {_f(lv[1])}; additional bars at their layers with their "
+        f"lengths (L = zone + 2 x {st.lap_factor:g}ø, up to 100 mm)"
+        + (f"; bottom bars cranked 1:{CRANK_SLOPE:g} over the pile heads" if shift > 0 else ""),
+        "Shear links drawn straight, no hooks: ø @ spacing in X (@ spacing in Y)",
+    ]
+    return v
+
+
+def _slab_cuts(
+    d: dict[str, Any],
+    piles: list[dict[str, Any]],
+    beams: list[dict[str, Any]],
+    st: DrawingSettings,
+) -> list[View]:
+    """The long sections of SC-201, cut in X direction from the front beam to the rear beam: "SLAB
+    REINFORCEMENT AT PILES STRIP" on the pile line nearest the middle of the slab and "SLAB REINFORCEMENT
+    BETWEEN PILES STRIPS" midway to the next line (one section in the middle if no piles are under it)."""
+    bx = d.get("box_m") or {}
+    if not d.get("thickness_mm") or not bx.get("X") or not bx.get("Y"):
+        return []
+    Y0, Y1 = (y * 1000 for y in bx["Y"])
+    X0, X1 = (x * 1000 for x in bx["X"])
+    lines = sorted(
+        {
+            round(q["y"] * 1000)
+            for p in piles
+            if p.get("part") == "pile"
+            for q in p.get("positions") or []
+            if Y0 <= q["y"] * 1000 <= Y1 and X0 - 1500 <= q["x"] * 1000 <= X1 + 1500
+        }
+    )
+    mid = (Y0 + Y1) / 2
+    if not lines:
+        return [
+            _long_section(
+                d, piles, beams, st, mid, "slab reinforcement in X direction", f"at Y {mid / 1000:+.2f} m"
+            )
+        ]
+    at = min(lines, key=lambda y: abs(y - mid))
+    out = [
+        _long_section(
+            d,
+            piles,
+            beams,
+            st,
+            at,
+            "slab reinforcement at piles strip",
+            f"through the column strip on the pile line Y {at / 1000:+.2f} m",
+        )
+    ]
+    i = lines.index(at)
+    near = [lines[j] for j in (i - 1, i + 1) if 0 <= j < len(lines)]
+    if near:
+        other = min(near, key=lambda y: abs((y + at) / 2 - mid))
+        yc = (at + other) / 2
+        v = _long_section(
+            d,
+            piles,
+            beams,
+            st,
+            yc,
+            "slab reinforcement between piles strips",
+            f"through the field strip at Y {yc / 1000:+.2f} m, between the pile lines Y "
+            f"{min(at, other) / 1000:+.2f} and {max(at, other) / 1000:+.2f} m",
+        )
+        v.stack = True
+        out.append(v)
+    return out
+
+
 def _slab_pile_section(d: dict[str, Any], piles: list[dict[str, Any]], st: DrawingSettings) -> list[View]:
-    """A section across X through the head of the largest pile under the slab (x from the pile's axis,
-    y up from the soffit): bottom bars cranked over the pile head where it sits above them, top bars,
-    bars along Y cut as dots, the slab's shear links as lines."""
+    """The office's typical connection between the slab and the piles: a section across X through the head
+    of the largest pile under the slab (x from the pile's axis, y up from the soffit): bottom bars cranked
+    over the pile head where it sits above them, top bars, bars in Y direction cut as dots, the slab's
+    shear links as lines, the pile's top bars into the slab and its spiral."""
     h = d.get("thickness_mm") or 0
     under = [p for p in piles if p.get("part") == "pile"]
     if not h or not under:
@@ -1192,20 +1983,30 @@ def _slab_pile_section(d: dict[str, Any], piles: list[dict[str, Any]], st: Drawi
     half = D / 2 + 1500
     v = View(
         f"{d['element']} - section at {pile['element']}",
-        f"{d['element']}: section across X at a {pile['element']} head",
-        20,
+        f"{d['element']}: typical connection between slab and piles",
+        25,
         d["element"],
         (0.0, 0.0),
         "the pile's axis at the slab soffit",
     )
-    v.rect("concrete", (-half, 0), (half, h))
+    s = v.scale
+    v.line("concrete", (-half, 0), (half, 0))
+    v.line("concrete", (-half, h), (half, h))
+    for x in (-half, half):  # the slab broken off each side
+        ym = h / 2
+        v.line("concrete", (x, 0), (x, ym - 0.12 * h))
+        v.line("concrete", (x, ym - 0.12 * h), (x + 0.15 * h, ym - 0.04 * h))
+        v.line("concrete", (x + 0.15 * h, ym - 0.04 * h), (x - 0.15 * h, ym + 0.04 * h))
+        v.line("concrete", (x - 0.15 * h, ym + 0.04 * h), (x, ym + 0.12 * h))
+        v.line("concrete", (x, ym + 0.12 * h), (x, h))
     v.line("concrete", (-D / 2, -1200), (-D / 2, into))
     v.line("concrete", (D / 2, -1200), (D / 2, into))
     v.line("concrete", (-D / 2, into), (D / 2, into))
-    v.dim((-D / 2, -1200), (D / 2, -1200), -4 * v.scale, f"Ø{_mm(D)}")
-    v.dim((-half, h), (-half, 0), -6 * v.scale)
+    _break(v, -D / 2, D / 2, -1200)
+    v.dim((-D / 2, -1200), (D / 2, -1200), -6 * s, f"ø{_mm(D)}")
+    v.dim((-half, h), (-half, 0), -6 * s)
     if into > 0:
-        v.dim((D / 2, 0), (D / 2, into), -3 * v.scale)
+        v.dim((D / 2, 0), (D / 2, into), -3 * s)
 
     def face(name: str) -> list[tuple[str, dict[str, Any], float]]:
         out = []
@@ -1256,6 +2057,44 @@ def _slab_pile_section(d: dict[str, Any], piles: list[dict[str, Any]], st: Drawi
                     sp = b["spacing_mm"] or 150.0
                     for c in _grid(-half + 50, half - 50, sp, sp / 2):
                         v.bar(phi, (c, z + (raised(c) if lift > 0 else 0.0)))
+    # The pile's top bars into the slab (the outer ring as seen, L legs turned outwards) and its spiral.
+    conn = next(
+        (
+            q["connection"]
+            for q in pile.get("positions") or []
+            if (q or {}).get("connection") and q["connection"].get("host") == d["element"]
+        ),
+        None,
+    )
+    runs = pile.get("runs") or []
+    rows = runs[0]["rows"] if runs else []
+    if conn and rows and conn.get("host_soffit_m") is not None and conn.get("rows"):
+        row, c = rows[0], conn["rows"][0]
+        y_top = (c["bar_top_m"] - conn["host_soffit_m"]) * 1000
+        n = row["count"]
+        xs = sorted(
+            {
+                round(row["radius_mm"] * math.cos(math.radians(row["first_bar_angle_deg"] + 360.0 * i / n)))
+                for i in range(n)
+            }
+        )
+        leg = (c.get("leg_m") or 0.0) * 1000
+        k = bar_key(row["diameter_mm"])
+        for x in xs:
+            v.line(k, (x, -1200 + 50), (x, y_top))
+        if leg:
+            for x in (xs[0], xs[-1]):
+                v.line(k, (x, y_top), (x + math.copysign(leg, x), y_top))
+        link, cover = pile.get("link_diameter_mm") or 0, pile.get("cover_mm") or 75.0
+        z = _links_in(pile, None, None)
+        pitch = z["spacing_mm"] if z else 0
+        r = D / 2 - cover - link / 2
+        if link and pitch:
+            y = -50.0
+            while y - pitch >= -1200:
+                v.line(bar_key(link), (-r, y), (r, y - pitch / 2))
+                v.line(bar_key(link), (r, y - pitch / 2), (-r, y - pitch))
+                y -= pitch
     links = d.get("links") or []
     if links and bottom and top:
         z0 = min(z for _, _, z in bottom)
@@ -1268,7 +2107,19 @@ def _slab_pile_section(d: dict[str, Any], piles: list[dict[str, Any]], st: Drawi
                 x = sgn * (x_crank + run + (k - 0.5) * sx)  # past the crank, round the bottom bars
                 k += 1
                 v.line(bar_key(phi), (x, z0), (x, z1))  # straight, no hooks drawn
-        v.caption.append(f"Shear links Ø{phi} @ {_mm(sx)} drawn as straight lines round the pile head")
+        v.caption.append(f"Shear links ø{phi} @ {_mm(sx)} drawn as straight lines round the pile head")
+    # The office's notes.
+    if top:
+        zt = max(z for _, _, z in top)
+        _callouts(v, [_note(["SLAB TOP REINFORCEMENT"], [0.25 * D], 0.25 * D, zt)], h + 4 * s, True)
+    if bottom:
+        zb = min(z for _, _, z in bottom)
+        x = x_crank + run + 0.4 * (half - x_crank - run)
+        notes = [_note(["SLAB BOTTOM REINFORCEMENT"], [x], x, zb)]
+        if shift > 0:
+            xc = -x_crank - run / 2
+            notes.append(_note([f"SLOPE 1:{CRANK_SLOPE:g} MAX"], [xc], xc, zb + shift / 2, -1))
+        _callouts(v, notes, -4 * s, False)
     if shift > 0:
         v.caption.append(
             f"Pile head {_mm(into)} into the slab: bottom bars cranked up {_mm(shift)} over it "
@@ -1276,49 +2127,8 @@ def _slab_pile_section(d: dict[str, Any], piles: list[dict[str, Any]], st: Drawi
         )
     else:
         v.caption.append(f"Pile head {_mm(into)} into the slab: the bottom bars clear it, not cranked")
-    v.caption.append(f"{_mm(h)} slab, basic mesh only (added bars in zones: see the plans)")
+    v.caption.append(f"{_mm(h)} slab, basic mesh only (additional bars: see the plans and long sections)")
     return [v]
-
-
-def _slab_cuts(d: dict[str, Any]) -> list[View]:
-    """A 1 m cut of the basic mesh, across X and across Y: the bars cut as dots, the others as lines."""
-    h = d.get("thickness_mm") or 0
-    views = []
-    for cut in ("X", "Y"):
-        v = View(
-            f"{d['element']} - mesh cut across {cut}",
-            f"{d['element']}: 1 m cut across {cut}, basic mesh",
-            20,
-            d["element"],
-            (0.0, 0.0),
-            "the soffit at the start of the metre",
-        )
-        v.rect("concrete", (0, 0), (1000, h))
-        labels: list[tuple[str, str]] = []
-        for f in d["faces"]:
-            s = f["mesh"].get("spacing_mm") or 150.0
-            for lay in f["mesh"]["layers"]:
-                z = lay.get("above_soffit_mm")
-                if z is None:
-                    continue
-                for b in lay["bars"]:
-                    if f["bars_along"] == cut:  # runs through the cut: dots
-                        off = s / 2 + (s / 2 if b["kind"] == "between the mesh bars" else 0)
-                        for c in _grid(0, 1000, b["spacing_mm"], off):
-                            v.bar(b["diameter_mm"], (c, z))
-                    else:
-                        v.line(bar_key(b["diameter_mm"]), (0, z), (1000, z))
-                labels.append((f["face"], f"{f['face']} {f['bars_along']}: {lay['text']}"))
-        for face, step in (("top", -1), ("bottom", 1)):
-            rows = [t for fc, t in labels if fc == face]
-            z = h - 3 * v.scale if face == "top" else 0
-            for k, t in enumerate(rows if face == "top" else rows[::-1]):
-                v.text((1000 + 5 * v.scale, z + step * 4 * v.scale * k), t, 0.8)
-        other = "Y" if cut == "X" else "X"
-        v.dim((0, h), (0, 0), -4 * v.scale)
-        v.caption.append(f"{_mm(h)} thick; horizontal = model {other}. Added bars in zones: see the plans.")
-        views.append(v)
-    return views
 
 
 # --- approach slab and ledge -------------------------------------------------------------------------
@@ -1621,9 +2431,9 @@ def from_cages(
     for b in data["beams"]:
         views += _beam_views(b, settings)
     for d in data["slabs"]:
-        views += _slab_views(d, data["piles"], settings, data["beams"])
-        views += [_manhole_view(d, m) for m in d.get("manholes") or []]
-        views += [
+        slab = _slab_views(d, data["piles"], settings, data["beams"])
+        slab += [_manhole_view(d, m) for m in d.get("manholes") or []]
+        slab += [
             _room_view(
                 {
                     "element": d["element"],
@@ -1635,6 +2445,9 @@ def from_cages(
             )
             for c in d.get("channels") or []
         ]
+        for v in slab:
+            v.group = "slab"
+        views += slab
     for a in data.get("approach") or []:
         views += _approach_views(a)
     out = [v.as_dict() for v in views]

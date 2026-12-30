@@ -2064,11 +2064,15 @@ class DrawingSettings(_Model):
     )
     additional_bars_x_family: str = Field(
         "RFT_ADD_MODIFIED: RFT_ADD_TOP HL",
-        title="Revit family, slab additional bars in X direction",
-        description="On the slab plans, one per zone and bar set (X to the right on the plan).",
+        title="Revit family, slab additional bars horizontal on the plan",
+        description="On the slab plans (the berth left to right, the sea at the bottom), one per strip and "
+        "bar set of the bars horizontal on the plan: the bars in Y direction.",
     )
     additional_bars_y_family: str = Field(
-        "RFT_ADD_MODIFIED: RFT_ADD_TOP VL", title="Revit family, slab additional bars in Y direction"
+        "RFT_ADD_MODIFIED: RFT_ADD_TOP VL",
+        title="Revit family, slab additional bars vertical on the plan",
+        description="On the slab plans, one per strip and bar set of the bars vertical on the plan: the bars "
+        "in X direction (towards the sea).",
     )
     lap_factor: float = Field(
         45.0,
