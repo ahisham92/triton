@@ -2432,7 +2432,7 @@ def beam_bands(lay: Layout, frame: pd.DataFrame) -> list[list[float]]:
     k = np.floor((frame["s"].to_numpy(float) - lay.start) / BAND).astype(int)
     out = []
     for i, u in frame.assign(k=k).groupby("k")["u"].max().items():
-        out.append([*_band_at(lay, int(i)), round(float(u), 3)])
+        out.append([*_band_at(lay, int(i)), round(min(float(u), 99.0), 3)])  # no capacity left: 99
     return out
 
 

@@ -5,6 +5,7 @@
 
 const COLOURS = { 10: "#7a8aa0", 12: "#2f9e62", 16: "#2b7bbb", 20: "#7b57c2", 25: "#d9730d", 32: "#c03a3a", 40: "#5b2a2a" };
 const barColour = (d) => COLOURS[d] || "#444";
+const WORST = 8; // findings shown at once, the furthest over its limit first
 const LAYERS = [["bottom_x", "Bottom, in X direction"], ["bottom_y", "Bottom, in Y direction"], ["top_x", "Top, in X direction"], ["top_y", "Top, in Y direction"]];
 const num = (k, name, unit, more = {}) => ({ k, name, unit, type: "number", ...more });
 const pick = (k, name, options) => ({ k, name, type: "select", options });
@@ -12,11 +13,11 @@ const PILE_BARS = [num("row", "Row (1 outer)", ""), num("count", "Bars", ""), nu
 const PILE_LINKS = [num("diameter", "Link Ø", "mm"), num("spacing", "Spacing", "mm"), num("top", "From level", "m", { empty: "top" }), num("bottom", "To level", "m", { empty: "toe" })];
 const LAYER_BARS = [num("layer", "Layer (1 outer)", ""), num("count", "Bars", ""), num("diameter", "Ø", "mm")];
 const MESH = [num("diameter", "Ø", "mm"), num("spacing", "Spacing", "mm"), num("layers", "Layers", "")];
-const STRIP = pick("strip", "Over", [["all", "full width"], ["column", "column strips"], ["field", "field strips"]]);
-const ALONG = [num("from_sea", "From", "m", { empty: "sea edge" }), num("to_sea", "To", "m", { empty: "land edge" })];
+const STRIP = pick("strip", "Over", [["all", "every strip"], ["column", "column strips"], ["field", "field strips"]]);
+const ALONG = [num("from_sea", "From", "m", { empty: "edge" }), num("to_sea", "To", "m", { empty: "edge" })];
 const BERTH = [num("berth_from", "Along the berth, from", "m", { empty: "all" }), num("berth_to", "to", "m", { empty: "all" })];
 const SLAB_BARS = [pick("layer", "Face and direction", LAYERS), num("diameter", "Ø", "mm"), num("spacing", "Spacing", "mm"),
-  pick("level", "Position", [[0, "between the mesh bars"], [1, "L1, next to the mesh"], [2, "L2"], [3, "L3"], [4, "L4"]]), ...ALONG, STRIP, ...BERTH];
+  pick("level", "Position", [[0, "between mesh bars"], [1, "L1"], [2, "L2"], [3, "L3"], [4, "L4"]]), ...ALONG, STRIP, ...BERTH];
 const SLAB_LINKS = [num("diameter", "Link Ø", "mm"), num("spacing_x", "Spacing in X", "mm"), num("spacing_y", "Spacing in Y", "mm"), ...ALONG, STRIP, ...BERTH];
 const PUNCH = [{ k: "pile", name: "Pile", type: "text", empty: "every pile" }, num("legs", "Legs per perimeter", ""), num("diameter", "Ø", "mm"), num("perimeters", "Perimeters", ""), num("first", "First, from the pile face", "mm"), num("spacing", "Between perimeters", "mm")];
 const NEW = {
@@ -63,7 +64,7 @@ export function drawnPanel(card, x, h) {
     try {
       const r = await api(`${url()}/drawn?key=${encodeURIComponent(key)}${fresh ? "&fresh=true" : ""}`);
       say("");
-      formOf(form, r.entry, x, { ...h, from: r.from, check: (e) => store({ ...e, use: true }, `Checking ${key} as drawn…`), refill: () => open(true) });
+      formOf(form, r.entry, x, { ...h, from: r.from, designed: !found, check: (e) => store({ ...e, use: true }, `Checking ${key} as drawn…`), refill: () => open(true) });
     } catch (e) {
       say(e.message);
     }
@@ -90,7 +91,7 @@ export function drawnPanel(card, x, h) {
 }
 
 export function findingsHtml(found, { esc, fmt }) {
-  const bad = found.findings.filter((f) => f.fails);
+  const bad = found.findings.filter((f) => f.fails).sort((p, q) => (q.by_pct ?? Infinity) - (p.by_pct ?? Infinity) || 0);
   const notes = found.findings.filter((f) => !f.fails);
   const val = (v, u) => (v == null ? "–" : `${fmt(v, Math.abs(v) >= 100 ? 0 : 2)}${u ? ` ${esc(u)}` : ""}`);
   const by = (f) => (f.by_pct == null ? '<span class="by-bar full"></span><b>fails</b>' : `<span class="by-bar"><i style="width:${Math.min(f.by_pct, 100)}%"></i></span><b>${fmt(f.by_pct, f.by_pct < 10 ? 1 : 0)}% ${f.least ? "short" : "over"}</b>`);
@@ -98,14 +99,15 @@ export function findingsHtml(found, { esc, fmt }) {
     ${rows.map((f) => `<tr title="${esc(f.text)}"><td><b>${esc(f.check)}</b></td><td>${esc(f.where)}<div class="status">${esc(f.text)}</div></td><td>${val(f.has, f.unit)}</td><td>${f.limit == null ? "–" : `${f.least ? "≥" : "≤"} ${val(f.limit, f.unit)}`}</td><td class="by">${f.fails ? by(f) : "–"}</td><td>${esc(f.ref || "")}</td></tr>`).join("")}</table></div>`;
   const what = found.drawing ? `Drawing ${esc(found.drawing)}` : "The drawing";
   return `<div class="drawn-verdict ${bad.length ? "bad" : "good"}"><b>${what} ${bad.length ? `fails ${bad.length} check${bad.length === 1 ? "" : "s"}` : "passes every check"}.</b> Checked exactly as entered.</div>
-    ${bad.length ? table(bad) : ""}
+    ${bad.length ? table(bad.slice(0, WORST)) : ""}
+    ${bad.length > WORST ? `<details><summary>${bad.length - WORST} more, each less far over</summary>${table(bad.slice(WORST))}</details>` : ""}
     ${notes.length ? `<details><summary>${notes.length} note${notes.length === 1 ? "" : "s"} that ${notes.length === 1 ? "does" : "do"} not fail it</summary>${table(notes)}</details>` : ""}`;
 }
 
 // ---------------------------------------------------------------- the form
 const cell = (c, v, path, esc) => {
   if (c.type === "select") return `<select data-f="${path}.${c.k}">${c.options.map(([o, t]) => `<option value="${o}" ${String(o) === String(v) ? "selected" : ""}>${esc(t)}</option>`).join("")}</select>`;
-  return `<input data-f="${path}.${c.k}" type="${c.type}" ${c.type === "number" ? 'step="any"' : ""} value="${v == null ? "" : esc(String(v))}" placeholder="${esc(c.empty || "")}">`;
+  return `<input data-f="${path}.${c.k}" type="${c.type}" ${c.type === "number" ? 'step="any" data-num' : ""} value="${v == null ? "" : esc(String(v))}" placeholder="${esc(c.empty || "")}">`;
 };
 const table = (cols, rows, path, what, esc, fixed) => `<div class="scroll"><table class="drawn-table"><tr>${fixed ? "<th></th>" : ""}${cols.map((c) => `<th>${esc(c.name)}${c.unit ? ` <span>${c.unit}</span>` : ""}</th>`).join("")}${fixed ? "" : "<th></th>"}</tr>
   ${rows.map((r, i) => { const p = fixed ? fixed[i][0] : `${path}.${i}`; return `<tr>${fixed ? `<td><b>${esc(fixed[i][1])}</b></td>` : ""}${cols.map((c) => `<td>${cell(c, r?.[c.k], p, esc)}</td>`).join("")}${fixed ? "" : `<td><button type="button" class="quiet" data-del="${path}.${i}" title="Remove">✕</button></td>`}</tr>`; }).join("")}</table></div>
@@ -122,7 +124,7 @@ function pages(e) {
   if (e.kind === "slab") {
     return [
       ["Mesh", (esc) => `<p class="status">The bars that run over the whole deck.</p>${table(MESH, LAYERS.map(([k]) => e.mesh[k]), "", null, esc, LAYERS.map(([k, t]) => [`mesh.${k}`, t]))}`],
-      ["Additional bars", (esc) => `<p class="status">Distances are from the front wall line, as the stations. Give the bars' own ends as drawn.</p>${table(SLAB_BARS, e.bars, "bars", ["slabBars", "bars"], esc)}
+      ["Additional bars", (esc) => `<p class="status">Distances are from the front wall line, as the stations. Give the bars' own ends as drawn. L1 is the layer next to the mesh, L2 the one behind it.</p>${table(SLAB_BARS, e.bars, "bars", ["slabBars", "bars"], esc)}
         <label class="check"><input type="checkbox" data-f="check_ends" ${e.check_ends ? "checked" : ""}> Also check where the bars stop (anchorage, 8.4.3)</label>`],
       ["Shear links", (esc) => table(SLAB_LINKS, e.links, "links", ["slabLinks", "links"], esc)],
       ["Punching links", (esc) => `<p class="status">Links set out round the piles. Without any, the shear links that reach round a pile are counted.</p>${table(PUNCH, e.punching, "punching", ["punching", "links round a pile"], esc)}`],
@@ -143,9 +145,9 @@ function pages(e) {
         return `${range}${table(MESH, [z.front, z.back, z.horizontal, z.horizontal_back || z.horizontal], "", null, es, [[`${p}.front`, "Vertical, sea side"], [`${p}.back`, "Vertical, land side"], [`${p}.horizontal`, "Horizontal, sea side"], [`${p}.horizontal_back`, "Horizontal, land side"]])}
           ${optional(z.links, `${p}.links`, "Links", (path) => table([num("diameter", "Ø", "mm"), num("spacing", "Spacing up the wall", "mm"), num("leg_spacing", "Legs along the wall at", "mm")], [z.links], "", null, es, [[path, "Links"]]))}`;
       }
-      return `${range}<h4>Top bars</h4>${table(LAYER_BARS, z.top, `${p}.top`, ["layer", "a layer"], es)}
-        <h4>Bottom bars</h4>${table(LAYER_BARS, z.bottom, `${p}.bottom`, ["layer", "a layer"], es)}
-        ${one("side", "Each side", [num("count", "Bars", ""), num("diameter", "Ø", "mm")])}
+      return `${range}<div class="drawn-two"><div><h4>Top bars</h4>${table(LAYER_BARS, z.top, `${p}.top`, ["layer", "a layer"], es)}</div>
+        <div><h4>Bottom bars</h4>${table(LAYER_BARS, z.bottom, `${p}.bottom`, ["layer", "a layer"], es)}</div></div>
+        <h4>Sides, links and bars across</h4>${one("side", "Each side", [num("count", "Bars", ""), num("diameter", "Ø", "mm")])}
         ${one("links", "Links", [num("diameter", "Ø", "mm"), num("legs", "Vertical legs", ""), num("spacing", "Spacing", "mm")])}
         ${optional(z.across_top, `${p}.across_top`, "Bars across the beam, top", (path) => table(MESH, [z.across_top], "", null, es, [[path, "Across, top"]]))}
         ${optional(z.across_bottom, `${p}.across_bottom`, "Bars across the beam, bottom", (path) => table(MESH, [z.across_bottom], "", null, es, [[path, "Across, bottom"]]))}`;
@@ -174,16 +176,19 @@ function formOf(host, entry, x, h) {
         <span class="status">${h.from === "saved" ? "What you entered last." : "Filled in from Triton's design: change what differs."} Sizes, cover, concrete and steel come from the element's inputs: set them there as the drawing shows. ${esc(sizeText(x, h.fmt))}</span></div>
       <div class="drawn-pages">${ps.map(([t], i) => `<button type="button" data-page="${i}" class="${i === page ? "on" : ""}">${esc(t)}</button>`).join("")}
         ${lengths ? `<button type="button" class="quiet" data-length>Add a length</button>${ps.length > 1 ? '<button type="button" class="quiet" data-drop>Remove this length</button>' : ""}` : ""}</div>
-      <div class="drawn-page"><div class="drawn-sketch" data-sketch></div><div>${ps[page][1](esc)}</div></div>
+      <div class="drawn-page ${e.kind === "slab" ? "wide" : ""}"><div class="drawn-sketch" data-sketch></div><div>${ps[page][1](esc)}</div></div>
       <div class="row drawn-go">${page < ps.length - 1 ? '<button type="button" class="quiet" data-next>Next</button>' : ""}<button type="button" data-check>Check the drawing</button>
-        <button type="button" class="quiet" data-refill>Fill in again from Triton's design</button></div></div>`;
+        ${h.designed ? '<button type="button" class="quiet" data-refill>Fill in again from Triton's design</button>' : ""}</div></div>`;
     sketch(host.querySelector("[data-sketch]"), e, page, x, h);
     wire();
   };
   const wire = () => {
     host.querySelectorAll("[data-f]").forEach((el) => {
       el.oninput = () => {
-        const v = el.type === "checkbox" ? el.checked : el.type === "text" ? el.value : el.value === "" ? null : el.tagName === "SELECT" && !/^\d+$/.test(el.value) ? el.value : Number(el.value);
+        // The site's number boxes are text boxes underneath: data-num says which hold a number.
+        const typed = "num" in el.dataset || (el.tagName === "SELECT" && /^\d+$/.test(el.value));
+        const v = el.type === "checkbox" ? el.checked : !typed ? el.value : el.value.trim() === "" ? null : Number(el.value.replace(/,/g, ""));
+        if (typed && Number.isNaN(v)) return; // half typed, as a lone minus
         set(el.dataset.f, v);
         sketch(host.querySelector("[data-sketch]"), e, page, x, h);
       };
@@ -253,7 +258,7 @@ function pileSketch(e, x) {
   const sets = e.bars.map((b, i) => {
     const at = 130 + i * (90 / Math.max(e.bars.length, 1));
     return `<line x1="${at}" x2="${at}" y1="${y(b.top ?? top)}" y2="${y(b.bottom ?? toe)}" stroke="${barColour(b.diameter)}" stroke-width="4"><title>${b.count}Ø${b.diameter}</title></line>
-      ${text(at + 4, y(b.top ?? top) + 12, `${b.count}Ø${b.diameter}`, 'font-size="9"')}`;
+      ${text(at + 4, y(b.top ?? top) + 11 + 10 * e.bars.slice(0, i).filter((q) => Math.abs(y(q.top ?? top) - y(b.top ?? top)) < 9).length, `${b.count}Ø${b.diameter}`, 'font-size="8.5" class="sk-tag"')}`;
   });
   const links = e.links.map((q) => {
     const a = y(q.top ?? top), b = y(q.bottom ?? toe);
@@ -294,17 +299,22 @@ function slabSketch(e, x, page) {
   const one = ([kind, title], n) => {
     const y0 = 20 + n * 118, H = 74;
     const place = (q) => q.strip === "all" || q.strip === kind;
-    const bars = e.bars.filter((q) => q.layer.endsWith(along) && place(q)).map((q) => {
+    const bars = e.bars.filter((q) => q.layer.endsWith(along) && place(q)).map((q, i, all) => {
       const low = q.layer.startsWith("bottom");
+      // Labels of bars over the same length, one above the other.
+      const mid = (r) => (px(r.from_sea, a) + px(r.to_sea, b)) / 2;
+      const n = all.slice(0, i).filter((r) => r.layer === q.layer && Math.abs(mid(r) - mid(q)) < 40).length;
       const y = low ? y0 + H - 9 - 6 * q.level : y0 + 9 + 6 * q.level;
-      return `<line x1="${px(q.from_sea, a)}" x2="${px(q.to_sea, b)}" y1="${y}" y2="${y}" stroke="${barColour(q.diameter)}" stroke-width="3"><title>Ø${q.diameter} @ ${q.spacing}</title></line>${text((px(q.from_sea, a) + px(q.to_sea, b)) / 2, low ? y - 4 : y + 10, `Ø${q.diameter}@${q.spacing}`, 'text-anchor="middle" font-size="9"')}`;
+      return `<line x1="${px(q.from_sea, a)}" x2="${px(q.to_sea, b)}" y1="${y}" y2="${y}" stroke="${barColour(q.diameter)}" stroke-width="3"><title>Ø${q.diameter} @ ${q.spacing}</title></line>${text((px(q.from_sea, a) + px(q.to_sea, b)) / 2, low ? y0 + H - 26 - 7 * n : y0 + 28 + 7 * n, `Ø${q.diameter}@${q.spacing}`, 'text-anchor="middle" font-size="7"')}`;
     }).join("");
     const links = e.links.filter(place).map((q) => { const l = px(q.from_sea, a), r = px(q.to_sea, b); return `<rect x="${l}" y="${y0 + 4}" width="${Math.max(r - l, 0)}" height="${H - 8}" class="sk-links ${page === 2 ? "on" : ""}"/>${page === 2 ? text((l + r) / 2, y0 + H / 2 + 3, `Ø${q.diameter}`, 'text-anchor="middle" font-size="10"') : ""}`; }).join("");
     const mesh = ["bottom", "top"].map((f) => { const y = f === "bottom" ? y0 + H - 7 : y0 + 7; const m = e.mesh[`${f}_${along}`]; return `<line x1="16" x2="484" y1="${y}" y2="${y}" stroke="${barColour(m.diameter)}" stroke-width="2"/>`; }).join("");
     const piles = (sd.pile_rows_m || []).map((r) => (kind === "column" ? `<rect x="${px(r) - 7}" y="${y0 + H}" width="14" height="14" class="sk-pile"/>` : "")).join("");
     return `${text(16, y0 - 6, title, 'font-size="11" font-weight="600"')}<rect x="16" y="${y0}" width="468" height="${H}" class="sk-conc"/>${piles}${links}${mesh}${bars}`;
   };
-  const ticks = (sd.stations || [a, b]).map((s) => text(px(s), 246, Number(s).toFixed(1).replace(/\.0$/, ""), 'text-anchor="middle" font-size="9"')).join("");
+  const at = [];
+  for (const s of [...(sd.stations || [a, b])].sort((p, q) => p - q)) if (!at.length || px(s) - px(at.at(-1)) > 22) at.push(s);
+  const ticks = at.map((s) => text(px(s), 246, Number(s).toFixed(1).replace(/\.0$/, ""), 'text-anchor="middle" font-size="9"')).join("");
   return svg(500, 262, `${strips.map(one).join("")}${ticks}${text(250, 259, "m from the front wall line, the sea on the left", 'text-anchor="middle" font-size="10"')}`, "Cut across the deck with the bars as typed");
 }
 
