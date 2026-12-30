@@ -3732,7 +3732,8 @@ function drawingHelp() {
       <li>Download <em>Revit (.crm drawings file)</em> for the elements ticked.</li>
       <li>Paste <a class="quiet-link" href="${ROOT}/api/revit/triton-draw-bars.txt">the Triton DevKit code</a> into your DevKit code
         runner in Revit and run it (made for Revit 2024). It asks for the .crm file, lists its drawings to tick, and draws
-        them all in one new drafting view (or a drafting view each, or the open view at a point you click).</li>
+        them in new drafting views, one for each scale, so text, dimensions and families come out at their sizes on paper
+        (or a drafting view each, or the open view at a point you click).</li>
       <li>Load the office families first. A family that is not loaded is drawn with lines, and the summary at the end lists
         it, with any parameter it could not set and the parameters the family does have: send that list to Triton.</li>
     </ol>

@@ -5,8 +5,9 @@ Adds a "Draw bars" button (Add-Ins tab > Triton). It runs the same code as the D
 text (TritonDrawBars.txt): it asks for a Triton drawings file (.crm; Triton, Design tab >
 Drawings > Revit), lists its drawings, and draws the ones you tick:
 
-  * all in one new drafting view for the run (the default), each drawing in its frame
-    with a caption under it and a base point (BP) to copy it from, or
+  * in new drafting views for the run (the default), one for each scale of the drawings
+    ticked, each drawing in its frame with a caption under it and a base point (BP) to
+    copy it from, or
   * each in its own drafting view, "Triton - <section> - <drawing>" (drawn again in
     place when the view already exists), or
   * into the view that is open, the top left at a point you click.
