@@ -1833,6 +1833,7 @@ def _drawings(
         raise HTTPException(404, "This section has not been designed yet.")
     # ?element=A&element=B (the drawings thread's form) and ?elements=A,B (every export) both pick.
     picked = ",".join([e for e in element or [] if e] + ([elements] if elements else []))
+    whole = results
     _, results, suffix = _picked(section, results, picked)
     results = _detailed(results, "Drawings")
     data = drawings.drawings(project.info.name, results, project.drawings, section.name, None)
@@ -1847,13 +1848,17 @@ def _drawings(
             + (" among the picked elements." if suffix else "."),
         )
     # The issue sheets (PDF, the DXF's sheet layout; in the .crm for placing the views on Revit sheets).
+    levels = [(w.name, w.level) for w in section.site.water_levels]
+    like = None
+    if suffix:
+        # Some elements: on the sheets the whole set has them on, so a sheet number is always one sheet.
+        every, _ = standard_mod.detailed_only(whole, _BARS)
+        full = drawings.drawings(project.info.name, every, project.drawings, section.name, None)
+        like = sheets.compose(
+            full, project.info, project.drawings, section.name, levels, sheets.kinds_of(every)
+        )
     data["sheets"] = sheets.compose(
-        data,
-        project.info,
-        project.drawings,
-        section.name,
-        [(w.name, w.level) for w in section.site.water_levels],
-        sheets.kinds_of(results),
+        data, project.info, project.drawings, section.name, levels, sheets.kinds_of(results), like
     )
     name = drawings.safe_name(" ".join(x for x in (project.info.name, section.name + suffix) if x)).replace(
         " ", "_"

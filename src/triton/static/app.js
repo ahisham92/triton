@@ -625,7 +625,7 @@ const DRAWING_PAGES = [
   { title: "Revit families", intro: "The Revit families placed for cut bars, pile sections, links and the slab's additional bars.", keys: ["cut_bar_family", "pile_section_family", "stirrup_family", "additional_bars_x_family", "additional_bars_y_family"] },
   { title: "Layers and styles", intro: "AutoCAD layers and Revit line styles for the concrete outline, zones, text and dimensions.", keys: ["concrete_cad_layer", "concrete_revit_line_style", "zones_cad_layer", "zones_revit_line_style", "text_cad_layer", "revit_text_type", "revit_dimension_type"] },
   { title: "Views and rules", intro: "Drafting view names and scale, and how bars are drawn past their zone and into the slab.", keys: ["revit_view_prefix", "revit_view_scale", "lap_factor", "pile_into_slab"] },
-  { title: "Sheets", intro: "The issue sheets of the PDF and the DXF: size, sheet numbers, the design stage in the stamp and the general notes.", keys: ["sheet_size", "sheet_prefix", "design_stage", "sheet_notes"] },
+  { title: "Sheets", intro: "The issue sheets of the PDF and the DXF: size, sheet numbers, the design stage in the stamp and the general notes.", keys: ["sheet_size", "sheet_prefix", "design_stage", "sheet_notes", "sheet_tides"] },
 ];
 
 async function projectFlow(box, p) {
@@ -3658,11 +3658,12 @@ function drawingHelp() {
       and shear link zones. Bars use the office line styles (T32-Reinforcement Section …) and families (pile section, cut bar, link, slab additional
       bars); the names are on the Project tab under <em>Drawing names</em>.</p>
     <h3>PDF sheets</h3>
-    <p>Download <em>PDF sheets</em>: every drawing on issue sheets as the office issues them (A1, or A0 or longer where a drawing needs it;
-      drawings keep their scale), a page each, with the frame and the title column: notes, the section's tidal levels, project,
-      design stage and month, scale, drawn, designed, checked and approved by (Project tab), sheet title and sheet number
-      (pile layout 1xx, slab 2xx, piles 4xx, beams 5xx). It opens on a phone and prints to scale. The notes, the stage, the sheet size and the
-      number prefix are on the Project tab under <em>Drawing names › Sheets</em>.</p>
+    <p>Download <em>PDF sheets</em>: every drawing on issue sheets as the office issues them (A1, or A0 where that takes less paper or a
+      drawing needs it, or longer; drawings keep their scale), a page each, with the frame and the title column: notes, the section's tidal
+      levels, project, design stage and the month of issue, scale, drawn, designed, checked and approved by (Project tab), sheet title and
+      sheet number: project number, section code, then pile layout 1xx, slab 2xx, piles 4xx, beams 5xx (e.g. N25185-01A-SC-401). A sheet
+      keeps its number when only some elements are picked. It opens on a phone and prints to scale. The notes, the stage, the sheet size,
+      the number prefix and the tidal levels are on the Project tab under <em>Drawing names › Sheets</em>.</p>
     <h3>AutoCAD</h3>
     <p>Download <em>AutoCAD (DXF)</em> and open it (File › Open, file type DXF). It holds the same sheets side by side in model space in
       paper mm (1 unit = 1 mm on the printed sheet), frame and title column included; the office families are drawn as lines and dots.
@@ -3684,7 +3685,12 @@ function drawingHelp() {
   document.getElementById("downloads").after(box);
   const dxfLink = document.querySelector('#drawings a[data-draw="dxf"]');
   const model = document.getElementById("drawing-model-dxf");
-  if (dxfLink && model) model.href = dxfLink.href + (dxfLink.href.includes("?") ? "&" : "?") + "layout=model";
+  // The 1:1 file of the elements picked now (the export pick's links are set again when it changes).
+  const modelHref = () => dxfLink.href + (dxfLink.href.includes("?") ? "&" : "?") + "layout=model";
+  if (dxfLink && model) {
+    model.href = modelHref();
+    model.onclick = () => (model.href = modelHref());
+  }
 }
 
 // One pick of elements for every download in the export row: All, or only the ticked ones
@@ -3741,6 +3747,9 @@ function wireExportPick(names, steelOnly, anyCages) {
       dr.hidden = !bars;
       dr.querySelectorAll("a[data-draw]").forEach((a) => (a.href = link(`drawings.${a.dataset.draw}`)));
     }
+    // The help's 1:1 DXF link follows the pick too (the help may be open while it changes).
+    const model = document.getElementById("drawing-model-dxf");
+    if (model) model.href = link("drawings.dxf", "layout=model");
   };
   if (detail) detail.onchange = draw;
   draw();

@@ -2127,8 +2127,10 @@ class DrawingSettings(_Model):
     sheet_prefix: str = Field(
         "",
         title="Sheet numbers start with",
-        description="Empty: the project number and -SC- (e.g. N25185-SC-). Then 1xx pile layout, 2xx slab, "
-        "4xx piles, 5xx beams, as the office numbers them.",
+        description="{number}: the project number, {section}: the section's code (its name without the "
+        "word Section: Section 01a gives 01A), e.g. {number}-0100D-FD-{section}-SC-. Empty: "
+        "{number}-{section}-SC- (N25185-01A-SC-). Then 1xx pile layout, 2xx slab, 4xx piles, 5xx beams, as "
+        "the office numbers them.",
     )
     design_stage: str = Field(
         "FINAL DESIGN", title="Design stage", description="In the stamp box, with the month and year."
@@ -2137,6 +2139,12 @@ class DrawingSettings(_Model):
         default_factory=lambda: list(SHEET_NOTES),
         title="General notes",
         description="One per line, numbered on every sheet under Notes.",
+    )
+    sheet_tides: bool = Field(
+        True,
+        title="Tidal levels on the sheets",
+        description="The section's water levels (3D view settings; the Clashes tab checks the front beam "
+        "against them too) as the tidal bar under the notes.",
     )
 
 
