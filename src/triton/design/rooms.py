@@ -238,6 +238,7 @@ def part_shear(
     fck: float,
     gc: float,
     alpha_cc: float,
+    cot_max: np.ndarray,
     fctm: float,
     fywd: float,
     fyk: float,
@@ -249,7 +250,7 @@ def part_shear(
     walls_need_links: bool = True,
 ) -> dict:
     """One part (a wall, the floor or the roof) as a closed thin-walled section with its own closed
-    links (two vertical legs): V and T with cot θ from 2.5 down to 1 (6.2.3, 6.3.2(4))."""
+    links (two vertical legs): V and T with cot θ from ``cot_max`` (2.5) down to 1 (6.2.3, 6.3.2(4))."""
     fcd = alpha_cc * fck / gc
     nu1 = 0.6 * (1 - fck / 250)
     z = 0.9 * d
@@ -270,10 +271,10 @@ def part_shear(
     def tmax(c):
         return 2 * nu1 * fcd * ak * tef / (c + 1 / c) / 1e6
 
-    cot = np.full(len(V), 2.5)
-    ok = V / vmax(2.5) + T / tmax(2.5) <= 1
+    cot = np.array(cot_max, float)
+    ok = V / vmax(cot) + T / tmax(cot) <= 1
     for c in np.linspace(2.5, 1.0, 31):
-        m = ~ok & (V / vmax(c) + T / tmax(c) <= 1)
+        m = ~ok & (c <= cot_max) & (V / vmax(c) + T / tmax(c) <= 1)
         cot[m] = c
         ok |= m
     crushed = ~ok
@@ -634,7 +635,8 @@ def check_shape(ctx: Context, shape: Shape, room: BeamRoom) -> dict:
                 rho=rho_l,
                 fck=conc.fck,
                 gc=pf.gamma_c,
-                alpha_cc=pf.alpha_cc,
+                alpha_cc=pf.acc_other,
+                cot_max=pf.cot_max(n),
                 fctm=conc.fctm,
                 fywd=fywd,
                 fyk=fyk,
@@ -656,7 +658,8 @@ def check_shape(ctx: Context, shape: Shape, room: BeamRoom) -> dict:
                 rho=0.002,
                 fck=conc.fck,
                 gc=pf.gamma_c,
-                alpha_cc=pf.alpha_cc,
+                alpha_cc=pf.acc_other,
+                cot_max=pf.cot_max(n),
                 fctm=conc.fctm,
                 fywd=fywd,
                 fyk=fyk,
@@ -998,7 +1001,8 @@ def frame_action(ctx: Context, shape: Shape, room: BeamRoom) -> dict:
         if float(tn.min()) < 0
         else _vrdc(conc.fck, pf.gamma_c, 1000, d, floor["rho"], min(sig, 0.2 * conc.fck / pf.gamma_c))
     )
-    need = 0.0 if v_ed <= vrdc else v_ed * 1e3 / (0.9 * d * fywd * 2.5)  # mm² of leg per mm, per metre width
+    cot = float(pf.cot_max(tn.min()))
+    need = 0.0 if v_ed <= vrdc else v_ed * 1e3 / (0.9 * d * fywd * cot)  # mm² of leg per mm, per metre width
     fs: dict[str, Any] = {
         "V_kN_per_m": round(v_ed, 1),
         "VRd_c_kN_per_m": round(vrdc, 1),
@@ -1017,17 +1021,17 @@ def frame_action(ctx: Context, shape: Shape, room: BeamRoom) -> dict:
             s = min(s, 0.75 * d)
             if s >= 100:
                 fs["links"] = f"Ø{phi} legs at {s:.0f} × {s:.0f} mm"
-                vrds = a * (1000 / s) / s * 0.9 * d * fywd * 2.5 / 1e3
+                vrds = a * (1000 / s) / s * 0.9 * d * fywd * cot / 1e3
                 vmax = (
                     1000
                     * 0.9
                     * d
                     * 0.6
                     * (1 - conc.fck / 250)
-                    * pf.alpha_cc
+                    * pf.acc_other
                     * conc.fck
                     / pf.gamma_c
-                    / (2.5 + 0.4)
+                    / (cot + 1 / cot)
                     / 1e3
                 )
                 fs["utilisation"] = round(max(v_ed / vrds, v_ed / vmax), 3)

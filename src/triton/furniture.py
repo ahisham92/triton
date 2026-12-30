@@ -714,8 +714,9 @@ def design(
                 fb["cover_mm"],
                 project.design.partial_factors.gamma_c,
                 project.design.partial_factors.gamma_s,
-                project.design.partial_factors.alpha_cc,
+                project.design.partial_factors.acc_other,
                 f.bollards,
+                acc_bending=project.design.partial_factors.acc_bending,
             )
         )
     if f.sts_crane:

@@ -21,7 +21,7 @@ from .design.dwall_design import fmt_uf as dwall_fmt
 from .design.spw_design import fmt_uf
 from .figures import deflected_shape, slab_bars, slab_stations
 from .materials import STEEL_DENSITY
-from .project import DesignSettings, Project, Section
+from .project import ANNEX_NAMES, DesignSettings, Project, Section
 
 
 @dataclass
@@ -781,7 +781,13 @@ def _criteria(r: Report, s: DesignSettings, section: Section, res: dict) -> None
             ("γc / γs", f"{pf.gamma_c:g} / {pf.gamma_s:g}"),
             ("γc / γs accidental and seismic", f"{pf.gamma_c_accidental:g} / {pf.gamma_s_accidental:g}"),
             ("γM0 / γM1", f"{pf.gamma_m0:g} / {pf.gamma_m1:g}"),
-            ("αcc", f"{pf.alpha_cc:g}"),
+            ("National Annex to EN 1992-1-1", ANNEX_NAMES[pf.national_annex]),
+            (
+                "αcc",
+                f"{pf.acc_bending:g}"
+                if pf.acc_bending == pf.acc_other
+                else f"{pf.acc_bending:g} in bending and axial load, {pf.acc_other:g} for the rest",
+            ),
             ("Concrete area", "net of the bars" if pf.deduct_bar_area else "gross (as AdSec)"),
             (
                 "Reinforcement curve",

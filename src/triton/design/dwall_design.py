@@ -136,14 +136,15 @@ class _Ctx:
         self.conc = concrete(wall.concrete or settings.materials.concrete)
         self.fyk = REINFORCEMENT_GRADES[settings.reinforcement.grade]
         self.fyd = self.fyk / pf.gamma_s
-        self.fcd = pf.alpha_cc * self.conc.fck / pf.gamma_c
+        self.fcd = pf.acc_other * self.conc.fck / pf.gamma_c
         self.gamma_c = pf.gamma_c
+        self.cot_max = pf.cot_max
         self.e_eff = self.conc.ecm / (1 + settings.cracking.creep_coefficient)
         self.clear = settings.reinforcement.slab_min_clear_spacing
         self.bars = settings.reinforcement.bar_diameters
         self.v_opts = _options(self.bars, wall.vertical_spacings, wall.max_layers, self.clear)
         self.h_opts = _options(self.bars, wall.horizontal_spacings, 1, self.clear)
-        self.laws = rect_laws(self.conc.fck, pf.gamma_c, pf.gamma_s, pf.alpha_cc, self.fyk, pf.steel_curve)
+        self.laws = rect_laws(self.conc.fck, pf.gamma_c, pf.gamma_s, pf.acc_bending, self.fyk, pf.steel_curve)
         self.limits = {"front": wall.crack_width_limit, "back": wall.crack_width_limit_back}
 
     def need(self, m: np.ndarray, n: np.ndarray, d: float) -> float:
@@ -233,8 +234,8 @@ class _Ctx:
         v = np.maximum(0.18 / self.gamma_c * k * (100 * np.minimum(rho, 0.02) * fck) ** (1 / 3), v_min)
         return np.maximum(v + 0.15 * sigma, 0.0) * 1000 * d / 1e3
 
-    def links(self, v_ed: float, d: float) -> dict:
-        """Links for v_ed (kN/m) on a 1 m strip, 6.2.3."""
+    def links(self, v_ed: float, d: float, n: float = 0.0) -> dict:
+        """Links for v_ed (kN/m) on a 1 m strip, 6.2.3; ``n``: its axial force, tension negative."""
         nu = 0.6 * (1 - self.conc.fck / 250)
         z = 0.9 * d
         fywd = self.fyd
@@ -242,7 +243,7 @@ class _Ctx:
         def vmax(cot):
             return 1000 * z * nu * self.fcd / (cot + 1 / cot) / 1e3
 
-        cot = next((c for c in np.arange(2.5, 0.999, -0.05) if vmax(c) >= v_ed), None)
+        cot = next((c for c in np.arange(float(self.cot_max(n)), 0.999, -0.05) if vmax(c) >= v_ed), None)
         if cot is None:
             return {"crushes": True, "VRd_max_kN_per_m": round(vmax(1.0), 1), "cot_theta": 1.0}
         need = max(v_ed * 1e3 / (z * fywd * cot), 0.08 * math.sqrt(self.conc.fck) / self.fyk * 1000)  # mm²/mm
@@ -339,7 +340,7 @@ def _zone(ctx: _Ctx, uls: pd.DataFrame, qp: pd.DataFrame, phi_h: float) -> dict:
         )
         if (v > vrdc + 1e-9).any():
             dd = float(d[j])
-            lk = ctx.links(float(v.max()), dd)
+            lk = ctx.links(float(v.max()), dd, float(n[v > vrdc + 1e-9].min()))
             shear["links"] = lk
             cap = min(lk.get("VRd_s_kN_per_m") or 0.0, lk.get("VRd_max_kN_per_m") or 0.0)
             shear["util"] = round(float(v.max()) / cap, 3) if cap > 0 else 99.0

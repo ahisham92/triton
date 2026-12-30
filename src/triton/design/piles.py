@@ -381,7 +381,7 @@ def _section(pile: PileInput, a: Arrangement, settings: DesignSettings, accident
     return CircularSection(
         pile.diameter,
         tuple(Ring(r.count, r.diameter, r.radius) for r in a.rings),
-        ConcreteLaw(fck, gamma_c, pf.alpha_cc),
+        ConcreteLaw(fck, gamma_c, pf.acc_bending),
         SteelLaw.of(fyk, gamma_s, pf.steel_curve),
         deduct=pf.deduct_bar_area,
     )

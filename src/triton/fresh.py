@@ -81,6 +81,8 @@ def _settings_left_out(project: Project) -> dict:
     out: dict = {"joints": True, "construction_joints": True}  # the latter in the elements' own parts
     if project.design.reinforcement.slab_min_bar_spacing is None:
         out["reinforcement"] = {"slab_min_bar_spacing"}
+    if project.design.partial_factors.national_annex == "eurocode":
+        out["partial_factors"] = {"national_annex"}
     return out
 
 
@@ -150,6 +152,8 @@ def fingerprint(project: Project, section: Section, workbook: dict[str, Any] | N
                 z.pop("land", None)  # no land side: walls stored before it keep their hash
         if own.get("target_utilisation") == 1.0:
             own.pop("target_utilisation")  # the default: designs made before it keep their hash
+        if own.get("link_utilisation") == 1.0:
+            own.pop("link_utilisation")
         if not own.get("main_bars"):
             own.pop("main_bars", None)
         if own.get("positive_moment") == "project":

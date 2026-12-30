@@ -131,6 +131,7 @@ def infill_as_pile(wall: CombiWallInput) -> PileInput:
         concrete=wall.concrete,
         bar_count=wall.bar_count,
         target_utilisation=wall.target_utilisation,
+        link_utilisation=wall.link_utilisation,
         head_level=wall.top_level_to_ignore,
         # The tube is a permanent casing over the whole infill: no crack width check, so the cracks
         # do not drive the infill cage either.

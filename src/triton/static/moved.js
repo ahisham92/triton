@@ -171,7 +171,7 @@ export async function renderMovedPiles(host, h) {
             <td>${q.V_before == null ? "–" : fmt(q.V_before)} → ${q.V_after == null ? "under a beam" : fmt(q.V_after)}</td>
             <td>${u(q.before)}</td><td>${q.after == null ? "–" : `<span class="${q.passed ? "flag-ok" : "flag-bad"}">${fmt(q.after, 3)}</span>`}</td>
             <td>${q.links_after ? (q.links_before ? "needed, as before" : '<span class="flag-bad">needed now</span>') : q.links_before ? "no longer needed" : "none"}</td></tr>`)
-          .join("")}</table></div><p class="status">Punching utilisation is vEd over vRd,c; above 1 the head needs links, which can carry up to 1.5 (kmax).</p>`;
+          .join("")}</table></div><p class="status">Punching utilisation is vEd over vRd,c; above 1 the head needs links, which can carry up to 1.5 (kmax; 2.0 in the UK and Singapore annexes).</p>`;
     return html;
   };
 

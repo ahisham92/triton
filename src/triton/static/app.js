@@ -1131,6 +1131,7 @@ function prettyOption(o) {
     lap: "Lapped", raw: "Raw values", average: "Average with neighbours", unified: "Unified", zoned: "Zoned", coupler: "Couplers", least_steel: "Least steel", standard_lengths: "Standard cut lengths",
     min_cost: "Lowest cost", en1992: "EN 1992-1-1 (Table 4.4N)", en1993_5: "EN 1993-5 (Table 4.2)", bs6349: "BS 6349-1-4 (maritime)", uniform: "Uniform slab", column_and_field: "Column and field strips",
     office: "Office sheets", ec2: "EN 1992-1-1", type: "One per pile type", head: "Each head its own", ec3: "EN 1993 (plastic filled, shell buckling empty)", ei_split: "E·I split where filled", all: "All actions on the tube",
+    eurocode: "None (recommended values)", uk: "UK (BS EN)", singapore: "Singapore (SS EN)", ireland: "Ireland (I.S. EN)",
     largest_together: "Largest N, V and M together (safer)", shown: "Shown beside the result", counted: "Counted in the utilisation", slope: "Slope of the moment (dM/dz)", with_moment: "Largest moment with its own N and V (office sheet)",
     feltham: "Feltham", two_legs: "Two legs per hoop", peak: "Peak (as they are)", face_mean: "Face mean (each face on its own)",
     ring_mean: "Ring mean (all round the pile)", envelope_face_mean: "Envelope, then face mean",

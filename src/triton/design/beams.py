@@ -857,7 +857,7 @@ def adsec_lines(g: Geometry, cage: Cage, dg: float) -> list[dict]:
 def _laws(beam: BeamInput, settings: DesignSettings) -> tuple[ConcreteLaw, SteelLaw]:
     pf = settings.partial_factors
     fyk = REINFORCEMENT_GRADES[settings.reinforcement.grade]
-    return ConcreteLaw(concrete(beam.concrete).fck, pf.gamma_c, pf.alpha_cc), SteelLaw.of(
+    return ConcreteLaw(concrete(beam.concrete).fck, pf.gamma_c, pf.acc_bending), SteelLaw.of(
         fyk, pf.gamma_s, pf.steel_curve
     )
 
@@ -1014,11 +1014,45 @@ def link_design(
     trans: pd.DataFrame,
     trans_bars: dict | None,
 ) -> dict:
+    """``_link_design``, with the beam's spare capacity: the links are designed for the shear and torsion
+    divided by ``link_utilisation``, and the results given for the actions themselves."""
+    aim = beam.link_utilisation
+    if aim >= 1:
+        return _link_design(beam, settings, g, cage, shear, trans, trans_bars)
+    more = [
+        f.assign(**{c: f[c] / aim for c in ("V", "T", "Vh") if c in f}) if len(f) else f
+        for f in (shear, trans)
+    ]
+    out = _link_design(beam, settings, g, cage, *more, trans_bars)
+    if not out["passed"]:
+        out = _link_design(beam, settings, g, cage, shear, trans, trans_bars)
+        out["notes"].append(
+            f"No links stay within the utilisation of {aim:g} asked for: designed to 1.0 instead."
+        )
+        return out
+    out["utilisation"] = round(out["utilisation"] * aim, 3)
+    out["torsion_long_steel_mm2"] = round(out["torsion_long_steel_mm2"] * aim)
+    for part, keys in (("governing", ("V_kN", "T_kNm")), ("horizontal", ("V_kN",))):
+        for k in keys if part in out else ():
+            out[part][k] = round(out[part][k] * aim, 1)
+    out["notes"].append(f"Links designed for a utilisation of at most {aim:g}.")
+    return out
+
+
+def _link_design(
+    beam: BeamInput,
+    settings: DesignSettings,
+    g: Geometry,
+    cage: Cage,
+    shear: pd.DataFrame,
+    trans: pd.DataFrame,
+    trans_bars: dict | None,
+) -> dict:
     """One link arrangement for the whole beam: shear with torsion, horizontal and transverse shear."""
     pf = settings.partial_factors
     conc = concrete(beam.concrete)
     fck = conc.fck
-    fcd = pf.alpha_cc * fck / pf.gamma_c
+    fcd = pf.acc_other * fck / pf.gamma_c
     fyk = REINFORCEMENT_GRADES[settings.reinforcement.grade]
     fywd = fyk / pf.gamma_s
     b, h = g.b, g.h
@@ -1040,7 +1074,7 @@ def link_design(
     N = shear["N"].to_numpy(float) if len(shear) else np.zeros(0)
     sigma_cp = np.minimum(N * 1e3 / ac, 0.2 * fcd)
     vrdc = np.where(N < 0, 0.0, _vrdc(fck, pf.gamma_c, b, d, rho, sigma_cp))
-    fctd = pf.alpha_cc * 0.7 * conc.fctm / pf.gamma_c
+    fctd = pf.acc_other * 0.7 * conc.fctm / pf.gamma_c
     trdc = fctd * 2 * ak * tef / 1e6  # kNm
     concrete_only = V / np.maximum(vrdc, 1e-9) + T / trdc <= 1.0
 
@@ -1050,10 +1084,11 @@ def link_design(
     def tmax(cot):
         return 2 * nu1 * fcd * ak * tef / (cot + 1 / cot) / 1e6
 
-    cot = np.full(len(V), 2.5)
-    ok = V / vmax(2.5) + T / tmax(2.5) <= 1
+    cot_top = pf.cot_max(N)  # 2.5, or the National Annex value in tension
+    cot = cot_top.copy()
+    ok = V / vmax(cot) + T / tmax(cot) <= 1
     for c in np.linspace(2.5, 1.0, 31):
-        m = ~ok & (V / vmax(c) + T / tmax(c) <= 1)
+        m = ~ok & (c <= cot_top) & (V / vmax(c) + T / tmax(c) <= 1)
         cot[m] = c
         ok |= m
     crushed = ~ok
@@ -1067,7 +1102,7 @@ def link_design(
     dh = b - g.inner(cage.side.phi if cage.side.count else cage.top.phi)
     rho_h = (cage.side.area + math.pi * cage.top.phi**2 / 4 + math.pi * cage.bottom.phi**2 / 4) / (h * dh)
     vrdc_h = np.where(N < 0, 0.0, _vrdc(fck, pf.gamma_c, h, dh, rho_h, sigma_cp))
-    ash = np.where(Vh > vrdc_h, Vh * 1e3 / (0.9 * dh * fywd * 2.5), 0.0) / 2  # per horizontal leg
+    ash = np.where(Vh > vrdc_h, Vh * 1e3 / (0.9 * dh * fywd * cot_top), 0.0) / 2  # per horizontal leg
     ash += at_leg  # torsion acts on every side of the outer link
 
     # Transverse shear per metre (vertical legs spread over the width).
@@ -1080,7 +1115,7 @@ def link_design(
         vt = np.abs(trans["V"].to_numpy(float))
         vrdc_t = np.where(nt < 0, 0.0, _vrdc(fck, pf.gamma_c, 1000, dt, rho_t, sig_t))
         # mm² of vertical leg per mm along the beam per mm across
-        ast_m2 = np.where(vt > vrdc_t, vt * 1e3 / (0.9 * dt * fywd * 2.5) / 1000, 0.0)
+        ast_m2 = np.where(vt > vrdc_t, vt * 1e3 / (0.9 * dt * fywd * pf.cot_max(nt)) / 1000, 0.0)
 
     rho_w_min = 0.08 * math.sqrt(fck) / fyk
     s_max = min(0.75 * d, 600.0)

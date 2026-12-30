@@ -81,11 +81,13 @@ export const DESIGN_PAGES = [
     intro: "Material factors on the characteristic strengths. The design strengths they give with the project grades are worked out below.",
     art: (o, h) => {
       const pf = o.partial_factors || {};
+      const annex = (pf.national_annex || "eurocode") !== "eurocode"; // UK, Singapore, Ireland: αcc 0.85 in bending
+      const acc = annex ? Math.min(pf.alpha_cc, 0.85) : pf.alpha_cc;
       const fck = grade(h.materials?.concrete, o.materials?.concrete)?.fck;
       const fyk = parseFloat(String(o.reinforcement?.grade || "B500").replace(/\D+/g, "")) || 500;
       const fy = parseFloat(String(o.materials?.structural_steel || "").replace(/\D+/g, ""));
       const rows = [
-        ["Concrete", `fcd = αcc·fck / γc = ${n(pf.alpha_cc, 2)} × ${n(fck)} / ${n(pf.gamma_c, 2)}`, fck && pf.gamma_c ? (pf.alpha_cc * fck) / pf.gamma_c : null, fck, C.concrete],
+        ["Concrete", `${annex ? "bending " : ""}fcd = αcc·fck / γc = ${n(acc, 2)} × ${n(fck)} / ${n(pf.gamma_c, 2)}`, fck && pf.gamma_c ? (acc * fck) / pf.gamma_c : null, fck, C.concrete],
         ["Reinforcement", `fyd = fyk / γs = ${n(fyk)} / ${n(pf.gamma_s, 2)}`, fyk / (pf.gamma_s || 1), fyk, C.bar],
         ["Steel section", `fy / γM0 = ${n(fy)} / ${n(pf.gamma_m0, 2)}`, fy && pf.gamma_m0 ? fy / pf.gamma_m0 : null, fy, C.steel],
       ];
@@ -260,11 +262,11 @@ const BEAM_PAGES = [
   { title: "Size and cover", keys: ["width", "depth", "cover", "link_diameter", "concrete"], intro: "The beam's cross-section, its concrete and cover. Empty values use the project's.", art: beamArt },
   { title: "Plaxis results", keys: ["positive_moment", "spikes", "spike_ratio"], intro: "How the Plaxis plate results are read: the moment sign, and whether spikes are kept or removed." },
   { title: "Cracking", keys: ["crack_width_limit", "crack_width_limit_bottom", "joint_spacing", "restraint_factor"], intro: "Crack width limits on each face and the restraint check along the beam." },
-  { title: "Main bars", keys: ["target_utilisation", "main_bars"], intro: "Spare capacity to keep in the main bars, and the bar sizes this element may use." },
+  { title: "Spare capacity and bars", keys: ["target_utilisation", "link_utilisation", "main_bars"], intro: "Spare capacity to keep in the main bars and in the links, and the bar sizes this element may use." },
 ];
 export const ELEMENT_PAGES = {
   pile: [{ title: "Pile", keys: ["concrete", "diameter", "cover", "link_diameter", "link_size", "link_spacing", "count", "bar_count", "head_level", "crack_width_limit"], intro: "The pile's size, cover and top level. Empty values use the project's.", art: pileArt },
-    { title: "Main bars", keys: ["target_utilisation", "main_bars"], intro: "Spare capacity to keep in the main bars, and the bar sizes this element may use." }],
+    { title: "Spare capacity and bars", keys: ["target_utilisation", "link_utilisation", "main_bars"], intro: "Spare capacity to keep in the main bars and in the links, and the bar sizes this element may use." }],
   front_beam: BEAM_PAGES,
   rear_beam: BEAM_PAGES,
   transverse_beam: BEAM_PAGES,
@@ -272,13 +274,13 @@ export const ELEMENT_PAGES = {
     { title: "Thickness and covers", keys: ["concrete", "thickness", "cover_top", "cover_bottom", "crack_width_limit", "crack_width_limit_bottom"], intro: "The slab section. Empty values use the project's.", art: slabArt },
     { title: "Strips and stations", keys: ["strips", "strip_direction", "column_strip_width", "field_strip_width", "stations", "station_thicknesses", "positive_moment", "zone_size", "peaks", "twisting", "min_zone_length", "corner_zone", "corner_zone_length"], intro: "How the slab is cut into column and field strips and design stations." },
     { title: "Bar layout", keys: ["target_utilisation", "main_bars", "layout_bottom_x", "layout_bottom_y", "layout_top_x", "layout_top_y", "mesh_bottom_x", "mesh_bottom_y", "mesh_top_x", "mesh_top_y"], intro: "The basic mesh on each face and whether additional bars go on top of it." },
-    { title: "Punching and shear", keys: ["punching_thickness", "punching_piles", "punching_per", "punching_fix", "punching_depths", "punching_face_beta", "shear_links", "shear_in_tension"], intro: "Punching round the pile heads and one-way shear." },
+    { title: "Punching and shear", keys: ["link_utilisation", "punching_thickness", "punching_piles", "punching_per", "punching_fix", "punching_depths", "punching_face_beta", "shear_links", "shear_in_tension"], intro: "Punching round the pile heads and one-way shear." },
     { title: "Openings and crane", keys: ["manholes", "channels", "voids", "crane"], intro: "Manholes, service channels, PVC voids and mobile crane areas." },
     { title: "Restraint", keys: ["joint_spacing", "restraint_factor", "restraint_check"], intro: "Cracking from temperature and shrinkage restrained by the piles." },
   ],
   combi_wall: [
     { title: "Tube", keys: ["tube_diameter", "tube_thickness", "steel", "tube_fy", "corrosion_loss", "corrosion_zones", "fabrication_class", "count"], intro: "The steel king pile and the steel lost to corrosion.", art: combiArt },
-    { title: "Concrete infill", keys: ["concrete", "concrete_bottom_level", "cover", "link_diameter", "bar_count", "top_level_to_ignore", "target_utilisation", "main_bars"], intro: "The reinforced concrete inside the tube, down to its bottom level." },
+    { title: "Concrete infill", keys: ["concrete", "concrete_bottom_level", "cover", "link_diameter", "bar_count", "top_level_to_ignore", "target_utilisation", "link_utilisation", "main_bars"], intro: "The reinforced concrete inside the tube, down to its bottom level." },
     { title: "Checks", keys: ["tube_share", "tube_check", "tube_forces", "buckling_length_factor", "firm_soil_level", "column_ei", "buckling_curve"], intro: "How the actions are shared and how the tube is checked for buckling." },
   ],
   diaphragm_wall: [

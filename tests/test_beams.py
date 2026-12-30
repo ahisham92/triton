@@ -570,7 +570,7 @@ def test_the_beam_bar_rule_puts_only_beams_out_of_date():
                 o.pop(key, None)
         if o.get("positive_moment") == "project":
             o.pop("positive_moment")
-        assert o.pop("target_utilisation") == 1.0 and o.pop("main_bars") == []
+        assert o.pop("target_utilisation") == o.pop("link_utilisation") == 1.0 and o.pop("main_bars") == []
         if o.get("punching_fix") == "bars":
             o.pop("punching_fix")
         if o.get("punching_per") == "type":
