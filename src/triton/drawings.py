@@ -312,6 +312,9 @@ class View:
         # it (in the same column) rather than beside it, as a pile's sections sit beside its elevation.
         self.group = ""
         self.stack = False
+        # The check of the design this view shows (a deck's shear link zones: "shear"), for the note of a
+        # check the design could not make (``_flagged``).
+        self.shows = ""
         self._done = False
 
     def sub(self) -> View:
@@ -5396,6 +5399,7 @@ def _slab_views(
         v.caption.append(
             "Shear link zones in plan, spacing in X x spacing in Y; the links are drawn in the long sections."
         )
+        v.shows = "shear"
         views.append(v)
     for v in views:
         v.group = "slab"
@@ -5941,6 +5945,7 @@ def _long_section(
             "rearranged"
         )
     v.caption.append("Shear links drawn straight, no hooks: ø @ spacing in X (@ spacing in Y)")
+    v.shows = "shear"  # its links: a note when the shear could not be checked
     for kind, beyond in mitred.items():
         x = x_sea if kind == "front" else x_land
         v.caption.append(
@@ -6560,10 +6565,15 @@ def _layers_of(items: list[dict[str, Any]]) -> set[str]:
 def _flagged(views: list[View], e: dict[str, Any] | None, what: str = "") -> list[View]:
     """The views of an element whose design did not pass or lacks bars (``design.export``'s ``passed`` and
     ``failing``), drawn as designed, with a CHECK note over each drawing (wrapped to its width): why in
-    full in the first view's caption, the others' notes pointing to it."""
+    full in the first view's caption, the others' notes pointing to it. A check the design could not make
+    (``not_checked``: a deck's shear when its section's results hold no piles and its design found none)
+    is no failure: its note, in full, goes over the first drawing and over the drawing of what it checks
+    (``View.shows``)."""
     import textwrap
 
-    if not e or not views or (e.get("passed") is not False and not e.get("failing")):
+    failed = bool(e) and (e.get("passed") is False or bool(e.get("failing")))
+    unchecked = [c for c in (e or {}).get("not_checked") or [] if c.get("why")]
+    if not views or not (failed or unchecked):
         return views
     u = e.get("utilisation")
     over = f", utilisation {u:.2f}" if isinstance(u, (int, float)) and u > 1 else ""
@@ -6572,20 +6582,34 @@ def _flagged(views: list[View], e: dict[str, Any] | None, what: str = "") -> lis
     )
     why = "; ".join(str(x).rstrip(". ") for x in e.get("failing") or []) or "see the design report"
     full = f"CHECK: {state}{over}: {why}. Drawn as designed: to be resolved before construction"
-    for v in views:
+
+    def unframed(v: View) -> None:
         if v._done:  # framed already (a beam elevation, sized to its sheet): framed again with the note
             v.items, v._done = [i for i in v.items if "role" not in i], False
-    drawn = [v for v in views if v.items]
-    for k, v in enumerate(drawn):
+
+    if failed:  # a note over every drawing
+        for v in views:
+            unframed(v)
+    first = next((v for v in views if v.items), None)
+    if first is None:
+        return views
+    for v in views:
+        notes = []
+        if failed:
+            where = "below" if v is first else f"under {first.heading.replace(': ', ' - ')}"
+            notes.append(f"CHECK: {state}{over} - see note {where}".upper())
+        notes += [f"CHECK: {c['why']}".upper() for c in unchecked if v is first or v.shows == c.get("check")]
+        if notes:
+            unframed(v)
+        if not notes or not v.items:
+            continue
         s = v.scale
         x0, _, x1, y1 = box(v.items)
         width = (x1 - x0) / s  # on paper (mm)
-        where = "below" if k == 0 else f"under {drawn[0].heading.replace(': ', ' - ')}"
-        note = f"CHECK: {state}{over} - see note {where}".upper()
-        lines = textwrap.wrap(note, max(24, int(width / (CHAR_W * TEXT_MM))))
+        lines = [ln for n in notes for ln in textwrap.wrap(n, max(24, int(width / (CHAR_W * TEXT_MM))))]
         for i, words in enumerate(lines):
             v.text((x0, y1 + 2 * s + (len(lines) - 1 - i) * 1.4 * TEXT_MM * s), words, 1.0)
-        if k == 0:
+        if v is first and failed:
             room = max(width + 10, 0.8 * TEXT_MM * 1.6 * len(v.heading))
             v.caption += textwrap.wrap(full, max(30, int(room / (0.8 * TEXT_MM * 0.9))))
     return views
@@ -6598,14 +6622,15 @@ def drawings(
     section: str = "",
     element: str | Collection[str] | None = None,
     clashes: Any = None,
+    piles_in_section: bool | None = None,
 ) -> dict[str, Any]:
     """Every drawing of a designed section (or of the elements named), with the names to draw them on.
-    ``clashes``: the section's Clashes settings (where the plates sit in the deck and beams)."""
+    ``clashes``: the section's Clashes settings (where the plates sit in the deck and beams);
+    ``piles_in_section``: whether the section's results hold piles (``design.export.pile_cages``)."""
     from .furniture_report import bollard_views
 
-    return from_cages(
-        pile_cages(project_name, results, section, clashes), settings, element, extra=bollard_views(results)
-    )
+    cages = pile_cages(project_name, results, section, clashes, piles_in_section)
+    return from_cages(cages, settings, element, extra=bollard_views(results))
 
 
 def from_cages(
