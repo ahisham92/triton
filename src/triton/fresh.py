@@ -91,6 +91,8 @@ def _settings_left_out(project: Project) -> dict:
     out: dict = {"joints": True, "construction_joints": True}  # the latter in the elements' own parts
     if project.design.reinforcement.slab_min_bar_spacing is None:
         out["reinforcement"] = {"slab_min_bar_spacing"}
+    if off := {k for k in ("shift_rule", "min_eccentricity") if not getattr(project.design.piles, k)}:
+        out["piles"] = off
     if project.design.partial_factors.national_annex == "eurocode":
         out["partial_factors"] = {"national_annex"}
     return out

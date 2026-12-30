@@ -327,6 +327,22 @@ class PileReinforcement(_Model):
         description="Least steel with zones of at least the minimum length, or bar lengths from the "
         "standard cut lengths where possible.",
     )
+    shift_rule: bool = Field(
+        False,
+        title="Shift rule where the reinforcement reduces",
+        description="EN 1992-1-1 9.2.1.3: where the bars reduce, those that go on also carry the N and M "
+        "up to al = z·cot θ/2 (about 0.9 × diameter) back from the step, the bars that end counted less and "
+        "less over their lap, so the heavier bars may run on further. For the piles and the "
+        "combi wall infill. Off: not applied, as in the office's pile design; a pile that would fail with "
+        "it says so in its notes.",
+    )
+    min_eccentricity: bool = Field(
+        False,
+        title="Minimum eccentricity of the axial force",
+        description="EN 1992-1-1 6.1(4): with compression N the moment is at least N × max(D/30, 20 mm). "
+        "For the piles and the combi wall infill. Off: not applied, as in the office's pile design; a pile "
+        "that would fail with it says so in its notes.",
+    )
     min_zone_length: float = _m("Minimum zone length", 3.0, gt=0)
     standard_bar_lengths: list[float] = Field(
         default_factory=lambda: [6.0, 8.0, 9.0, 12.0],
