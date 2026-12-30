@@ -17,6 +17,7 @@ const HEAT = [
 ];
 const UNSAFE = [127, 0, 0];
 const GREY = [170, 176, 184];
+const HEAD_COVER = 0.05; // m: pile heads are drawn ending this far under the top of the concrete
 const OUT_ALPHA = 0.35; // piles left out of the design
 
 export function heat(u) {
@@ -461,6 +462,19 @@ function faceOffset(face, fr, p) {
     if (gap < best[0]) best = [gap, d];
   }
   return best[1];
+}
+
+// Plan distance from a point to a plate's box (0 inside it).
+function plateGap(p, x0, y0) {
+  let [x, y] = [x0, y0];
+  if (p.turn) {
+    // A corner berth's part: its box is in its turned frame (turnBack's inverse brings the point in).
+    const a = (p.turn.deg * Math.PI) / 180;
+    const [px, py] = p.turn.pivot;
+    const dx = x0 - px, dy = y0 - py;
+    [x, y] = [px + Math.cos(a) * dx - Math.sin(a) * dy, py + Math.sin(a) * dx + Math.cos(a) * dy];
+  }
+  return Math.hypot(Math.max(p.X[0] - x, 0, x - p.X[1]), Math.max(p.Y[0] - y, 0, y - p.Y[1]));
 }
 
 export class View3D {
@@ -1227,6 +1241,7 @@ export class View3D {
         for (const it of items.slice(first)) if (it.kind === "line") Object.assign(it, { size: sizes[e.element].round, cap: "butt" });
       if (e.turn) turnBack(items.slice(first), e.turn);
     }
+    items = this._capHeads(items, elements);
     if (this.view === "strips" || this.view === "stations") this._zoneLabels(items, elements);
     // A deck's own view, whatever it shows: where the piles are under it, so the picture can be read.
     const decks = this.scene.elements.filter((e) => e.element === selected && e.type === "slab" && e.box && this.scene.focus === selected);
@@ -1659,22 +1674,31 @@ export class View3D {
     }
     if (!plates.length) return () => 0;
     const cope = this.scene.site.levels.cope;
-    const gap = (p, x0, y0) => {
-      let [x, y] = [x0, y0];
-      if (p.turn) {
-        // A corner berth's part: its box is in its turned frame (turnBack's inverse brings the point in).
-        const a = (p.turn.deg * Math.PI) / 180;
-        const [px, py] = p.turn.pivot;
-        const dx = x0 - px, dy = y0 - py;
-        [x, y] = [px + Math.cos(a) * dx - Math.sin(a) * dy, py + Math.sin(a) * dx + Math.cos(a) * dy];
-      }
-      return Math.hypot(Math.max(p.X[0] - x, 0, x - p.X[1]), Math.max(p.Y[0] - y, 0, y - p.Y[1]));
-    };
     return (x, y) => {
-      const on = plates.filter((p) => gap(p, x, y) < 0.05);
-      const top = on.length ? Math.max(...on.map((p) => p.top)) : plates.reduce((b, p) => (gap(p, x, y) < gap(b, x, y) ? p : b)).top;
+      const on = plates.filter((p) => plateGap(p, x, y) < 0.05);
+      const top = on.length ? Math.max(...on.map((p) => p.top)) : plates.reduce((b, p) => (plateGap(p, x, y) < plateGap(b, x, y) ? p : b)).top;
       return top - cope;
     };
+  }
+
+  // Pile heads end inside the concrete drawn over them. The model joins piles and plates at the plate's
+  // level, which is the top of concrete when the plates are modelled there (or above it, when an
+  // element's own top level is set lower), so the heads would show through the deck.
+  _capHeads(items, elements) {
+    const plates = elements.filter((e) => e.box && this.tops[e.key || e.element] != null).map((e) => ({ ...e.box, turn: e.turn, top: this.tops[e.key || e.element] }));
+    if (!plates.length) return items;
+    const caps = new Map();
+    const cap = (x, y, r) => {
+      const k = `${x},${y}`;
+      if (!caps.has(k)) caps.set(k, Math.min(...plates.filter((p) => plateGap(p, x, y) < r).map((p) => p.top - HEAD_COVER)));
+      return caps.get(k);
+    };
+    return items.filter((it) => {
+      if (it.kind !== "line" || !it.size) return true;
+      const top = cap(it.a[0], it.a[1], it.size / 2);
+      if (it.a[2] > top) it.a = [it.a[0], it.a[1], top];
+      return it.a[2] > it.b[2];
+    });
   }
 
   // The deformed shape (triton/deformed.py): each pile and king pile, the sheet pile wall's strips and
