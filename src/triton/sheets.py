@@ -36,7 +36,7 @@ import math
 import re
 from typing import Any
 
-from .drawings import GROUPS
+from .drawings import GROUPS, raised_note
 from .dxf import TEXT_WIDTH
 from .project import DrawingSettings, ProjectInfo
 
@@ -639,13 +639,15 @@ def compose(
 
     ``like``: the sheets of the section's whole set, for a set of some of its elements: each view goes
     on the sheet it has there, with that sheet's number and title (a sheet number is the same sheet
-    whichever elements are exported)."""
+    whichever elements are exported). Drawings raised above the analysis model (``raised_m``) add the
+    note saying so (``drawings.raised_note``)."""
     info = info or ProjectInfo()
     settings = settings or DrawingSettings()
     section = (data.get("section") or "") if section is None else section
     views = data.get("views") or []
+    raised = [raised_note(data["raised_m"], bool(data.get("raised_walls")))] if data.get("raised_m") else []
     block = {
-        "notes": [n.strip() for n in settings.sheet_notes if n and n.strip()],
+        "notes": [n.strip() for n in settings.sheet_notes if n and n.strip()] + raised,
         "legend": [[str(n), float(lv)] for n, lv in (levels or [])] if settings.sheet_tides else [],
         "project": info.name,
         "project_number": info.number,

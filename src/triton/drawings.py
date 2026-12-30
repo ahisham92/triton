@@ -837,8 +837,10 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
     )
     y_top = y_head - high  # the pile's (the infill's) concrete drawn up to here
     warns = [f"CHECK: {HEAD} {_mm(gap)} BELOW SOFFIT"] if gap else []  # over the host, on the left
+    raised = p.get("raised_m") or 0.0  # drawn this much higher than the model (``raised_note``)
     if high:
-        warns = _top_level_lines(p["element"], soffit / 1000)
+        warns = _top_level_lines(p["element"], soffit / 1000, raised)
+    longer, longer_words = _raised_lines(p)
     joints_all = [j for j in p.get("construction_joints") or [] if j.get("level_m") is not None]
     joints = [j for j in joints_all if y_toe - 1 <= j["level_m"] * 1000 <= max(y_head, soffit) + 1]
 
@@ -1219,7 +1221,7 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
             caption.append(_short_words(conn))
     if high:
         caption.append(
-            f"{_top_level_note(p['element'], soffit / 1000)}. Without it the infill was designed up"
+            f"{_top_level_note(p['element'], soffit / 1000, raised)}. Without it the infill was designed up"
             f" to {_f(y_head / 1000)}, {_mm(high)} above the {host_name} soffit {_f(soffit / 1000)}: drawn to"
             " the soffit, where the tube and the spiral stop; the bars run on into the beam for their"
             " anchorage, counted from the soffit"
@@ -1230,6 +1232,7 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
             f"{_f(soffit / 1000)}: the pile's design and its connection take different levels; set the "
             "real soffit on the pile"
         )
+    caption += longer_words
     for j in joints_all:
         words = "; ".join(x["label"] for x in j["additional"]) or "no additional bars"
         off = "" if j in joints else " (not on the pile: not drawn)"
@@ -1249,6 +1252,7 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
     twin = [_twin_words(p, i) for i, q in enumerate(p.get("positions") or []) if q.get("twins")]
     if twin:
         caption.append(f"CHECK: {TWIN_WORDS}: " + "; ".join(twin))
+    _over(v, longer)
     # Each line wrapped to the drawing's width (its frame), or its title's.
     bx = box(v.items)
     room = max((bx[2] - bx[0]) / s + 10, 0.8 * TEXT_MM * 1.6 * len(v.heading))
@@ -1270,17 +1274,93 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
     return out
 
 
-def _top_level_lines(element: str, soffit_m: float) -> list[str]:
-    """The drawing's note when a combi wall's king pile top level is not set: what to enter, and where."""
-    return ["CHECK: KING PILE TOP LEVEL NOT SET:", f"ENTER {_f(soffit_m)} ON THE {element.upper()} ELEMENT"]
+def _top_level_lines(element: str, soffit_m: float, raised: float = 0.0) -> list[str]:
+    """The drawing's note when a combi wall's king pile top level is not set: what to enter, and where (the
+    model's level: the soffit drawn ``raised`` m higher, ``raised_note``)."""
+    model = " (MODEL LEVEL)" if raised else ""
+    return [
+        "CHECK: KING PILE TOP LEVEL NOT SET:",
+        f"ENTER {_f(soffit_m - raised)}{model} ON THE {element.upper()} ELEMENT",
+    ]
 
 
-def _top_level_note(element: str, soffit_m: float) -> str:
+def _top_level_note(element: str, soffit_m: float, raised: float = 0.0) -> str:
     """The caption's words for the same: the element's input to set, and to design it again."""
+    soffit = f"the soffit in the model, drawn at {_f(soffit_m)}" if raised else "the soffit"
     return (
-        f'CHECK: the king pile top level is not set: enter {_f(soffit_m)} (the soffit) as the "Top level of'
-        f' the king pile" on the {element} element and design it again'
+        f"CHECK: the king pile top level is not set: enter {_f(soffit_m - raised)} ({soffit}) as the"
+        f' "Top level of the king pile" on the {element} element and design it again'
     )
+
+
+def raised_note(by: float, walls: bool = False) -> str:
+    """The sheets' note of a section whose structure was raised ``by`` (m) after the analysis (the bar file's
+    ``raised_m``, ``design.export.pile_cages``): what is drawn higher than the model, and what is not.
+    ``walls``: the section has diaphragm walls (their tops raised too)."""
+    tops = (
+        "PILES, KING PILES, SHEET PILES AND DIAPHRAGM WALLS" if walls else "PILES, KING PILES AND SHEET PILES"
+    )
+    return (
+        f"THE DECK, THE BEAMS AND THE TOPS OF THE {tops} ARE DRAWN {by:+.2f} ABOVE THE LEVELS OF THE"
+        " ANALYSIS MODEL (THE STRUCTURE WAS RAISED AFTER THE ANALYSIS). THE TOES, THE TIDE LEVELS, THE"
+        " SEABED AND THE CORROSION ZONES ARE NOT RAISED."
+    )
+
+
+def _raised_check(by: float) -> str:
+    """The CHECK line over a pile, king pile or wall drawn ``by`` (m) longer at its top than analysed."""
+    return f"CHECK: DRAWN {_mm(by * 1000)} LONGER AT THE TOP THAN ANALYSED - SEE NOTE BELOW"
+
+
+def _over(v: View, lines: list[str]) -> None:
+    """Lines over everything drawn in the view, at its left (read down)."""
+    if not lines or not v.items:
+        return
+    x0, _, _, y1 = box(v.items)
+    s = v.scale
+    for i, words in enumerate(lines):
+        v.text((x0, y1 + 2 * s + (len(lines) - 1 - i) * 1.4 * TEXT_MM * s), words, 1.0)
+
+
+def _raised_lines(p: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """A pile (or king pile) drawn longer at its top than analysed (its ``raised_m``, from
+    ``design.export.pile_cages``): the drawing's CHECK line and the caption's words; none when it is drawn as
+    analysed."""
+    by = p.get("raised_m") or 0.0
+    if by <= 0:
+        return [], []
+    mm = _mm(by * 1000)
+    king = bool(p.get("tube")) and p.get("part") == "infill"
+    what = (
+        ["the tube", "the infill's top cage", "its spiral"]
+        if king
+        else ["the top cage", "its links"]
+        + (["the casing top"] if (p.get("casing") or {}).get("raised") else [])
+    )
+    top = "head" if p.get("part") == "pile" and not king else "top"
+    free = "king pile" if king else "pile"
+    words = (
+        f"CHECK: drawn {mm} longer at its top than analysed (the structure raised {_f(by)} after the"
+        f" analysis): {', '.join(what[:-1])} and {what[-1]} run up to the raised {top}; the extra length of"
+        f" free {free} above the seabed is not covered by the design"
+    )
+    # Top bars that the raise makes longer than a stock bar (as the beams' laps count it): as they really
+    # end in the element over the head, else as the top run has them.
+    rows = [r for g in p.get("connections") or [] for r in g.get("rows") or []]
+    rows = rows or (p.get("runs") or [{}])[0].get("rows") or []
+    long = [
+        r["bar_length_m"]
+        for r in rows
+        if r.get("bar_length_m") is not None
+        and r["bar_length_m"] * 1000 > STOCK_MM + 1
+        and (r["bar_length_m"] - by) * 1000 <= STOCK_MM + 1
+    ]
+    if long:
+        words += (
+            f"; its top bars, L= {_mm(max(long) * 1000)}, are then longer than the {STOCK_MM / 1000:g} m"
+            " stock bar: to be lapped or coupled"
+        )
+    return [_raised_check(by)], [words]
 
 
 def _legs_through(rows: list[dict[str, Any]]) -> list[tuple[int, int, float]]:
@@ -1332,6 +1412,8 @@ def _casing_words(cas: dict[str, Any], short: bool = False) -> str:
     give the wall: made before the design kept it)."""
     t, grade = cas.get("thickness_mm"), cas.get("grade") or ""
     words = f"Permanent steel casing from {_f(cas['bottom_m'])} to {_f(cas['top_m'])}"
+    if cas.get("set_top_m") is not None and not short:  # set higher: cut at the pile head
+        words += " (cut at the pile head)"
     if not t:
         if short:
             return words + ", wall: CHECK"
@@ -1569,7 +1651,9 @@ def _combi_views(p: dict[str, Any]) -> list[View]:
     short = _short_words(conn) if conn else ""
     warns = [f"CHECK: TOP OF TUBE {_mm(gap)} BELOW SOFFIT"] if gap else []
     warns += ["CHECK: INFILL BARS SHORT OF ANCHORAGE"] if short else []
-    warns += _top_level_lines(p["element"], base) if unset else []
+    raised = p.get("raised_m") or 0.0  # drawn this much higher than the model (``raised_note``)
+    warns += _top_level_lines(p["element"], base, raised) if unset else []
+    longer, longer_words = _raised_lines(p)
     for k, words in enumerate(warns):  # over the host's name, read down
         v.text((-half, yt + 1.0 * s + 0.8 * h + 0.6 * h + (len(warns) - 1 - k) * 1.4 * h), words)
     # The tube: both faces of its wall each side, from the soffit to the toe.
@@ -1781,7 +1865,7 @@ def _combi_views(p: dict[str, Any]) -> list[View]:
         v.caption.append(short)
     if unset:
         v.caption.append(
-            f"{_top_level_note(p['element'], base)}. Without it the infill was designed up to"
+            f"{_top_level_note(p['element'], base, raised)}. Without it the infill was designed up to"
             f" {_f(head)}, {_mm((head - base) * 1000)} above the {host} soffit {_f(base)}: the tube and the"
             " spiral drawn to the soffit"
         )
@@ -1796,6 +1880,8 @@ def _combi_views(p: dict[str, Any]) -> list[View]:
             + f" ({sp.get('element') or 'sheet pile wall'}) between the king piles, dashed"
             + (f": {', '.join(levels)} CD in the results" if levels else "")
         )
+    _over(v, longer)
+    v.caption += longer_words
     if t.get("corroded_through"):
         notes.append("The tube is corroded through over the design life (see the combi wall's design)")
     twin = [_twin_words(p, i) for i, q in enumerate(p.get("positions") or []) if q.get("twins")]
@@ -3629,7 +3715,9 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
         else "SETTING-OUT COORDINATES (m) IN THE MODEL'S AXES (X AND Y AS SHOWN), AS IN THE SETTING-OUT"
         " TABLE. LEVELS IN m. EACH PART'S DECK AND BEAM DRAWINGS ARE IN THAT PART'S OWN AXES, AS IN THE KEY."
     ]
+    raised = data.get("raised_m") or 0.0  # the structure drawn this much higher than the model
     if data.get("plate_level") in ("top", "mid"):
+        # The tops set on the elements: as entered (the model's levels) and, raised, as drawn.
         own = list(
             dict.fromkeys(
                 (e["element"], float(e["top_level_m"]))
@@ -3637,17 +3725,18 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
                 if e.get("top_level_m") is not None
             )
         )
+        tops = (
+            "; ".join(
+                f"{name.upper()} {top - raised:+.2f} IN THE MODEL, DRAWN {top:+.2f}" for name, top in own
+            )
+            if raised
+            else ", ".join(f"{name.upper()} {top:+.2f}" for name, top in own)
+        )
         notes.append(
             "DECK AND BEAM LEVELS WITH THE PLAXIS PLATES AT THEIR "
             + ("TOP OF CONCRETE" if data["plate_level"] == "top" else "MID-DEPTH")
             + " (CLASHES TAB SETTING, UNLESS A TOP LEVEL IS GIVEN THERE FOR THE ELEMENT)."
-            + (
-                " TOP OF CONCRETE SET ON THE ELEMENT: "
-                + ", ".join(f"{name.upper()} {top:+.2f}" for name, top in own)
-                + "."
-                if own
-                else ""
-            )
+            + (f" TOP OF CONCRETE SET ON THE ELEMENT: {tops}." if own else "")
         )
     if grid_words:
         notes.append(
@@ -3737,12 +3826,17 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
             else ""
         )
     )
+    levels = (
+        f"levels (m) as issued, {raised:+.2f} above the model's (see the sheet notes)"
+        if raised
+        else "levels (m) as in the model"
+    )
     v.caption.append(
         "Setting out (m) in the model's axes, X towards the sea and Y along the berth, as written at the grid"
-        " bubbles; levels (m) as in the model"
+        f" bubbles; {levels}"
         if not framed
         else "Setting out (m) in the model's axes, as in the table; each part of the corner drawn where it"
-        " stands, its grid square to it; levels (m) as in the model"
+        f" stands, its grid square to it; {levels}"
     )
     sizes = []
     for b in beams:
@@ -6524,6 +6618,15 @@ def _dwall_section_view(w: dict[str, Any], st: DrawingSettings) -> View:
             f"Line from ({line[0][0]:.2f}, {line[0][1]:.2f}) to "
             f"({line[1][0]:.2f}, {line[1][1]:.2f}) m (Plaxis)"
         )
+    by = w.get("raised_m") or 0.0  # its top drawn this much higher than the model (``raised_note``)
+    if by > 0:
+        _over(v, [_raised_check(by)])
+        bars = "the zone 1 bars and links run" if zones and zones[0].get("links") else "the zone 1 bars run"
+        v.caption.append(
+            f"CHECK: drawn {_mm(by * 1000)} longer at its top than analysed (the structure raised {_f(by)}"
+            f" after the analysis): {bars} up to the raised top; the extra length of wall above the seabed"
+            " is not covered by the design"
+        )
     return v
 
 
@@ -6642,13 +6745,16 @@ def drawings(
     element: str | Collection[str] | None = None,
     clashes: Any = None,
     piles_in_section: bool | None = None,
+    raise_m: float | None = None,
 ) -> dict[str, Any]:
     """Every drawing of a designed section (or of the elements named), with the names to draw them on.
     ``clashes``: the section's Clashes settings (where the plates sit in the deck and beams);
-    ``piles_in_section``: whether the section's results hold piles (``design.export.pile_cages``)."""
+    ``piles_in_section``: whether the section's results hold piles (``design.export.pile_cages``);
+    ``raise_m``: the section's "Drawings raised by" (m): the structure drawn that much higher than the
+    model (``design.export.pile_cages``), with the notes saying so; None: at the model's levels."""
     from .furniture_report import bollard_views
 
-    cages = pile_cages(project_name, results, section, clashes, piles_in_section)
+    cages = pile_cages(project_name, results, section, clashes, piles_in_section, raise_m)
     return from_cages(cages, settings, element, extra=bollard_views(results))
 
 
@@ -6659,7 +6765,9 @@ def from_cages(
     extra: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """The drawings of the bars in a Revit bar file (``design.export.pile_cages``); ``element``: only
-    these elements (one name or several; empty: all). ``extra``: finished views to add (the bollards)."""
+    these elements (one name or several; empty: all). ``extra``: finished views to add (the bollards).
+    A file raised above the model (``raised_m``) says so: its ``raised_m`` is kept for the sheets' note
+    (``raised_note``), with ``raised_walls`` when the file has diaphragm walls (their tops raised too)."""
     data = with_marks(without_twins(data))
     views: list[View] = _layout_view(data, settings)
     # A corner part's beams stop at its corner's mitre (the piles on it under both parts' beams).
@@ -6717,11 +6825,16 @@ def from_cages(
         out = [v for v in out if v["element"] in wanted]
     layout(out)
     keys = set().union(*(_layers_of(v["items"]) for v in out)) if out else set()
+    # Raised above the model: for the sheets' note (none: files as before).
+    raised = {"raised_m": data["raised_m"]} if data.get("raised_m") else {}
+    if raised and data.get("diaphragm_walls"):
+        raised["raised_walls"] = True
     return {
         "format": FORMAT,
         "project": data.get("project"),
         "section": data.get("section"),
         "run_at": data.get("run_at"),
+        **raised,
         "units": "mm",
         "view_prefix": settings.revit_view_prefix,
         "view_scale": settings.revit_view_scale,

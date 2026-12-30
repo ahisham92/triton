@@ -330,7 +330,7 @@ const siteArt = (sec) => {
     <text x="34" y="${y(deckTop) - 4}" class="pa-t">land side</text><text x="210" y="${y(top) - 2}" class="pa-t">sea side</text>`, "Seabed and water levels");
 };
 export const SECTION_PAGES = [
-  { title: "Name and edges", keys: ["main", "edges"], intro: "The section's name and which results near the model's edges are left out (the plan shows the cut)." },
+  { title: "Name and edges", keys: ["main", "edges", "raise"], intro: "The section's name, which results near the model's edges are left out (the plan shows the cut), and how much higher than the model the drawings show the structure." },
   { title: "Load combinations", keys: ["combos"], intro: "The combinations this section's workbook should have. A workbook is checked against them on upload." },
   { title: "Seabed, water and soil", keys: ["site"], intro: "How the site is drawn in the 3D views. Never a design input, so it can change while the model is locked.", art: siteArt },
   { title: "Quay furniture", keys: ["quay"], intro: "Whether this berth has fender protrusions and STS cranes. Their sizes are on the Furniture tab." },

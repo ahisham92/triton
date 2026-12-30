@@ -439,6 +439,7 @@ def _model(p: Project) -> dict:
         s.pop("existing", None)  # the quay already on site: drawn and checked, never designed
         s.pop("sequence", None)  # the construction sequence
         s.pop("location", None)  # where the section is on the map
+        s.pop("drawings_raise", None)  # the drawings' levels only: the design stays in model levels
         s.pop("locked", None)
         for el in s.get("elements", {}).values():  # a sheet pile wall's "ignore N or Q", ticked on its card
             if el.get("kind") == "sheet_pile_wall":
@@ -1878,7 +1879,12 @@ def pile_cage_export(project_id: str, section_id: str, elements: str | None = No
     name = _file_name(project.info.name, section.name + suffix)
     return JSONResponse(
         pile_cages(
-            project.info.name, results, section=section.name, clashes=section.clashes, piles_in_section=piles
+            project.info.name,
+            results,
+            section=section.name,
+            clashes=section.clashes,
+            piles_in_section=piles,
+            raise_m=section.drawings_raise,  # the levels as issued (the design's stay the model's)
         ),
         headers={"Content-Disposition": f'attachment; filename="{name}-cages.json"'},
     )
@@ -1909,6 +1915,7 @@ def _drawings(
         names,
         clashes=section.clashes,
         piles_in_section=piles,
+        raise_m=section.drawings_raise,  # the levels as issued (the design's stay the model's)
     )
     furn = _furniture_saved(project_id, section_id) if not suffix else None
     if furn and furn.get("use", True):
@@ -1934,6 +1941,7 @@ def _drawings(
             None,
             clashes=section.clashes,
             piles_in_section=piles,
+            raise_m=section.drawings_raise,
         )
         like = sheets.compose(
             full, project.info, project.drawings, section.name, levels, sheets.kinds_of(every)
@@ -2639,12 +2647,12 @@ def _view_parts(project: Project, section: Section, *, site: bool = False) -> li
     """What the kept tab data depends on (triton/views.py): this code, the project's settings, this
     section's inputs (its 3D switches only when ``site``) and the workbook."""
     summary = store().workbook_summary(project.id, section.id) or {}
+    # The drawings' raise ("Drawings raised by") changes none of the tabs' data (the drawings are not kept).
+    own = {"locked"} if site else {"locked", "site", "existing", "sequence", "drawings_raise"}
     return [
         _CODE,
         project.model_dump(mode="json", exclude={"updated_at", "created_at", "locked", "sections"}),
-        section.model_dump(
-            mode="json", exclude={"locked"} if site else {"locked", "site", "existing", "sequence"}
-        ),
+        section.model_dump(mode="json", exclude=own),
         summary.get("version"),
         summary.get("uploaded_at"),
     ]
