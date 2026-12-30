@@ -20,7 +20,9 @@ Shear across the joint, EN 1992-1-1 6.2.5
     fctd = fctk,0.05 / γc, σn = N / (b d) (office; N / (b h) is a setting; compression +, at most
     0.6 fcd) and c fctd = 0 when σn is tension. ρ = As / Ai over the whole joint area Ai = b h, so
     As = ρ b h. For a slab the shear is the largest at the joint (office), or the mean over the strip
-    width as the slab design (a setting); results inside the pile heads are left out.
+    width as the slab design (a setting); results inside the pile heads are left out. In a beam, torsion
+    adds its shear flow q = T / (2 Ak) (6.3.2): along both side walls at a horizontal joint, all round the
+    tube at a stop end.
 
 Tension across the joint
     A joint carries no tension in the concrete. As the office's check, N enters through σn and the
@@ -71,6 +73,8 @@ SURFACES = {"very smooth": (0.025, 0.5), "smooth": (0.20, 0.6), "rough": (0.40, 
 SPACINGS = (100.0, 125.0, 150.0, 175.0, 200.0, 250.0, 300.0)
 NEAR = 0.3  # m: results this close to the joint (beyond the nearest one) are taken at it
 FAR = 1.0  # m: no result closer than this, no check
+# m: how far the nearest result of each pile (True) or of each metre along a slab's joint (False) may be.
+REACH = {True: FAR, False: 0.5}
 
 
 def _r(v: float | None, n: int = 1) -> float | None:
@@ -157,13 +161,64 @@ def _status(passed: bool, crushes: bool, extra: dict | None) -> str:
     return "additional bars needed" if extra else "additional bars needed: none of the allowed bars fit"
 
 
-def _near(frame: pd.DataFrame, col: str, at: float) -> pd.DataFrame | None:
+def _near(frame: pd.DataFrame, col: str, at: float, each: Any = None) -> pd.DataFrame | None:
+    """The results at ``at``: the nearest one and those up to NEAR beyond it. With ``each`` (labels: the
+    pile a result is on, the metre of a slab's joint) also the nearest of every label within REACH, so a
+    pile or a stretch whose own nodes lie further off is still checked."""
     if frame.empty:
         return None
     d = (frame[col].astype(float) - at).abs()
     if float(d.min()) > FAR:
         return None
-    return frame[d <= float(d.min()) + NEAR]
+    keep = d <= float(d.min()) + NEAR
+    if each is not None:
+        own = d.groupby(np.asarray(each)).transform("min")
+        keep |= (own <= REACH[col == "Z"]) & (d <= own + (NEAR if col == "Z" else 1e-6))
+    return frame[keep]
+
+
+def _worst(need: np.ndarray, v_edi: np.ndarray) -> int:
+    """The governing result: the one needing the most steel; where none needs any, the largest shear."""
+    return int(np.argmax(need + 1e-9 * v_edi))
+
+
+class Tube:
+    """The thin-walled tube of a beam's section that carries torsion (6.3.2), and what T adds to the shear
+    stress on a joint: a flow q = T / (2 Ak) round the tube."""
+
+    def __init__(self, b: float, h: float, to_bars: float):
+        self.b, self.h = b, h
+        self.t = max(b * h / (2 * (b + h)), 2 * to_bars)
+        self.ak = (b - self.t) * (h - self.t)
+        self.uk = 2 * (b + h - 2 * self.t)
+
+    def flow(self, torsion: np.ndarray) -> np.ndarray:
+        """q (N/mm) of T (kNm)."""
+        return np.abs(torsion) * 1e6 / (2 * self.ak)
+
+    def on_level(self, torsion: np.ndarray) -> np.ndarray:
+        """MPa over the width of a horizontal joint: q along each of the two side walls it cuts. The sides
+        run opposite ways, but the links are the same on both, so both get the steel."""
+        return 2 * self.flow(torsion) / self.b
+
+    def on_section(self, torsion: np.ndarray) -> np.ndarray:
+        """MPa over the whole section of a stop end: q all round the tube."""
+        return self.flow(torsion) * self.uk / (self.b * self.h)
+
+    def in_wall(self, torsion: np.ndarray) -> np.ndarray:
+        """MPa in the tube's wall, for the 0.5 ν fcd limit."""
+        return self.flow(torsion) / self.t
+
+
+def _tube(design: dict, b: float, h: float) -> Tube:
+    cage = design.get("cage") or {}
+    phi = max(float((cage.get(f) or {}).get("phi") or 25) for f in ("top", "bottom"))
+    link = float(((design.get("shear") or {}).get("link") or {}).get("phi") or 16)
+    return Tube(b, h, float(design.get("cover_mm") or 50) + link + phi / 2)
+
+
+def _torsion(frame: pd.DataFrame) -> np.ndarray:
+    return frame["T"].abs().to_numpy(float) if "T" in frame else np.zeros(len(frame))
 
 
 # --- Piles --------------------------------------------------------------------------------------------
@@ -204,6 +259,13 @@ def _cage_at(design: dict, level: float) -> tuple[list[dict], dict | None, list[
                 "are counted once here)."
             )
     return list(run["cage"]["rings"]), run, warnings
+
+
+def _pile_of(loads: pd.DataFrame) -> np.ndarray | None:
+    """Which pile of the element each result is on, by its place in plan."""
+    if not {"X", "Y"} <= set(loads.columns):
+        return None
+    return loads.groupby([loads["X"].round(1), loads["Y"].round(1)]).ngroup().to_numpy()
 
 
 def _circle(pile: PileInput, rings: list[dict], laws: Laws, k: float) -> CircularSection:
@@ -247,7 +309,7 @@ def pile_joints(
         e["level_m"] = j.level
         rings, run, warns = _cage_at(design, j.level)
         e["laps"] = warns
-        near = _near(loads, "Z", j.level)
+        near = _near(loads, "Z", j.level, _pile_of(loads))
         if near is None:
             e["status"] = "no results within 1 m of this level: not checked"
             out.append(e)
@@ -274,7 +336,7 @@ def pile_joints(
         v_edi = v * 1e3 / (z * pile.diameter)
         sigma = n * 1e3 / ac
         need_v = shear_steel(v_edi, sigma, j.surface, laws) * ac
-        g = int(np.argmax(need_v - 1e-9 * v_edi))  # the most steel, else the largest shear
+        g = _worst(need_v, v_edi)
         row = near.iloc[g]
         e["forces"] = {
             "combination": row.get("combination"),
@@ -287,7 +349,7 @@ def pile_joints(
         spare = max(area - as_t, 0.0) if add else area
         _shear_terms(e, v_edi[g], sigma[g], spare / ac, j.surface, laws)
         _needs(e, as_t, float(need_v[g]), area, add=add)
-        crushes = float(v_edi.max()) > laws.v_max + 1e-9
+        crushes = _crushes(e, float(v_edi.max()), laws)
         extra = None
         if (e["additional_mm2"] or 0) > 0 and not crushes:
             inner = min(rings, key=lambda r: float(r["radius"])) if rings else None
@@ -376,20 +438,23 @@ def _beam_level(e, j: BeamJoint, settings, laws: Laws, design, uls, top_level, b
     )
     z = rules.lever_arm * d
     v = uls["V"].abs().to_numpy(float)
-    v_edi = v * 1e3 / (z * b)
+    torsion, tube = _torsion(uls), _tube(design, b, h)
+    v_edi = v * 1e3 / (z * b) + tube.on_level(torsion)
     need = shear_steel(v_edi, np.zeros_like(v_edi), j.surface, laws) * b * 1000  # mm²/m
-    g = int(np.argmax(need - 1e-9 * v_edi)) if len(need) else 0
+    g = _worst(need, v_edi) if len(need) else 0
     if not len(need):
         e["status"] = "no ULS results: not checked"
         return e
     row = uls.iloc[g]
     e["forces"] = {"combination": row.get("combination"), "s_m": _r(row["s"], 2), "V_kN": _r(v[g])}
+    e["forces"]["T_kNm"] = _r(torsion[g])
     _shear_terms(e, v_edi[g], 0.0, asw / (b * 1000), j.surface, laws)
     e["method_note"] = (
-        "Links cross the joint (Asw/s per metre); β = 1; σn = 0. The longitudinal bars run along it."
+        "Links cross the joint (Asw/s per metre); β = 1; σn = 0. The longitudinal bars run along it. "
+        "Torsion adds T / (Ak b), its shear flow along both side walls (6.3.2)."
     )
     _needs(e, 0.0, float(need[g]), asw, per_m=True)
-    crushes = float(v_edi.max()) > laws.v_max + 1e-9
+    crushes = _crushes(e, float((v * 1e3 / (z * b) + tube.in_wall(torsion)).max()), laws)
     legs_u = max(legs, 2)
 
     def pick(amount: float, lo: float, hi: float) -> dict | None:
@@ -438,11 +503,13 @@ def _beam_stop(e, j: BeamJoint, settings, laws: Laws, design, uls, bars, b, h) -
     d = h - cover if rules.effective_depth == "cover" else h - cover - link - float(top.get("phi") or 25) / 2
     v, vh = near["V"].abs().to_numpy(float), near["Vh"].abs().to_numpy(float)
     za = rules.lever_arm
-    v_edi = np.hypot(v * 1e3 / (za * d * b), vh * 1e3 / (za * (b - (h - d)) * h))
+    straight = np.hypot(v * 1e3 / (za * d * b), vh * 1e3 / (za * (b - (h - d)) * h))
+    torsion, tube = _torsion(near), _tube(design, b, h)
+    v_edi = straight + tube.on_section(torsion)
     ai = b * h
     sigma = n * 1e3 / (b * d if rules.sigma_n_area == "d" else ai)
     need_v = shear_steel(v_edi, sigma, j.surface, laws) * ai
-    g = int(np.argmax(need_v - 1e-9 * v_edi))
+    g = _worst(need_v, v_edi)
     row = near.iloc[g]
     e["forces"] = {
         "combination": row.get("combination"),
@@ -452,12 +519,13 @@ def _beam_stop(e, j: BeamJoint, settings, laws: Laws, design, uls, bars, b, h) -
         "Mh_kNm": _r(mh[g]),
         "V_kN": _r(v[g]),
         "Vh_kN": _r(vh[g]),
+        "T_kNm": _r(torsion[g]),
         "results": int(len(near)),
     }
     add = rules.tension == "add"
     _shear_terms(e, v_edi[g], sigma[g], (max(area - as_t, 0.0) if add else area) / ai, j.surface, laws)
     _needs(e, as_t, float(need_v[g]), area, add=add)
-    crushes = float(v_edi.max()) > laws.v_max + 1e-9
+    crushes = _crushes(e, float((straight + tube.in_wall(torsion)).max()), laws)
     extra = None
     if (e["additional_mm2"] or 0) > 0 and not crushes:
         extra = bars_count(e["additional_mm2"], settings)
@@ -581,7 +649,7 @@ def slab_joints(
         f = uls
         if rng is not None:
             f = f[(f[other] >= rng[0] - 1e-6) & (f[other] <= rng[1] + 1e-6)]
-        near = _near(f, along, at)
+        near = _near(f, along, at, np.floor(f[other].to_numpy(float)))
         if near is not None and piles:
             keep = np.ones(len(near), bool)
             for px, py, pr in piles:
@@ -652,8 +720,10 @@ def _slab_line_check(
     sigma = n * 1e3 / (1000 * (d if rules.sigma_n_area == "d" else h))
     need_v = shear_steel(v_edi, sigma, j.surface, laws) * 1000 * h
     add = rules.tension == "add"
-    short = (as_t if add else 0.0) + need_v - provided
-    g = int(np.argmax(short))
+    total = (as_t if add else 0.0) + need_v
+    short = total - provided
+    # The place furthest short of steel; where the bars are enough everywhere, the most used.
+    g = _worst(short if short.max() > 1e-6 else total / np.maximum(provided, 1e-9), v_edi)
     row = near.iloc[g]
     e["forces"] = {
         "combination": row.get("combination"),
@@ -670,7 +740,7 @@ def _slab_line_check(
     spare = max(provided[g] - as_t[g], 0.0) if add else provided[g]
     _shear_terms(e, v_edi[g], sigma[g], spare / (1000 * h), j.surface, laws)
     _needs(e, float(as_t[g]), float(need_v[g]), float(provided[g]), per_m=True, add=add)
-    crushes = float(v_edi.max()) > laws.v_max + 1e-9
+    crushes = _crushes(e, float(v_edi.max()), laws)
 
     def pick(amount: float, lo: float, hi: float) -> dict | None:
         face = bars_per_m(amount / 2, settings)
@@ -774,6 +844,15 @@ def _needs(
     e["passed"] = total <= provided + 1e-6
     if not math.isfinite(extra):
         e["additional" + unit] = None
+
+
+def _crushes(e: dict, v_edi: float, laws: Laws) -> bool:
+    """Whether the largest vEdi is above 0.5 ν fcd; its ratio counts in the joint's utilisation."""
+    ratio = v_edi / laws.v_max
+    e["crushing"] = _r(ratio, 3)
+    if e["utilisation"] is not None:
+        e["utilisation"] = max(e["utilisation"], e["crushing"])
+    return ratio > 1 + 1e-9
 
 
 STEEL = 7850.0  # kg/m³

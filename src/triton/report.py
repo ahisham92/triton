@@ -1625,7 +1625,10 @@ def _joint_calcs(r: Report, d: dict) -> None:
             ("Surface", f"{j['surface']}: c = {j['c']}, μ = {j['mu']} (EN 1992-1-1 6.2.5(2))"),
             ("Governing actions", ", ".join(f"{k} {v}" for k, v in f.items() if v is not None)),
             ("Bars crossing", f"{(j.get('crossing') or {}).get('label', '–')}: {get('provided')} {unit}"),
-            ("vEdi = V / (z bi)", f"{j['v_Edi_MPa']} MPa"),
+            (
+                "vEdi = V / (z bi)" + (" + torsion's shear flow" if f.get("T_kNm") else ""),
+                f"{j['v_Edi_MPa']} MPa",
+            ),
             ("σn (compression +)", f"{j.get('sigma_n_MPa')} MPa"),
             ("fctd, fyd", f"{j.get('fctd_MPa')} MPa, {j.get('fyd_MPa')} MPa"),
             ("ρ of the bars left after the tension", f"{j.get('rho_pct')}%"),

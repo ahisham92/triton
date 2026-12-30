@@ -3,6 +3,7 @@
 import math
 
 import numpy as np
+import pandas as pd
 import pytest
 from test_beams import beam_rows, pile_line, uniform
 from test_slabs import deck_rows, deck_workbook, piles_at
@@ -270,3 +271,66 @@ def test_a_slab_joint_as_the_office_report_through_the_design():
     own = DesignSettings(construction_joints=rules)
     (k,) = run_section(own, Section(elements=els), wb)["slabs"][0]["construction_joints"]
     assert k["shear_mm2_per_m"] < j["shear_mm2_per_m"] and k["needed_mm2_per_m"] > k["shear_mm2_per_m"]
+
+
+def _pile_design():
+    return {"arrangement": {"rings": [{"count": 20, "diameter": 25, "radius": 500}], "label": "20Ø25"}}
+
+
+def _pile_loads(rows):
+    """(X, Z, N, M, V) of a pile element's ULS results."""
+    f = pd.DataFrame(rows, columns=["X", "Z", "N", "M", "Q_12"])
+    return f.assign(Y=0.0, Q_13=0.0, combination="PT-B")
+
+
+def test_a_pile_joint_checks_every_pile_and_shows_the_largest_shear():
+    pile = PileInput(diameter=1200, head_level=2.0, construction_joints=[PileJoint(level=0.0)])
+    # The first pile has a node on the joint. The second's nearest one is 0.6 m below it, with ten times the
+    # shear.
+    loads = _pile_loads([(0.0, 0.0, 2000, 0, 50), (0.0, 0.2, 2000, 0, 80), (5.0, -0.6, 2000, 0, 800)])
+    (j,) = CJ.pile_joints("Pile(1)", pile, DesignSettings(), _pile_design(), loads)
+    # Compression carries it all: no steel needed, so the largest shear is the one to show.
+    assert j["shear_mm2"] == 0 and j["forces"]["V_kN"] == 800
+    d = 600 + 2 * 500 / math.pi
+    assert j["v_Edi_MPa"] == pytest.approx(800e3 / (0.8 * d * 1200), abs=1e-3)
+
+
+def test_torsion_counts_in_a_beam_joint():
+    # 2000 x 1500, cover 50, Ø16 links, Ø32 bars: tef = max(3e6 / 7000, 2 x 82) = 428.6, Ak = 1571.4 x 1071.4.
+    tef, b, h = 3e6 / 7000, 2000.0, 1500.0
+    ak = (b - tef) * (h - tef)
+    q = 5000e6 / (2 * ak)  # N/mm for T 5000 kNm
+    design = {
+        "width_mm": b,
+        "depth_mm": h,
+        "cover_mm": 50,
+        "utilisation": 0.9,
+        "along": "Y",
+        "cage": {
+            "top": {"phi": 32},
+            "bottom": {"phi": 32},
+            "bars": [[u, v, 32.0] for v in (650.0, -650.0) for u in np.linspace(-900, 900, 12)],
+        },
+        "shear": {"link": {"phi": 16, "legs": 4, "spacing_mm": 150}},
+    }
+    uls = pd.DataFrame(
+        {"s": [0.0, 1.0], "N": 0.0, "Mv": 100.0, "Mh": 0.0, "V": 3000.0, "Vh": 0.0, "T": [0.0, 5000.0]}
+    ).assign(combination="PT-B")
+    joints = [BeamJoint(kind="level", at=0.0), BeamJoint(kind="along", at=1.0)]
+    beam = BeamInput(construction_joints=joints)
+    level, stop = CJ.beam_joints("Front Beam", beam, DesignSettings(), design, uls, 0.75)
+    v = 3000e3 / (0.8 * 1450 * b)
+    # Level: each side wall takes q on top of its share of V, both sides given the steel for it.
+    assert level["forces"]["s_m"] == 1.0
+    assert level["v_Edi_MPa"] == pytest.approx(v + 2 * q / b, abs=2e-3)
+    # Stop end: q all round the tube, over the whole section.
+    uk = 2 * (b + h - 2 * tef)
+    assert stop["v_Edi_MPa"] == pytest.approx(v + q * uk / (b * h), abs=2e-3)
+    assert stop["crushing"] == pytest.approx((v + q / tef) / stop["v_Rdi_max_MPa"], abs=2e-3)
+
+
+def test_a_slab_joint_looks_along_the_whole_line():
+    # Nodes 0.4 m off the line over Y 5 to 10 are still the nearest there.
+    f = pd.DataFrame({"X": [0.0] * 5 + [0.4] * 5, "Y": np.arange(10) + 0.5})
+    assert len(CJ._near(f, "X", 0.0)) == 5
+    assert len(CJ._near(f, "X", 0.0, np.floor(f["Y"].to_numpy()))) == 10
