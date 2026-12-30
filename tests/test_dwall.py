@@ -322,6 +322,8 @@ def test_a_combi_wall_project_has_no_diaphragm_wall_anywhere():
         "slabs",
         "approach",
         "plate_level",
+        "left_off",
+        "end_trim_m",
     }
     assert all(v["element"] == "Combi Wall" for v in from_cages(cages, DrawingSettings())["views"])
     assert all(

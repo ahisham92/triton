@@ -149,6 +149,15 @@ def pile_cages(
     walls = [_dwall(w) for w in results.get("diaphragm_walls", []) if (w.get("design") or {}).get("zones")]
     if walls:  # only when the engineer has a diaphragm wall: other projects' files stay as they were
         out["diaphragm_walls"] = walls
+    # The piles the design left out (outside the model's deck and beams: design.edges), for the layout
+    # plan's note, and the end trim (the piles in the end strips stand under the real deck).
+    combi = {w["element"] for w in results.get("combi_walls", [])}
+    out["left_off"] = [
+        {"element": name, "part": "infill" if name in combi else "pile", "x": x, "y": y}
+        for name, what in (results.get("outside") or {}).items()
+        for x, y in (what or {}).get("piles") or []
+    ]
+    out["end_trim_m"] = (results.get("end_trim") or {}).get("trim_m") or 0.0
     # Each deck and beam's top of concrete as the Clashes tab places the plates (the drawings' levels).
     out["plate_level"] = rule.plate_level
     for e, depth in [(b, b.get("depth_mm")) for b in out["beams"]] + [

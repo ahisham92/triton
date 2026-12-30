@@ -137,15 +137,6 @@ def _part_order(d: dict[str, Any]) -> int:
     return int(n[-1]) if n else 0
 
 
-def _inside(
-    host: tuple[tuple[float, float, float, float], dict[str, Any] | None, int], x: float, y: float
-) -> bool:
-    """Whether a pile at x, y (plan, m) stands under a deck or beam's box (1 mm either way)."""
-    bb, fr, _ = host
-    xf, yf = turn_mm(fr, x * 1000, y * 1000)
-    return bb[0] - 1.0 <= xf <= bb[1] + 1.0 and bb[2] - 1.0 <= yf <= bb[3] + 1.0
-
-
 def _host_of(
     hosts: list[tuple[tuple[float, float, float, float], dict[str, Any] | None, int]], x: float, y: float
 ) -> tuple[int, float] | None:
@@ -1867,43 +1858,18 @@ def _pile_marks(
     return out
 
 
-def without_outside(data: dict[str, Any]) -> dict[str, Any]:
-    """The bar file without the piles that stand under none of its decks and beams (past the model's
-    designed edges: Ahmed, 2026-12-30, "exclude things that are out of edges"), which go to ``left_off``
-    (element, part, x, y) for the layout plan's note. Each pile's count and connection groups follow its
-    kept positions; a pile type with none kept is dropped. Only where the bar file has a deck: with none
-    designed yet every pile would go, so they stay (the layout plan flags those outside the beams)."""
-    if not data.get("slabs"):
-        return data
-    hosts = _hosts(data)
-    if not hosts:
-        return data
-    piles, left = [], list(data.get("left_off") or [])
-    for p in data.get("piles") or []:
-        pos = p.get("positions") or []
-        keep = [i for i, q in enumerate(pos) if any(_inside(h, q["x"], q["y"]) for h in hosts)]
-        kept = set(keep)
-        if len(keep) == len(pos):
-            piles.append(p)
-            continue
-        left += [
-            {"element": p["element"], "part": p.get("part", "pile"), "x": pos[i]["x"], "y": pos[i]["y"]}
-            for i in range(len(pos))
-            if i not in kept
-        ]
-        if not keep:
-            continue
-        new = {old: k for k, old in enumerate(keep)}
-        groups = []
-        for g in p.get("connections") or []:
-            at = [new[i] for i in g.get("positions") or [] if i in new]
-            if at:
-                groups.append({**g, "positions": at, "count": len(at)})
-        piles.append(
-            {**p, "positions": [pos[i] for i in keep], "count": len(keep)}
-            | ({"connections": groups} if "connections" in p else {})
-        )
-    return {**data, "piles": piles, "left_off": left}
+OUTSIDE_M = 2.0  # as design.edges: a pile head this far from every deck and beam is outside the structure
+
+
+def _gap_mm(
+    hosts: list[tuple[tuple[float, float, float, float], dict[str, Any] | None, int]], x: float, y: float
+) -> float:
+    """How far (mm) a pile at x, y (plan, m) stands outside the nearest deck or beam box (0 under one)."""
+    out = math.inf
+    for bb, fr, _ in hosts:
+        xf, yf = turn_mm(fr, x * 1000, y * 1000)
+        out = min(out, max(bb[0] - xf, xf - bb[1], bb[2] - yf, yf - bb[3], 0.0))
+    return out
 
 
 def with_marks(data: dict[str, Any]) -> dict[str, Any]:
@@ -2523,13 +2489,16 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
     # Each deck and beam in its own axes with its part (a corner berth's parts are turned): beams first.
     hosts = _hosts({"beams": beams, "slabs": slabs})
     framed = any(fr for _, fr, _ in hosts)
-    # The piles outside every deck and beam of the section (as the model assigns them: they may belong to
-    # the next section, or the deck stops short): drawn dashed, marked * and noted, to be checked.
+    # The design leaves out the piles outside the model's deck and beams (design.edges; listed in the
+    # notes). A design made before it did keeps them: those beyond the deck and beams' end trim and
+    # OUTSIDE_M more are drawn dashed, marked * and noted. The piles in the end strips stand under the
+    # real deck: drawn as any other.
+    far = ((data.get("end_trim_m") or 0.0) + OUTSIDE_M) * 1000
     flagged = {
         (p["element"], p.get("part", "pile"), i)
         for p in piles
         for i, q in enumerate(p["positions"])
-        if hosts and not any(_inside(h, q["x"], q["y"]) for h in hosts)
+        if hosts and _gap_mm(hosts, q["x"], q["y"]) > far + 1.0
     }
     boxes = []
     for bb, fr, _ in hosts:  # in the plan's axes
@@ -2896,9 +2865,8 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
             mark(p, i)[:-1] for p in piles for i in range(len(p["positions"])) if mark(p, i)[-1] == "*"
         ]
         notes.append(
-            "PILES DRAWN DASHED AND MARKED * ARE OUTSIDE THE DECK AND BEAMS OF THIS SECTION (TO BE CHECKED): "
-            + ", ".join(out_marks)
-            + "."
+            "PILES DRAWN DASHED AND MARKED * STAND OUTSIDE THE DECK AND BEAMS OF THIS SECTION; A NEW DESIGN"
+            " LEAVES THEM OUT (TO BE CHECKED): " + ", ".join(out_marks) + "."
         )
     left = data.get("left_off") or []
     if left:
@@ -2907,8 +2875,8 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
             name = pre.get((q["element"], q["part"])) or q["element"].upper()
             by.setdefault(name, []).append(f"X {q['x']:+.3f} Y {q['y']:+.3f}")
         notes.append(
-            "PILES LEFT OFF THESE DRAWINGS: THEY STAND OUTSIDE THE DECK AND BEAMS DESIGNED FOR THIS SECTION"
-            " (PAST THE MODEL'S DESIGNED EDGES), SO THEY ARE NOT DESIGNED WITH THEM. "
+            "PILES LEFT OUT OF THE DESIGN AND NOT DRAWN: IN THE MODEL THEY STAND OUTSIDE ITS DECK AND BEAMS,"
+            " SO NO DESIGNED PART OF THE STRUCTURE STANDS ON THEM. "
             + "; ".join(f"{k} AT " + ", ".join(v) for k, v in by.items())
             + "."
         )
@@ -2944,7 +2912,11 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
     v.caption.append(
         f"{n} piles ({counts}); marks numbered along the berth"
         + (f"; {len(flagged)} outside the deck and beams (dashed, *)" if flagged else "")
-        + (f"; {len(left)} left off, outside the deck and beams designed (see the notes)" if left else "")
+        + (
+            f"; {len(left)} left out of the design, outside the model's deck and beams (see the notes)"
+            if left
+            else ""
+        )
     )
     v.caption.append(
         "Setting out (m) in the model's axes, X towards the sea and Y along the berth, as written at the grid"
@@ -5011,7 +4983,7 @@ def from_cages(
 ) -> dict[str, Any]:
     """The drawings of the bars in a Revit bar file (``design.export.pile_cages``); ``element``: only
     these elements (one name or several; empty: all). ``extra``: finished views to add (the bollards)."""
-    data = with_marks(without_outside(data))
+    data = with_marks(data)
     views: list[View] = _layout_view(data, settings)
     for p in data["piles"]:
         views += _pile_views(p, settings)
