@@ -32,6 +32,67 @@ FACE_TEXT = {
     "top_y": "top reinforcement in Y direction",
 }
 INF = math.inf
+# What the slab's own settings become while a drawing is checked: nothing is chosen, nothing kept spare.
+AS_DRAWN = {
+    **{f"layout_{k}": "mesh_and_additional" for k in LAYERS},
+    **{f"mesh_{k}": None for k in LAYERS},
+    "target_utilisation": 1.0,
+    "link_utilisation": 1.0,
+    "punching_fix": "report",
+}
+
+
+def drawn_zones(
+    cell: pd.DataFrame, chosen: np.ndarray, options: list, labels: list, size: float, x0, y0, box, gaps
+) -> dict:
+    """The mesh over the whole slab and a rectangle for each area with the same additional bars, as
+    ``slabs.area_zones`` gives them, from the bars each square has. Squares with no result of their own
+    take the bars of most of the squares round them."""
+    at = {(int(i), int(j)): int(v) for i, j, v in zip(cell["i"], cell["j"], chosen, strict=True)}
+    for ij, (donors, _) in gaps.items():
+        vals = [at[d] for d in donors if d in at]
+        if vals and ij not in at:
+            at[ij] = max(set(vals), key=lambda v: (vals.count(v), -v))
+    zones = []
+    for level in sorted({v for v in at.values() if v > 0}):
+        mine = {ij for ij, v in at.items() if v == level}
+        while mine:
+            i0, j0 = min(mine)
+            i1 = i0
+            while (i1 + 1, j0) in mine:
+                i1 += 1
+            j1 = j0
+            while all((i, j1 + 1) in mine for i in range(i0, i1 + 1)):
+                j1 += 1
+            mine -= {(i, j) for i in range(i0, i1 + 1) for j in range(j0, j1 + 1)}
+            zones.append(
+                {
+                    "x": [
+                        round(max(box["X"][0], x0 + i0 * size), 2),
+                        round(min(box["X"][1], x0 + (i1 + 1) * size), 2),
+                    ],
+                    "y": [
+                        round(max(box["Y"][0], y0 + j0 * size), 2),
+                        round(min(box["Y"][1], y0 + (j1 + 1) * size), 2),
+                    ],
+                    "label": labels[level],
+                    "as_mm2_per_m": round(options[level][0]),
+                    "cells": (i1 - i0 + 1) * (j1 - j0 + 1),
+                }
+            )
+    area, phi, spacing, n = options[0][:4]
+    return {
+        "cell_index": np.asarray(chosen, int),
+        "basic": {
+            "phi": phi,
+            "spacing_mm": spacing,
+            "layers": n,
+            "as_mm2_per_m": round(area),
+            "label": labels[0],
+        },
+        "basic_index": 0,
+        "zones": sorted(zones, key=lambda q: (q["x"][0], q["y"][0])),
+    }
 
 
 def anchorage(phi: float, top: bool, h: float, fck: float, fctk: float, fyd: float, gc: float) -> float:
@@ -42,7 +103,19 @@ def anchorage(phi: float, top: bool, h: float, fck: float, fctk: float, fyd: flo
     return phi / 4 * fyd / fbd / 1000
 
 
+def runs(metres: set[int]) -> list[tuple[int, int]]:
+    out: list[list[int]] = []
+    for m in sorted(metres):
+        if out and m <= out[-1][1] + 1:
+            out[-1][1] = m
+        else:
+            out.append([m, m])
+    return [(a, b) for a, b in out]
+
+
 class Deck:
+    """The drawing over the deck: which bars and links are where, and what fails."""
+
     def __init__(self, drawn: DrawnSlab, slab: SlabInput, settings: DesignSettings) -> None:
         self.drawn, self.slab, self.settings = drawn, slab, settings
         self.findings: list[dict] = []
@@ -75,7 +148,10 @@ class Deck:
             front = next((b for b in beams if b.get("type") == "front_beam"), None)
             mid = None if front is None else sum(front["box"][self.along]) / 2
             from_hi = mid is None or abs(mid - hi) <= abs(mid - lo)
-            self.origin, self.sign = (mid if mid is not None else hi if from_hi else lo), -1.0 if from_hi else 1.0
+            self.origin, self.sign = (
+                (mid if mid is not None else hi if from_hi else lo),
+                -1.0 if from_hi else 1.0,
+            )
         ends = sorted((v - self.origin) * self.sign for v in box[self.along])
         self.s_range = (round(ends[0], 2), round(ends[1], 2))
         self.c_range = tuple(box[self.across])
@@ -126,7 +202,7 @@ class Deck:
             s1 = max(near) if near else round(s1, 2)
         if s1 > s0:
             for v in (s0, s1):
-                if math.isfinite(v) and v not in bounds and bounds[0] < v < bounds[-1]:
+                if math.isfinite(v) and v not in bounds and min(bounds) < v < max(bounds):
                     bounds.append(v)
         return s0, s1
 
@@ -172,7 +248,12 @@ class Deck:
             s0, s1, c0, c1 = self.works[i]
             if b.strip != "all" and (kind is None or (kind != (0 if b.strip == "column" else 1)).any()):
                 return False
-            return s.min() >= s0 - 0.01 and s.max() <= s1 + 0.01 and c.min() >= c0 - 0.01 and c.max() <= c1 + 0.01
+            return (
+                s.min() >= s0 - 0.01
+                and s.max() <= s1 + 0.01
+                and c.min() >= c0 - 0.01
+                and c.max() <= c1 + 0.01
+            )
 
         return self.spec(layer, inside)
 
@@ -186,9 +267,13 @@ class Deck:
         out = np.zeros(len(s))
         for q in self.drawn.links:
             m = np.ones(len(s), bool)
-            for v, lo, hi in ((s, q.from_sea, q.to_sea), (c, q.berth_from, q.berth_to)):
+            for v, lo, hi, end in (
+                (s, q.from_sea, q.to_sea, self.s_range[1]),
+                (c, q.berth_from, q.berth_to, self.c_range[1]),
+            ):
+                # Up to its end, not at it: where two areas meet, a point has one area's links.
                 m &= v >= (lo if lo is not None else -INF) - 0.01
-                m &= v <= (hi if hi is not None else INF) + 0.01
+                m &= v < (hi - 0.01 if hi is not None and hi < end - 0.05 else INF)
             if q.strip != "all":
                 m &= False if kind is None else kind == (0 if q.strip == "column" else 1)
             out[m] += math.pi * q.diameter**2 / 4 / (q.spacing_x * q.spacing_y / 1e6)
@@ -206,7 +291,11 @@ class Deck:
             if q.strip != "all" and frame is not None:
                 lines = frame["lines"]
                 half = frame["column"] / 2 if q.strip == "column" else frame["field"] / 2
-                mids = lines if q.strip == "column" else [(a + b) / 2 for a, b in zip(lines, lines[1:], strict=False)]
+                mids = (
+                    lines
+                    if q.strip == "column"
+                    else [(a + b) / 2 for a, b in zip(lines, lines[1:], strict=False)]
+                )
                 widths = [(max(c0, v - half), min(c1, v + half)) for v in mids]
             m = (s >= s0 - 0.01) & (s <= s1 + 0.01) & (c >= c0 - 0.01) & (c <= c1 + 0.01)
             if q.strip != "all" and kind is not None:
@@ -222,7 +311,9 @@ class Deck:
                         "phi": q.diameter,
                         "sx_mm": q.spacing_x,
                         "sy_mm": q.spacing_y,
-                        "asw_mm2_per_m2": round(math.pi * q.diameter**2 / 4 / (q.spacing_x * q.spacing_y / 1e6)),
+                        "asw_mm2_per_m2": round(
+                            math.pi * q.diameter**2 / 4 / (q.spacing_x * q.spacing_y / 1e6)
+                        ),
                         "needs_mm2_per_m2": round(float(need[m].max())) if m.any() else 0,
                         "cells": round((s1 - s0) * (hi - lo)),
                         "label": f"Ø{q.diameter:g} @ {q.spacing_x:g} × {q.spacing_y:g}",
@@ -230,27 +321,46 @@ class Deck:
                 )
         return out
 
-    def judge_shear(self, sh: pd.DataFrame, u, v, vrdc, vmax, asw, has, d, s, kind) -> None:
-        """Where the drawing's links, or the concrete without any, do not carry the shear: the worst
-        place of each metre from the sea side that fails, runs of them together."""
-        st = np.floor(s + 1e-9).astype(int)
-        worst: dict[int, int] = {}
-        for i in np.flatnonzero(u > 1 + 1e-6):
-            if st[i] not in worst or u[i] > u[worst[st[i]]]:
-                worst[int(st[i])] = int(i)
-        run: list[int] = []
-        for m in [*sorted(worst), None]:
-            if run and (m is None or m > run[-1] + 1):
-                i = max((worst[k] for k in run), key=lambda k: u[k])
-                self._shear_finding(run, i, sh, u, v, vrdc, vmax, asw, has)
-                run = []
-            if m is not None:
-                run.append(m)
+    def judge_shear(self, sh: pd.DataFrame, u, v, vrdc, vrdc_ec2, vmax, asw, has, d, s) -> None:
+        """Where the drawing's links, or the concrete without any, do not carry the shear: the runs of
+        metres from the sea side that fail, each at its worst result."""
+        x, y, combo = (sh[k].to_numpy() for k in ("X", "Y", "combination"))
+        metre = np.floor(s + 1e-9).astype(int)
+        bare = (has <= 0) & (v > vrdc)
+        rows = [
+            ("strut", v / vmax, v > vmax * (1 + 1e-6)),
+            ("links", u, (has > 0) & (u > 1 + 1e-6)),
+            ("none", v / np.maximum(vrdc_ec2, 1e-6), bare & (v > vrdc_ec2 * (1 + 1e-6))),
+            # Carried by 6.2.2 with the tension counted, but not by the project's rule for tension.
+            ("tension", v, bare & (v <= vrdc_ec2 * (1 + 1e-6)) & (v > 1)),
+        ]
+        for what, ratio, bad in rows:
+            for a, b in runs(set(metre[bad].tolist())):
+                there = np.flatnonzero(bad & (metre >= a) & (metre <= b))
+                i = int(there[np.argmax(ratio[there])])
+                place = f"{a} to {b + 1} m from the front line, worst at X {x[i]:.1f}, Y {y[i]:.1f}"
+                case = f"v {v[i]:,.0f} kN/m, {combo[i]}"
+                if what == "strut":
+                    f = dr.finding("Shear, concrete strut", place, v[i], vmax[i], "kN/m", "6.2.3(3)")
+                elif what == "links":
+                    f = dr.finding("Shear links", place, has[i], asw[i], "mm²/m²", "6.2.3", least=True)
+                elif what == "none":
+                    f = dr.finding("Shear, no links drawn", place, v[i], vrdc_ec2[i], "kN/m", "6.2.2")
+                else:
+                    f = dr.remark(
+                        "Shear in tension, no links drawn",
+                        place,
+                        f"v {v[i]:,.0f} kN/m is within VRd,c {vrdc_ec2[i]:,.0f} kN/m with the tension "
+                        "counted (6.2.2), but this deck's setting gives the concrete no shear in tension",
+                        "deck setting",
+                    )
+                f["text"] += f" ({case})"
+                self.findings.append(f)
         rho_min = 0.08 * math.sqrt(self.fck) / self.fyk * 1e6
+        deep = float(d.min())
         for q in self.drawn.links:
             label = f"Ø{q.diameter:g} @ {q.spacing_x:g} × {q.spacing_y:g}"
             has_ = math.pi * q.diameter**2 / 4 / (q.spacing_x * q.spacing_y / 1e6)
-            deep = float(d.min())
             if has_ < rho_min * (1 - 1e-6):
                 self.findings.append(
                     dr.finding("Minimum link steel", label, has_, rho_min, "mm²/m²", "9.2.2(5)", least=True)
@@ -260,21 +370,6 @@ class Deck:
                 self.findings.append(dr.finding("Link spacing", label, least, 0.75 * deep, "mm", "9.3.2(4)"))
             if most > 1.5 * deep + 0.5:
                 self.findings.append(dr.finding("Link spacing", label, most, 1.5 * deep, "mm", "9.3.2(5)"))
-
-    def _shear_finding(self, run, i, sh, u, v, vrdc, vmax, asw, has) -> None:
-        place = f"{run[0]} to {run[-1] + 1} m from the front line, worst at X {sh['X'].iloc[i]:.1f}, Y {sh['Y'].iloc[i]:.1f}"
-        case = f"v {v[i]:,.0f} kN/m ({sh['combination'].iloc[i]})"
-        if v[i] > vmax[i]:
-            f = dr.finding("Shear, concrete strut", place, v[i], vmax[i], "kN/m", "6.2.3(3), VRd,max")
-        elif has[i] <= 0:
-            f = dr.finding("Shear, no links drawn", place, v[i], vrdc[i], "kN/m", "6.2.2, VRd,c")
-            if vrdc[i] <= 0:
-                f["text"] = f"{case}: the deck is in tension there, so links must carry it, and none are drawn"
-        else:
-            f = dr.finding("Shear links", place, has[i], asw[i], "mm²/m²", "6.2.3", least=True)
-        if case not in f["text"]:
-            f["text"] += f": {case}"
-        self.findings.append(f)
 
     # --- Punching ------------------------------------------------------------------------------------
 
@@ -288,11 +383,14 @@ class Deck:
         from .slabs import locate
 
         pf = self.settings.partial_factors
+        before, self.findings = self.findings, []
         for q in heads:
             place = f"{q['pile']} at X {q['x']:g}, Y {q['y']:g}"
             if q["vEd_face_MPa"] > q["vRd_max_MPa"]:
                 has, most = q["vEd_face_MPa"], q["vRd_max_MPa"]
-                self.findings.append(dr.finding("Punching at the pile face", place, has, most, "MPa", "6.4.5(3)"))
+                self.findings.append(
+                    dr.finding("Punching at the pile face", place, has, most, "MPa", "6.4.5(3)")
+                )
             if not q["needs_reinforcement"]:
                 continue
             D, d, u1 = q["D_mm"], float(q["d_mm"]), float(q["u1_mm"])
@@ -317,7 +415,8 @@ class Deck:
             ratios = {"links": ved / vrdcs, "kmax": ved / (pf.punch_kmax * vrdc)}
             if asw_sr > 0:
                 ratios["outer"] = u_out / has_out
-            u = max(q["vEd_face_MPa"] / q["vRd_max_MPa"], *ratios.values())
+            face_u = q["vEd_face_MPa"] / q["vRd_max_MPa"]
+            u = max(face_u, *(ratios.values() if asw_sr > 0 else [ved / vrdc]))
             q["utilisation"] = q["utilisation_with_links"] = round(u, 3)
             q["passed"] = bool(u <= 1 + 1e-6)
             q.pop("fix", None)
@@ -340,7 +439,9 @@ class Deck:
                 continue
             if ratios["kmax"] > 1 + 1e-6:
                 most = pf.punch_kmax * vrdc
-                self.findings.append(dr.finding("Punching with links", place, ved, most, "MPa", "6.4.5(1), kmax·vRd,c"))
+                self.findings.append(
+                    dr.finding("Punching with links", place, ved, most, "MPa", "6.4.5(1), kmax·vRd,c")
+                )
             if ratios["links"] > 1 + 1e-6:
                 self.findings.append(
                     dr.finding("Punching links", f"{place}, {text}", ved, vrdcs, "MPa", "6.4.5(1), vRd,cs")
@@ -349,9 +450,27 @@ class Deck:
                 reach = u_out / (2 * math.pi) - D / 2 - 1.5 * d
                 self.findings.append(
                     dr.finding(
-                        "Punching links, how far out", f"{place}, {text}", last, reach, "mm", "6.4.5(4)", least=True
+                        "Punching links, how far out",
+                        f"{place}, {text}",
+                        last,
+                        reach,
+                        "mm",
+                        "6.4.5(4)",
+                        least=True,
                     )
                 )
+        # One row for each check and pile: its worst head, and how many more fail it.
+        names = {f"{q['pile']} at X {q['x']:g}, Y {q['y']:g}": q["pile"] for q in heads}
+        by: dict[tuple, list[dict]] = {}
+        for f in self.findings:
+            pile = next(p for t, p in names.items() if f["where"].startswith(t))
+            by.setdefault((f["check"], pile), []).append(f)
+        self.findings = before
+        for same in by.values():
+            worst = max(same, key=lambda f: f["by_pct"] or 0)
+            if len(same) > 1:
+                worst["where"] += f" and {len(same) - 1} more"
+            self.findings.append(worst)
         return heads
 
     def _links_round(self, q, D, d, u1, frame, locate) -> tuple[float, float]:
@@ -368,7 +487,10 @@ class Deck:
             # Past the deck's edge there is nothing to reinforce: not counted against the links.
             out = self.links_at(self.distance(a), c, kind)
             edge = (
-                (x < self.box["X"][0]) | (x > self.box["X"][1]) | (y < self.box["Y"][0]) | (y > self.box["Y"][1])
+                (x < self.box["X"][0])
+                | (x > self.box["X"][1])
+                | (y < self.box["Y"][0])
+                | (y > self.box["Y"][1])
             )
             return np.where(edge, INF, out)
 
@@ -409,9 +531,8 @@ class Deck:
 
     # --- The bars --------------------------------------------------------------------------------------
 
-    def judge(self, result: dict, a_min: dict[str, float], rest_counts: bool) -> None:
+    def judge(self, result: dict, rows: list[dict], a_min: dict[str, float], rest_counts: bool) -> None:
         """Every strip, station and zone whose bars fail, and the drawing's own spacings."""
-        rows = (result.get("strip_design") or {}).get("rows") or self.rows
         seen: set = set()
         for r in rows:
             face = FACE_TEXT[r["layer"]]
@@ -419,12 +540,10 @@ class Deck:
                 where = f"{face}, {r['label'][0].lower() + r['label'][1:]}"
             else:
                 where = f"{face}, {r['strip']} strips, {r['station'][0]:g} to {r['station'][1]:g} m"
-            case = f"{r['bars']}: M {r['M_kNm_per_m']:,.0f} kNm/m with N {r['N_kN_per_m']:,.0f} kN/m"
+            n = dr.number(round(r["N_kN_per_m"]))
+            case = f"{r['bars']}: M {dr.number(r['M_kNm_per_m'])} kNm/m with N {n} kN/m"
             case += f" ({r['combination']})"
             u = r["ratio"] if r["ratio"] is not None else INF
-            by_steel = r.get("as_ratio") or 0.0
-            if by_steel > 1 + 1e-6 and r["as_req_mm2_per_m"] > a_min[r["layer"]] + 1:
-                u = max(u, by_steel)
             if r["M_kNm_per_m"] > 0:
                 f = dr.capacity("Bending", where, u, "6.1")
                 if f:
@@ -438,12 +557,16 @@ class Deck:
                 seen.add((r["layer"], r["bars"]))
                 least = a_min[r["layer"]]
                 self.findings.append(
-                    dr.finding("Minimum steel", where, r["as_mm2_per_m"], least, "mm²/m", "9.2.1.1", least=True)
+                    dr.finding(
+                        "Minimum steel", where, r["as_mm2_per_m"], least, "mm²/m", "9.2.1.1", least=True
+                    )
                 )
         if rest_counts:
             for layer, c in (result["restraint"].get("layers") or {}).items():
                 if not c["passed"]:
-                    f = dr.finding("Restraint cracking", FACE_TEXT[layer], c["wk"], c["limit"], "mm", "EN 1992-3")
+                    f = dr.finding(
+                        "Restraint cracking", FACE_TEXT[layer], c["wk"], c["limit"], "mm", "EN 1992-3"
+                    )
                     self.findings.append(f)
         self._spacings()
         for layer in sorted(self.shared_level):
@@ -451,8 +574,8 @@ class Deck:
                 dr.remark(
                     "Position of the bars",
                     FACE_TEXT[layer],
-                    "two sets of additional bars are given the same position in one place: the second is taken "
-                    "one layer further in",
+                    "two sets of additional bars are given the same position in one place: the second is "
+                    "taken one layer further in",
                 )
             )
 
@@ -463,7 +586,12 @@ class Deck:
             if m.spacing > min(400.0, 3 * self.slab.thickness) + 0.5:
                 self.findings.append(
                     dr.finding(
-                        "Mesh spacing", FACE_TEXT[layer], m.spacing, min(400.0, 3 * self.slab.thickness), "mm", "9.3.1.1(3)"
+                        "Mesh spacing",
+                        FACE_TEXT[layer],
+                        m.spacing,
+                        min(400.0, 3 * self.slab.thickness),
+                        "mm",
+                        "9.3.1.1(3)",
                     )
                 )
         rows = [(FACE_TEXT[k], f"mesh Ø{m.diameter:g} @ {m.spacing:g}", m.spacing - m.diameter, m.diameter)
@@ -473,22 +601,30 @@ class Deck:
             clear = b.spacing - b.diameter
             if b.level == 0:  # one between each two mesh bars, or as near as its spacing lets it be
                 clear = min(clear, m.spacing / 2 - (b.diameter + m.diameter) / 2)
-            rows.append((FACE_TEXT[b.layer], self.name(b), clear, max(b.diameter, m.diameter if b.level == 0 else 0)))
+            rows.append(
+                (FACE_TEXT[b.layer], self.name(b), clear, max(b.diameter, m.diameter if b.level == 0 else 0))
+            )
         for face, name, clear, phi in rows:
             least = max(phi, self.dg + 5, 20)
             if clear < least - 0.5:
                 self.findings.append(
                     dr.finding(
-                        "Clear spacing of the bars", f"{face}, {name}", clear, least, "mm", "8.2(2)", least=True
+                        "Clear spacing of the bars",
+                        f"{face}, {name}",
+                        clear,
+                        least,
+                        "mm",
+                        "8.2(2)",
+                        least=True,
                     )
                 )
             elif clear < own - 0.5:
                 why = "design settings; EN 1992-1-1 8.2(2) is met"
                 self.findings.append(
-                    dr.finding("Clear spacing of the bars", f"{face}, {name}", clear, own, "mm", why, False, True)
+                    dr.finding(
+                        "Clear spacing of the bars", f"{face}, {name}", clear, own, "mm", why, False, True
+                    )
                 )
-
-    rows: list[dict] = []
 
     def entered(self) -> dict[str, Any]:
         mesh = {}
@@ -499,7 +635,12 @@ class Deck:
                 None if not math.isfinite(v) else round(v, 2) for v in w]}
             for b, w in zip(self.drawn.bars, self.works, strict=True)
         ]  # fmt: skip
-        return {"mesh": mesh, "bars": bars, "links": len(self.drawn.links), "punching": len(self.drawn.punching)}
+        return {
+            "mesh": mesh,
+            "bars": bars,
+            "links": len(self.drawn.links),
+            "punching": len(self.drawn.punching),
+        }
 
     def finish(self, result: dict) -> dict:
         """The result with what the check found."""
@@ -510,7 +651,7 @@ class Deck:
         how = (
             "Additional bars count over their full drawn length."
             if self.drawn.full_length
-            else "Additional bars count in full from an anchorage length lb,rqd (8.4.3) inside each end drawn."
+            else "Additional bars count in full from an anchorage length lb,rqd (8.4.3) inside each end."
         )
         result["notes"].insert(
             0, f"Checked as drawn: every bar and link is the drawing's, none is chosen by Triton. {how}"

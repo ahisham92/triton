@@ -16,6 +16,8 @@ def number(v: float) -> str:
     if v is None or not math.isfinite(v):
         return "none"
     a = abs(v)
+    if a < 0.005:
+        return "0"
     return f"{v:,.0f}" if a >= 100 or abs(v - round(v)) < 1e-9 else f"{v:.1f}" if a >= 10 else f"{v:.2f}"
 
 

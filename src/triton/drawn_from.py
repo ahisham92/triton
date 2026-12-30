@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
-from .drawn_inputs import DrawnBeam, DrawnPile
+from .drawn_inputs import LAYERS, DrawnBeam, DrawnPile, DrawnSlab
 
 
 def pile_from(design: dict[str, Any]) -> DrawnPile | None:
@@ -75,3 +76,142 @@ def beam_from(design: dict[str, Any]) -> DrawnBeam | None:
             }
         ]
     )
+
+
+def slab_from(design: dict[str, Any]) -> DrawnSlab | None:
+    """The mesh, additional bars, shear links and punching links of a deck's design. Triton's bars are
+    needed in full over their station or zone, so each is drawn an anchorage length longer at each end."""
+    from .design.drawn_slabs import anchorage
+    from .materials import concrete
+
+    layers, box = design.get("layers"), design.get("box")
+    if not layers or not box:
+        return None
+    sd = design.get("strip_design") or {}
+    along = sd.get("along") or "X"
+    other = "Y" if along == "X" else "X"
+    # Without strips the check measures from the same place: the design says where, else the sea edge.
+    origin, sign = sd.get("origin", box[along][1]), sd.get("sign", -1.0)
+    ends = sorted(round((v - origin) * sign, 2) for v in box[along])
+    conc = concrete(design["concrete"])
+    mesh = {
+        k: {
+            "diameter": layers[k]["basic"]["phi"],
+            "spacing": layers[k]["basic"]["spacing_mm"],
+            "layers": layers[k]["basic"]["layers"],
+        }
+        for k in LAYERS
+    }
+
+    def longer(phi: float, top: bool) -> float:
+        lb = anchorage(phi, top, design["thickness_mm"], conc.fck, 0.7 * conc.fctm, 500 / 1.15, 1.5)
+        return math.ceil(20 * lb) / 20
+
+    def ends_of(lo: float, hi: float, first: float, last: float, more: float) -> list[float | None]:
+        lo, hi = lo - more, hi + more
+        return [
+            None if lo <= first + 0.05 else round(lo, 2),
+            None if hi >= last - 0.05 else round(hi, 2),
+        ]
+
+    def sets(spec: list, n: int):
+        for i, p in enumerate(spec or []):
+            if p:
+                yield (0 if i == 0 else i - n + 1), float(p[0]), float(p[1])
+
+    bars: list[dict] = []
+    rows = sd.get("rows") or []
+    open_runs: dict[tuple, list[float]] = {}
+    for r in sorted((r for r in rows if r["strip"] != "all"), key=lambda r: r["station"][0]):
+        for level, phi, s in sets(r.get("spec"), mesh[r["layer"]]["layers"]):
+            key = (r["layer"], r["strip"], level, phi, s)
+            run = open_runs.get(key)
+            if run and abs(run[1] - r["station"][0]) < 1e-6:
+                run[1] = r["station"][1]
+                continue
+            open_runs[key] = run = list(r["station"])
+            bars.append({"key": key, "run": run})
+    out = []
+    for q in bars:
+        layer, strip, level, phi, s = q["key"]
+        lo, hi = ends_of(*q["run"], *ends, longer(phi, layer.startswith("top")))
+        out.append(
+            {
+                "layer": layer,
+                "strip": strip,
+                "level": level,
+                "diameter": phi,
+                "spacing": s,
+                "from_sea": lo,
+                "to_sea": hi,
+            }
+        )
+    for layer in LAYERS:
+        if layers[layer].get("strips"):
+            continue
+        for z in layers[layer].get("zones") or []:
+            for rows_ in z.get("bar_layers") or []:
+                for b in rows_["bars"]:
+                    if b["kind"] == "mesh":
+                        continue
+                    level = 0 if b["kind"] != "added" else rows_["layer"] - mesh[layer]["layers"]
+                    more = longer(b["diameter_mm"], layer.startswith("top"))
+                    same = layer.split("_")[1].upper() == along
+                    s_ = sorted((v - origin) * sign for v in z[along.lower()])
+                    c_ = z[other.lower()]
+                    from_sea, to_sea = ends_of(*s_, *ends, more if same else 0.0)
+                    b0, b1 = ends_of(*c_, *box[other], 0.0 if same else more)
+                    out.append(
+                        {
+                            "layer": layer,
+                            "level": level,
+                            "diameter": b["diameter_mm"],
+                            "spacing": b["spacing_mm"],
+                            "from_sea": from_sea,
+                            "to_sea": to_sea,
+                            "berth_from": b0,
+                            "berth_to": b1,
+                        }
+                    )
+    links = []
+    for q in (design.get("shear") or {}).get("links") or []:
+        s_ = sorted((v - origin) * sign for v in q[along.lower()])
+        from_sea, to_sea = ends_of(*s_, *ends, 0.0)
+        b0, b1 = ends_of(*q[other.lower()], *box[other], 0.0)
+        links.append(
+            {
+                "diameter": q["phi"],
+                "spacing_x": q["sx_mm"],
+                "spacing_y": q["sy_mm"],
+                "from_sea": from_sea,
+                "to_sea": to_sea,
+                "berth_from": b0,
+                "berth_to": b1,
+            }
+        )
+    punching = []
+    for q in design.get("punching_types") or []:
+        if not q.get("needs_reinforcement") or not q.get("perimeters"):
+            continue
+        d, sr = q["d_mm"], math.floor(0.75 * q["d_mm"] / 10) * 10
+        first = math.floor(0.5 * d / 10) * 10
+        n = max(2, 1 + math.ceil((q["reinforced_to_mm"] - first) / sr))
+        last = q["D_mm"] / 2 + first + (n - 1) * sr
+        for phi in (12, 16, 20, 25):
+            legs = max(
+                math.ceil(q["asw_mm2_per_perimeter"] / (math.pi * phi**2 / 4)),
+                math.ceil(2 * math.pi * last / (1.5 * d)),
+            )
+            if legs <= 60:
+                break
+        punching.append(
+            {
+                "pile": q["pile"],
+                "diameter": phi,
+                "legs": legs,
+                "perimeters": n,
+                "first": first,
+                "spacing": sr,
+            }
+        )
+    return DrawnSlab(mesh=mesh, bars=out, links=links, punching=punching)

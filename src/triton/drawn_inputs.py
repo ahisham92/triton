@@ -179,8 +179,8 @@ class DrawnSlabBars(_Model):
         le=4,
         description="0: between the mesh bars, at their level. 1, 2, ...: own layers inside the mesh.",
     )
-    from_sea: float | None = _m("From", None, description="Distance from the sea side. Empty: the edge.")
-    to_sea: float | None = _m("To", None, description="Distance from the sea side. Empty: the land edge.")
+    from_sea: float | None = _m("From", None, description="From the front wall line. Empty: the edge.")
+    to_sea: float | None = _m("To", None, description="From the front wall line. Empty: the land edge.")
     strip: Strip = Field("all", title="Over", description="Column strips, field strips or the full width.")
     berth_from: float | None = _m("Along the berth, from", None, description="Empty: all of it.")
     berth_to: float | None = _m("Along the berth, to", None)
@@ -198,7 +198,7 @@ class DrawnSlabLinks(_Model):
     diameter: Size = _bar("Link", 12)
     spacing_x: Size = _mm("Spacing in X", 150, gt=0, le=2000)
     spacing_y: Size = _mm("Spacing in Y", 150, gt=0, le=2000)
-    from_sea: float | None = _m("From", None, description="Distance from the sea side. Empty: the edge.")
+    from_sea: float | None = _m("From", None, description="From the front wall line. Empty: the edge.")
     to_sea: float | None = _m("To", None)
     strip: Strip = Field("all", title="Over")
     berth_from: float | None = _m("Along the berth, from", None)

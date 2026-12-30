@@ -701,6 +701,7 @@ def _design(
                 choice,
                 signs.get(name),
                 standard,
+                in_use(section.drawn, key, name),
             )
             d["notes"][:0] = [n for n in (_multiplier_note(section, own), _zone_note(section)) if n]
             sd = d.get("strip_design") or {}
