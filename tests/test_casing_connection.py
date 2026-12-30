@@ -51,6 +51,13 @@ def test_a_crack_only_casing_carries_nothing():
     pile = PileInput(head_level=0.0, casing=Casing(top_level=0.0, bottom_level=-10.0))
     d = design_pile("Pile(1)", pile, DesignSettings(), pile_sheets(LOADS)).to_dict()
     assert d["casing"] is None
+    # Its wall and grade (the project's, none being entered) kept with the design for the drawings.
+    assert (d["section"]["casing_thickness_mm"], d["section"]["casing_grade"]) == (16.0, "S355")
+    pile = PileInput(
+        head_level=0.0, casing=Casing(top_level=0.0, bottom_level=-10.0, thickness=12, steel="S275")
+    )
+    d = design_pile("Pile(1)", pile, DesignSettings(), pile_sheets(LOADS)).to_dict()
+    assert (d["section"]["casing_thickness_mm"], d["section"]["casing_grade"]) == (12.0, "S275")
 
 
 def test_a_casing_up_to_the_soffit_also_covers_the_connection_band():
