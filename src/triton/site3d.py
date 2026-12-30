@@ -173,8 +173,8 @@ def _extent(g: dict[str, Any]) -> dict[str, list[float]] | None:
 def sizes(section: Section, geometry: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Each element's real size for drawing it extruded (m): ``round`` for piles and king piles (the
     diameter), else ``t`` (the thickness or depth across its plate), ``w`` (a beam's width, when given),
-    ``at`` (the Plaxis plate at mid-depth or at the top) and ``top`` (the top of concrete level set on the
-    element, else one given on the Clashes tab)."""
+    ``at`` (the Plaxis plate at mid-depth or at the top), ``top`` (the top of concrete level set on the
+    element, else one given on the Clashes tab) and ``own_top`` (only the one set on the element)."""
     top = section.clashes.plate_level
     out: dict[str, dict[str, Any]] = {}
     for g in geometry:
@@ -198,7 +198,7 @@ def sizes(section: Section, geometry: list[dict[str, Any]]) -> dict[str, dict[st
             if isinstance(el, BeamInput) and el.width:
                 item["w"] = el.width / 1000
             if el.top_level is not None:
-                item["top"] = float(el.top_level)
+                item["top"] = item["own_top"] = float(el.top_level)
             elif name in section.clashes.top_levels:
                 item["top"] = float(section.clashes.top_levels[name])
             out[name] = item

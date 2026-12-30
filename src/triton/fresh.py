@@ -85,11 +85,12 @@ def _rear_beam(section: Section) -> Any:
     return next((e for e in section.elements.values() if getattr(e, "kind", None) == "rear_beam"), None)
 
 
-def _plate_tops(section: Section) -> dict[str, float]:
-    """The decks and beams with their own top of concrete level: a pile with no top level of its own takes
-    its top level from the one over it (design/pile_heads.py)."""
+def _plate_tops(section: Section) -> dict[str, list[float]]:
+    """The decks and beams with their own top of concrete level, with their thickness or depth: a pile with
+    no top level of its own takes its top level from the one over it, that level less that thickness or
+    depth (design/pile_heads.py), so a change in either moves the pile head."""
     return {
-        n: e.top_level
+        n: [e.top_level, e.thickness if isinstance(e, SlabInput) else e.depth]
         for n, e in section.elements.items()
         if isinstance(e, BeamInput | SlabInput) and e.top_level is not None
     }

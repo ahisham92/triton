@@ -224,13 +224,14 @@ const slabArt = (e, h) => {
   const s = 0.12, H = t * s;
   const cs = e.column_strip_width || 2.2, fs = e.field_strip_width || 2;
   const strips = e.strips === "column_and_field";
-  return svg(620, 180, defs + `<rect x="20" y="20" width="260" height="${H}" fill="url(#pa-conc)" stroke="${C.concrete}"/>
+  const ty = Math.max(176, 86 + H); // the levels line under the pile blocks (down to 70 + H), however thick
+  return svg(620, Math.max(180, ty + 4), defs + `<rect x="20" y="20" width="260" height="${H}" fill="url(#pa-conc)" stroke="${C.concrete}"/>
     <line x1="20" x2="280" y1="${20 + ct * s + 3}" y2="${20 + ct * s + 3}" stroke="${C.bar}" stroke-width="3"/>
     <line x1="20" x2="280" y1="${20 + H - cb * s - 3}" y2="${20 + H - cb * s - 3}" stroke="${C.bar}" stroke-width="3"/>
     ${dim(292, 20, 292, 20 + H, `${n(t)} mm`, { side: 1 })}
     <rect x="80" y="${20 + H}" width="40" height="50" fill="url(#pa-conc)" stroke="${C.concrete}"/><rect x="200" y="${20 + H}" width="40" height="50" fill="url(#pa-conc)" stroke="${C.concrete}"/>
     <text x="20" y="14" class="pa-t">Slab: covers ${n(ct)} top / ${n(cb)} bottom mm</text>
-    <text x="20" y="176" class="pa-s">${topWords(e.top_level, t)}</text>
+    <text x="20" y="${ty}" class="pa-s">${topWords(e.top_level, t)}</text>
     <text x="360" y="14" class="pa-t">${strips ? "Column and field strips (plan)" : "One uniform slab (plan)"}</text>
     ${strips ? [0, 1, 2, 3, 4].map((i) => {
       const col = i % 2 === 0, w = (col ? cs : fs) * 22, x = 360 + [0, cs, cs + fs, 2 * cs + fs, 2 * cs + 2 * fs].map((v) => v * 22)[i];
