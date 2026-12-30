@@ -146,8 +146,10 @@ def verticals(v: dict, layer: str, x: float) -> list[dict]:
 def test_the_king_pile_elevation_of_a_designed_combi_wall():
     d = from_cages(cages(infill()), DrawingSettings())
     names = [v["name"] for v in d["views"]]
-    # On the piles sheets, right after the infill's own pile sheet.
-    assert names.index("Combi Wall - elevation") == names.index("Combi Wall infill - pile sheet") + 1
+    # On the piles sheets, right after the infill's own elevation and cage sections.
+    at = names.index("Combi Wall - elevation")
+    assert names.index("Combi Wall infill - elevation") < at
+    assert names[at - 1].startswith("Combi Wall infill - section")
     v = elevation(d)
     assert v["group"] == "piles" and v["scale"] == 50 and v["element"] == "Combi Wall"
     assert v["title"] == "Combi Wall - king pile elevation"
@@ -204,9 +206,17 @@ def test_a_long_steel_only_length_is_broken_with_its_true_length():
 
 def test_no_combi_wall_no_elevation():
     plain = {k: val for k, val in infill().items() if k != "tube"}
-    assert not [v for v in from_cages(cages(plain), DrawingSettings())["views"] if "elevation" in v["name"]]
+    assert not [
+        v
+        for v in from_cages(cages(plain), DrawingSettings())["views"]
+        if v["name"] == "Combi Wall - elevation"
+    ]
     pile = {**infill(), "part": "pile", "element": "Pile(1)"}
-    assert not [v for v in from_cages(cages(pile), DrawingSettings())["views"] if "elevation" in v["name"]]
+    assert not [
+        v
+        for v in from_cages(cages(pile), DrawingSettings())["views"]
+        if v["name"] == "Combi Wall - elevation"
+    ]
     assert drawings("P", {"piles": [], "beams": [], "slabs": []}, DrawingSettings())["views"] == []
 
 

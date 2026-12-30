@@ -327,9 +327,9 @@ def test_picked_elements_keep_the_section_around_them():
     assert "Pile layout plan" not in names and names[0] == "Front Beam - elevation part 1"
     marks = {t["text"] for v in d["views"] for t in texts(v) if MARK.match(t["text"])}
     assert marks == {f"KP-{i:02d}" for i in range(1, 10)}
-    assert [v["element"] for v in from_cages(section(), DrawingSettings(), ["Pile(2)"])["views"]] == [
+    assert {v["element"] for v in from_cages(section(), DrawingSettings(), ["Pile(2)"])["views"]} == {
         "Pile(2)"
-    ]
+    }
 
 
 def test_the_drawings_route_draws_a_pick_from_the_whole_section(tmp_path, monkeypatch):
@@ -357,8 +357,9 @@ def test_the_drawings_route_draws_a_pick_from_the_whole_section(tmp_path, monkey
 
     monkeypatch.setattr(drawings, "drawings", spy)
     views = client.get(f"{url}/design/drawings.json", params={"elements": "Pile(2)"}).json()["views"]
-    assert [v["element"] for v in views] == ["Pile(2)"]
-    assert seen[-1] == ({"Pile(1)", "Pile(2)"}, ["Pile(2)"])
+    assert {v["element"] for v in views} == {"Pile(2)"}
+    # (The sheets also build the whole set once, to number the picked sheets as the whole set has them.)
+    assert ({"Pile(1)", "Pile(2)"}, ["Pile(2)"]) in seen
     every = client.get(f"{url}/design/drawings.json").json()["views"]
     assert seen[-1][1] is None and every[0]["name"] == "Pile layout plan"
 
