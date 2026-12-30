@@ -2647,12 +2647,12 @@ def _view_parts(project: Project, section: Section, *, site: bool = False) -> li
     """What the kept tab data depends on (triton/views.py): this code, the project's settings, this
     section's inputs (its 3D switches only when ``site``) and the workbook."""
     summary = store().workbook_summary(project.id, section.id) or {}
+    # The drawings' raise ("Drawings raised by") changes none of the tabs' data (the drawings are not kept).
+    own = {"locked"} if site else {"locked", "site", "existing", "sequence", "drawings_raise"}
     return [
         _CODE,
         project.model_dump(mode="json", exclude={"updated_at", "created_at", "locked", "sections"}),
-        section.model_dump(
-            mode="json", exclude={"locked"} if site else {"locked", "site", "existing", "sequence"}
-        ),
+        section.model_dump(mode="json", exclude=own),
         summary.get("version"),
         summary.get("uploaded_at"),
     ]

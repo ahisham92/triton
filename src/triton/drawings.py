@@ -1293,14 +1293,23 @@ def _top_level_note(element: str, soffit_m: float, raised: float = 0.0) -> str:
     )
 
 
-def raised_note(by: float) -> str:
+def raised_note(by: float, walls: bool = False) -> str:
     """The sheets' note of a section whose structure was raised ``by`` (m) after the analysis (the bar file's
-    ``raised_m``, ``design.export.pile_cages``): what is drawn higher than the model, and what is not."""
-    return (
-        f"THE DECK, THE BEAMS AND THE TOPS OF THE PILES, KING PILES AND SHEET PILES ARE DRAWN {by:+.2f} ABOVE"
-        " THE LEVELS OF THE ANALYSIS MODEL (THE STRUCTURE WAS RAISED AFTER THE ANALYSIS). THE TOES, THE TIDE"
-        " LEVELS, THE SEABED AND THE CORROSION ZONES ARE NOT RAISED."
+    ``raised_m``, ``design.export.pile_cages``): what is drawn higher than the model, and what is not.
+    ``walls``: the section has diaphragm walls (their tops raised too)."""
+    tops = (
+        "PILES, KING PILES, SHEET PILES AND DIAPHRAGM WALLS" if walls else "PILES, KING PILES AND SHEET PILES"
     )
+    return (
+        f"THE DECK, THE BEAMS AND THE TOPS OF THE {tops} ARE DRAWN {by:+.2f} ABOVE THE LEVELS OF THE"
+        " ANALYSIS MODEL (THE STRUCTURE WAS RAISED AFTER THE ANALYSIS). THE TOES, THE TIDE LEVELS, THE"
+        " SEABED AND THE CORROSION ZONES ARE NOT RAISED."
+    )
+
+
+def _raised_check(by: float) -> str:
+    """The CHECK line over a pile, king pile or wall drawn ``by`` (m) longer at its top than analysed."""
+    return f"CHECK: DRAWN {_mm(by * 1000)} LONGER AT THE TOP THAN ANALYSED - SEE NOTE BELOW"
 
 
 def _over(v: View, lines: list[str]) -> None:
@@ -1325,7 +1334,8 @@ def _raised_lines(p: dict[str, Any]) -> tuple[list[str], list[str]]:
     what = (
         ["the tube", "the infill's top cage", "its spiral"]
         if king
-        else ["the top cage", "its links"] + (["the casing top"] if p.get("casing") else [])
+        else ["the top cage", "its links"]
+        + (["the casing top"] if (p.get("casing") or {}).get("raised") else [])
     )
     top = "head" if p.get("part") == "pile" and not king else "top"
     free = "king pile" if king else "pile"
@@ -1350,7 +1360,7 @@ def _raised_lines(p: dict[str, Any]) -> tuple[list[str], list[str]]:
             f"; its top bars, L= {_mm(max(long) * 1000)}, are then longer than the {STOCK_MM / 1000:g} m"
             " stock bar: to be lapped or coupled"
         )
-    return [f"CHECK: DRAWN {mm} LONGER AT THE TOP THAN ANALYSED - SEE NOTE BELOW"], [words]
+    return [_raised_check(by)], [words]
 
 
 def _legs_through(rows: list[dict[str, Any]]) -> list[tuple[int, int, float]]:
@@ -3705,26 +3715,26 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
     ]
     raised = data.get("raised_m") or 0.0  # the structure drawn this much higher than the model
     if data.get("plate_level") in ("top", "mid"):
-        # The tops set on the elements as entered (the model's levels).
+        # The tops set on the elements: as entered (the model's levels) and, raised, as drawn.
         own = list(
             dict.fromkeys(
-                (e["element"], round(float(e["top_level_m"]) - raised, 3))
+                (e["element"], float(e["top_level_m"]))
                 for e in beams + slabs
                 if e.get("top_level_m") is not None
             )
+        )
+        tops = (
+            "; ".join(
+                f"{name.upper()} {top - raised:+.2f} IN THE MODEL, DRAWN {top:+.2f}" for name, top in own
+            )
+            if raised
+            else ", ".join(f"{name.upper()} {top:+.2f}" for name, top in own)
         )
         notes.append(
             "DECK AND BEAM LEVELS WITH THE PLAXIS PLATES AT THEIR "
             + ("TOP OF CONCRETE" if data["plate_level"] == "top" else "MID-DEPTH")
             + " (CLASHES TAB SETTING, UNLESS A TOP LEVEL IS GIVEN THERE FOR THE ELEMENT)."
-            + (
-                " TOP OF CONCRETE SET ON THE ELEMENT: "
-                + ", ".join(f"{name.upper()} {top:+.2f}" for name, top in own)
-                + "."
-                if own
-                else ""
-            )
-            + (f" ALL DRAWN {raised:+.2f} HIGHER (SEE THE SHEET NOTES)." if raised else "")
+            + (f" TOP OF CONCRETE SET ON THE ELEMENT: {tops}." if own else "")
         )
     if grid_words:
         notes.append(
@@ -6606,6 +6616,15 @@ def _dwall_section_view(w: dict[str, Any], st: DrawingSettings) -> View:
             f"Line from ({line[0][0]:.2f}, {line[0][1]:.2f}) to "
             f"({line[1][0]:.2f}, {line[1][1]:.2f}) m (Plaxis)"
         )
+    by = w.get("raised_m") or 0.0  # its top drawn this much higher than the model (``raised_note``)
+    if by > 0:
+        _over(v, [_raised_check(by)])
+        bars = "the zone 1 bars and links run" if zones and zones[0].get("links") else "the zone 1 bars run"
+        v.caption.append(
+            f"CHECK: drawn {_mm(by * 1000)} longer at its top than analysed (the structure raised {_f(by)}"
+            f" after the analysis): {bars} up to the raised top; the extra length of wall above the seabed"
+            " is not covered by the design"
+        )
     return v
 
 
@@ -6746,7 +6765,7 @@ def from_cages(
     """The drawings of the bars in a Revit bar file (``design.export.pile_cages``); ``element``: only
     these elements (one name or several; empty: all). ``extra``: finished views to add (the bollards).
     A file raised above the model (``raised_m``) says so: its ``raised_m`` is kept for the sheets' note
-    (``raised_note``)."""
+    (``raised_note``), with ``raised_walls`` when the file has diaphragm walls (their tops raised too)."""
     data = with_marks(without_twins(data))
     views: list[View] = _layout_view(data, settings)
     # A corner part's beams stop at its corner's mitre (the piles on it under both parts' beams).
@@ -6806,6 +6825,8 @@ def from_cages(
     keys = set().union(*(_layers_of(v["items"]) for v in out)) if out else set()
     # Raised above the model: for the sheets' note (none: files as before).
     raised = {"raised_m": data["raised_m"]} if data.get("raised_m") else {}
+    if raised and data.get("diaphragm_walls"):
+        raised["raised_walls"] = True
     return {
         "format": FORMAT,
         "project": data.get("project"),

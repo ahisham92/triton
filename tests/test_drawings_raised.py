@@ -11,6 +11,7 @@ from test_beams import beam_rows, pile_line, uniform
 from test_drawings_combi import cages as combi_file
 from test_drawings_combi import infill
 from test_drawings_piledata import pile_result, run
+from test_dwall import _design as dwall_design
 
 from triton import api, fresh, sheets
 from triton import clashes as C
@@ -165,6 +166,7 @@ def test_a_raise_moves_the_tops_and_keeps_the_toes_and_what_the_design_set_lower
     # The casing's top goes up with the head, its bottom stays; the joint at the head moves, the pour
     # break lower down does not.
     assert b["casing"]["top_m"] == pytest.approx(1.5 + UP) and b["casing"]["bottom_m"] == -6.0
+    assert b["casing"]["raised"] and "raised" not in a["casing"]
     assert [j["level_m"] for j in b["construction_joints"]] == [pytest.approx(1.5 + UP), -9.0]
     # The combi wall: the infill's top and the sheet piles' top up; toes, infill bottom and corrosion
     # zones as designed.
@@ -175,6 +177,87 @@ def test_a_raise_moves_the_tops_and_keeps_the_toes_and_what_the_design_set_lower
     assert tb["sheet_piles"]["toe_m"] == ta["sheet_piles"]["toe_m"] == -14.0
     assert tb["zones"] == ta["zones"] and tb["toe_m"] == ta["toe_m"] == -30.0
     assert tb["infill_bottom_m"] == ta["infill_bottom_m"] == -12.0
+
+
+def _elevation(data: dict, name: str) -> tuple[list[str], str]:
+    """The words drawn on a pile's elevation and its caption (one string), from a bar file."""
+    v = next(v for v in from_cages(data, DrawingSettings())["views"] if v["name"] == f"{name} - elevation")
+    return _texts(v), " ".join(v["caption"])
+
+
+def test_a_casing_up_to_the_head_runs_on_up_with_it():
+    words, caption = _elevation(pile_cages("P", {"piles": [_pile()]}, raise_m=UP), "Pile(2)")
+    assert "Permanent steel casing from -6.00 to +1.85" in caption
+    assert "the top cage, its links and the casing top run up to the raised head" in caption
+    assert "+1.85 CD" in words
+
+
+def test_a_casing_that_stops_below_the_head_stays_where_the_design_set_it():
+    p = _pile()
+    p["section"]["casing_m"] = [-6.0, -0.5]  # Casing.top_level below the head: an absolute level
+    data = pile_cages("P", {"piles": [p]}, raise_m=UP)
+    (b,) = data["piles"]
+    assert b["head_level_m"] == pytest.approx(1.5 + UP)
+    assert b["casing"]["top_m"] == -0.5 and b["casing"]["bottom_m"] == -6.0 and "raised" not in b["casing"]
+    words, caption = _elevation(data, "Pile(2)")
+    assert "Permanent steel casing from -6.00 to -0.50" in caption
+    assert "CHECK: drawn 350 longer at its top than analysed" in caption
+    assert "the top cage and its links run up to the raised head" in caption
+    assert "casing top" not in caption
+    assert "-0.50 CD" in words and "-0.15 CD" not in words
+
+
+def test_a_diaphragm_wall_goes_up_at_its_top_and_keeps_its_toe_and_lower_zones():
+    res = {"diaphragm_walls": [{"element": "D-Wall", "design": dwall_design()}]}
+    flat, up = pile_cages("P", res, "S"), pile_cages("P", res, "S", raise_m=UP)
+    (wa,), (wb,) = flat["diaphragm_walls"], up["diaphragm_walls"]
+    assert len(wa["zones"]) > 1 and "raised_m" not in wa
+    assert wb["raised_m"] == UP and wb["top_level_m"] == pytest.approx(wa["top_level_m"] + UP)
+    assert wb["toe_level_m"] == wa["toe_level_m"]
+    (za, *lower_a), (zb, *lower_b) = wa["zones"], wb["zones"]
+    assert zb["top_m"] == pytest.approx(za["top_m"] + UP) and zb["bottom_m"] == za["bottom_m"]
+    assert lower_b == lower_a
+    st = DrawingSettings()
+    plain, data = from_cages(flat, st), from_cages(up, st)
+    assert "raised_walls" not in plain and data["raised_walls"]
+    views = {v["name"]: v for v in data["views"]}
+    sec = views["D-Wall - section"]
+    top = f"{wa['top_level_m'] + UP:+.2f}"
+    assert top in _texts(sec) and f"{wa['toe_level_m']:+.2f}" in _texts(sec)
+    assert "CHECK: DRAWN 350 LONGER AT THE TOP THAN ANALYSED - SEE NOTE BELOW" in _texts(sec)
+    caption = " ".join(sec["caption"])
+    assert f"top {top} m" in caption and "CHECK: drawn 350 longer at its top than analysed" in caption
+    assert "not covered by the design" in caption
+    assert " ".join(views["D-Wall - zone 1 plan"]["caption"]).startswith(f"Zone 1, {top} to ")
+    before = next(v for v in plain["views"] if v["name"] == "D-Wall - section")
+    assert not any("LONGER AT THE TOP" in t for t in _texts(before) + before["caption"])
+    for v in data["views"]:  # every word 2.5 mm on paper or more
+        hs = [it["h"] for it in v["items"] if it["type"] == "text"]
+        assert min(hs) >= 2.5 * v["scale"] - 1e-6, v["name"]
+    # The sheets' note names them.
+    (first, *_) = sheets.compose(data, None, st, "S")
+    assert first["block"]["notes"][-1] == raised_note(UP, walls=True)
+    assert "SHEET PILES AND DIAPHRAGM WALLS ARE DRAWN +0.35 ABOVE" in raised_note(UP, walls=True)
+    assert "DIAPHRAGM" not in raised_note(UP)
+
+
+def test_the_layout_plan_gives_a_top_set_on_an_element_in_the_model_and_as_drawn(designed):
+    section, results = designed
+    flat = pile_cages("P", results, "S", section.clashes)
+    flat["beams"][0]["top_level_m"] = 2.05  # as if set on the element (its top of concrete)
+    up = copy.deepcopy(flat)
+    export._raised(up, UP)
+
+    def notes(data: dict) -> str:
+        plan = next(
+            v for v in from_cages(data, DrawingSettings())["views"] if v["name"] == "Pile layout plan"
+        )
+        return " ".join(" ".join(_texts(plan)).split())
+
+    assert "TOP OF CONCRETE SET ON THE ELEMENT: FRONT BEAM +2.05." in notes(flat)
+    raised = notes(up)
+    assert "TOP OF CONCRETE SET ON THE ELEMENT: FRONT BEAM +2.05 IN THE MODEL, DRAWN +2.40." in raised
+    assert "HIGHER" not in raised
 
 
 def test_the_deck_and_the_beams_go_up_whole(designed):
@@ -301,13 +384,15 @@ def _project() -> Project:
 
 
 @pytest.mark.parametrize("value", [0.0, 0.3, 1.25, 5.0])
-def test_the_raise_never_puts_a_design_out_of_date(value):
+def test_the_raise_never_puts_a_design_out_of_date(value, tmp_path, monkeypatch):
+    monkeypatch.setenv("TRITON_DATA_DIR", str(tmp_path))
     p = _project()
     s = p.sections[0]
-    before, model = fresh.fingerprint(p, s, None), api._model(p)
+    before, model, kept = fresh.fingerprint(p, s, None), api._model(p), api._view_parts(p, s)
     s.drawings_raise = value
     assert fresh.fingerprint(p, s, None) == before
     assert api._model(p) == model  # open to edit while the section is locked
+    assert api._view_parts(p, s) == kept  # the tabs' kept data (Clashes, geometry...) still good
     assert Section.model_validate(s.model_dump()).drawings_raise == value
 
 
@@ -346,5 +431,11 @@ def test_the_api_draws_a_locked_section_raised(tmp_path, monkeypatch):
     crm = client.get(f"{url}/design/drawings.crm").json()
     assert crm["raised_m"] == UP
     assert all(raised_note(UP) in s["block"]["notes"] for s in crm["sheets"])
+    # Picked elements too (drawn from the whole section, and their sheets as the whole set has them).
+    picked = client.get(f"{url}/design/drawings.crm?elements=Pile(1)").json()
+    assert picked["raised_m"] == UP and picked["sheets"]
+    assert all(raised_note(UP) in s["block"]["notes"] for s in picked["sheets"])
+    one = client.get(f"{url}/design/cages.json?elements=Pile(1)").json()
+    assert one["raised_m"] == UP and one["piles"][0]["head_level_m"] == up["piles"][0]["head_level_m"]
     assert client.get(f"{url}/design/drawings.pdf").status_code == 200
     assert client.get(f"{url}/design/drawings.dxf").status_code == 200

@@ -60,10 +60,12 @@ A section whose structure was raised after the analysis (``raise_m``, the sectio
 has its file in the levels as issued (``raised_m``, on the file and on each pile): the deck's and the
 beams' levels, tops and soffits, their construction joints, each pile's head, its top run (the bars'
 tops and lengths, the cage running on up to the raised head), its top link zone's top, the joints in the
-element over it, its casing's top, its connections (the element's levels and where the bars end; the L
-legs, ``up_m`` and what a bar lacks stay), and the sheet piles' top, all that much higher. The toes, the
-lower runs and link zones, the casing's bottom, the infill bottom and the corrosion zones stay where the
-design put them: the pile is drawn longer at its top.
+element over it, the top of a casing that reaches the head (``raised`` on the casing), its connections
+(the element's levels and where the bars end; the L legs, ``up_m`` and what a bar lacks stay), the sheet
+piles' top and each diaphragm wall's top (``raised_m`` on it) with its top zone's, all that much higher.
+The toes, the lower runs and link zones, the casing's bottom (and the top of one that stops below the
+head), the infill bottom, the corrosion zones and a wall's lower zones stay where the design put them:
+the pile (the wall) is drawn longer at its top.
 """
 
 from __future__ import annotations
@@ -230,15 +232,22 @@ def _raised(out: dict[str, Any], by: float) -> None:
     """The bar file ``out`` (worked out in the model's levels, its connections too) in the levels as issued:
     the structure raised ``by`` (m) after the analysis. The deck and the beams go up whole; each pile's
     head, its top run (bar tops and lengths: the cage runs on up to the raised head), its top link zone's
-    top, the construction joints at its top (in the element over it), its casing's top and its connections
-    (they follow the element over the head); the sheet piles' top. What the design set at a level down the
-    pile stays: the toe, the lower runs and link zones, the casing's bottom, a joint lower down, the infill
-    bottom, the king pile's toe and corrosion zones, the sheet piles' toe. A zone the design counted from the
+    top, the construction joints at its top (in the element over it), the top of a casing that reaches the
+    head (``raised`` on it) and its connections (they follow the element over the head); the sheet piles'
+    top; each diaphragm wall's top and its top zone's top. What the design set at a level down the pile
+    stays: the toe, the lower runs and link zones, the casing's bottom (and the top of one that stops below
+    the head), a joint lower down, the infill bottom, the king pile's toe and corrosion zones, the sheet
+    piles' toe, a diaphragm wall's toe and its lower zones. A zone the design counted from the
     head (closer links for a length D under it, EN 1992-1-1 9.5.3) is the top zone: it runs on up with the
     head, its bottom kept, so it covers that length under the raised head too."""
     out["raised_m"] = by
     for p in out["piles"]:
         _raised_pile(p, by)
+    for w in out.get("diaphragm_walls") or []:  # the wall's top (under the beam) and its top zone's
+        w["raised_m"] = by
+        w["top_level_m"] = _up(w.get("top_level_m"), by)
+        if w.get("zones"):
+            w["zones"][0]["top_m"] = _up(w["zones"][0].get("top_m"), by)
     for e in out["beams"] + out["slabs"]:
         for key in ("level_m", "top_level_m", "top_m"):
             if e.get(key) is not None:
@@ -268,13 +277,18 @@ def _raised_pile(p: dict[str, Any], by: float) -> None:
     for z in p.get("link_zones") or []:
         if tops and z.get("top_m") is not None and z["top_m"] >= max(tops) - 1e-6:
             z["top_m"] = _up(z["top_m"], by)
-    if top is not None:  # a joint at the head or in the element over it goes up with them
-        floor = min([float(top)] + soffits) - 1e-3
+    # The head, or the soffit of the element over it where that is lower: what reaches it goes up.
+    floor = None if top is None else min([float(top)] + soffits) - 1e-3
+    if floor is not None:  # a joint at the head or in the element over it goes up with them
         for j in p.get("construction_joints") or []:
             if j.get("level_m") is not None and j["level_m"] >= floor:
                 j["level_m"] = _up(j["level_m"], by)
-    if p.get("casing"):
-        p["casing"]["top_m"] = _up(p["casing"].get("top_m"), by)
+    # A casing up to the head (or into the element over it) goes up with it; one that stops lower down
+    # (Casing.top_level below the head) stays at its level, as the design set it.
+    cas = p.get("casing")
+    if cas and floor is not None and cas.get("top_m") is not None and cas["top_m"] >= floor:
+        cas["top_m"] = _up(cas["top_m"], by)
+        cas["raised"] = True
     sp = (p.get("tube") or {}).get("sheet_piles")
     if sp:
         sp["top_m"] = _up(sp.get("top_m"), by)

@@ -645,7 +645,7 @@ def compose(
     settings = settings or DrawingSettings()
     section = (data.get("section") or "") if section is None else section
     views = data.get("views") or []
-    raised = [raised_note(data["raised_m"])] if data.get("raised_m") else []
+    raised = [raised_note(data["raised_m"], bool(data.get("raised_walls")))] if data.get("raised_m") else []
     block = {
         "notes": [n.strip() for n in settings.sheet_notes if n and n.strip()] + raised,
         "legend": [[str(n), float(lv)] for n, lv in (levels or [])] if settings.sheet_tides else [],
