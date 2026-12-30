@@ -2132,6 +2132,23 @@ def design_beam(
     if asl > 0:
         sh_t = torsion_shares(g, cage, asl)
         bending["torsion_steel"] = {"asl_mm2": round(asl), **{f"{k}_mm2": round(v) for k, v in sh_t.items()}}
+        if drawn is not None:
+            # How the same bars do with none of them given to torsion: which of the two fails them.
+            whole = section(cage)
+            u0 = whole.utilisation(n, mv, mh)
+            w = int(np.argmax(u0))
+            at0 = [whole.m_rd(a, np.array([1 if m_[w] >= 0 else -1]), n[w : w + 1])[0]
+                   for a, m_ in (("v", mv), ("h", mh))]  # fmt: skip
+            bending["without_torsion"] = {
+                "utilisation": round(float(u0[w]), 3) if math.isfinite(u0[w]) else None,
+                "s": round(float(mom["s"].iloc[w]), 2),
+                "combination": str(mom["combination"].iloc[w]),
+                "N_kN": round(float(n[w]), 1),
+                "Mv_kNm": round(float(mv[w]), 1),
+                "Mh_kNm": round(float(mh[w]), 1),
+                "MRd_v_kNm": round(float(at0[0]), 1),
+                "MRd_h_kNm": round(float(at0[1]), 1),
+            }
         notes.append(
             f"Torsion needs {asl:.0f} mm² of longitudinal steel (6.3.2(3)). It is taken out of the cage "
             f"by perimeter share before the bending check: {sh_t['top']:.0f} mm² from the top and from "

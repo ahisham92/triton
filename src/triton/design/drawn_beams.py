@@ -108,12 +108,27 @@ def judge(beam: BeamInput, settings: DesignSettings, q: DrawnBeamZone, r: dict, 
         return f"{where}, {text}" if where and text else where or text or "the whole beam"
 
     # Strength.
-    g = r["bending"]["governing"]
-    f = dr.capacity("Bending with axial force", at(f"at {g['s']:g} m"), r["bending"]["utilisation"], "5.8.9")
-    if f:
-        f["text"] += f": N {g['N_kN']:,.0f} kN, Mv {g['Mv_kNm']:,.0f} kNm, Mh {g['Mh_kNm']:,.0f} kNm"
-        f["text"] += f" against MRd {g['MRd_v_kNm']:,.0f} and {g['MRd_h_kNm']:,.0f} kNm ({g['combination']})"
-    out.append(f)
+    bend = r["bending"]
+    alone = bend.get("without_torsion")
+    out.append(
+        _bending(
+            "Bending with axial force", at, alone or {**bend["governing"], "utilisation": bend["utilisation"]}
+        )
+    )
+    if alone is not None:
+        t = bend["torsion_steel"]
+        f = _bending(
+            "Bending with the bars torsion leaves",
+            at,
+            {**bend["governing"], "utilisation": bend["utilisation"]},
+        )
+        if f:
+            f["ref"] = "6.3.2(3)"
+            f["text"] += (
+                f"; torsion needs {dr.number(t['asl_mm2'])} mm² of the bars along the beam, "
+                f"{dr.number(t['top_mm2'])} mm² of it from the top and as much from the bottom"
+            )
+        out.append(f)
     sh = r["shear"]
     g = sh.get("governing") or {}
     f = dr.capacity("Shear and torsion", at(f"at {g.get('s', 0):g} m"), sh["utilisation"], "6.2.3, 6.3.2")
@@ -211,6 +226,14 @@ def judge(beam: BeamInput, settings: DesignSettings, q: DrawnBeamZone, r: dict, 
             f = dr.capacity(rm["name"], f"{rm['start_m']:g} to {rm['end_m']:g} m", rm["utilisation"])
             out.append(f or dr.remark(rm["name"], f"{rm['start_m']:g} m", "fails its checks", fails=True))
     return [f for f in out if f]
+
+
+def _bending(check: str, at, g: dict) -> dict | None:
+    f = dr.capacity(check, at(f"at {g['s']:g} m"), g["utilisation"], "5.8.9")
+    if f:
+        f["text"] += f": N {g['N_kN']:,.0f} kN, Mv {g['Mv_kNm']:,.0f} kNm, Mh {g['Mh_kNm']:,.0f} kNm"
+        f["text"] += f" against MRd {g['MRd_v_kNm']:,.0f} and {g['MRd_h_kNm']:,.0f} kNm ({g['combination']})"
+    return f
 
 
 def _wide(place: str, pitch: float, settings: DesignSettings, torsion: bool) -> list[dict]:
