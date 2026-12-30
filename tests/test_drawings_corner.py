@@ -159,7 +159,7 @@ def test_corner_layout_plan_draws_each_part_where_it_stands():
     end = plan_pt(*(v * 1000 for v in turn(F1, 1.0, -20.0, back=True)))
     assert any(math.dist(i["a"], end) < 1.0 or math.dist(i["b"], end) < 1.0 for i in lines)
     # Each part's grid square to it, lettered and numbered on from one part to the next, and noted.
-    notes = " ".join(t["text"] for t in v["items"] if t["type"] == "text")
+    notes = " ".join(t["text"].strip() for t in v["items"] if t["type"] == "text")  # wrapped lines joined
     assert "THE GRID OF EACH PART OF THE CORNER IS SQUARE TO THAT PART" in notes
     assert "IN PART 1" in notes and "IN PART 2" in notes
     assert any("each part of the corner drawn where it stands" in c for c in v["caption"])

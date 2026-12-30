@@ -194,6 +194,29 @@ def test_the_king_pile_elevation_of_a_designed_combi_wall():
     assert "SECTION" in to_dxf(d)
 
 
+def test_the_king_pile_bar_marks_are_2_5_mm_with_their_columns_a_text_apart():
+    # Two bar sizes in one cage: their marks stand side by side right of the tube, each its count left of
+    # its line and its length right of it, the next a text height clear. All the words at 2.5 mm on paper.
+    p = infill(connected=False)
+    p["runs"][0]["rows"].append(row(25, 4.15, -11.45, 15.5, 650.0))
+    v = elevation(from_cages(cages(p), DrawingSettings()))
+    h = 2.5 * v["scale"]
+    assert all(t["h"] >= h - 1e-6 for t in flat(v["items"]) if t["type"] == "text")
+    turned = {t["text"]: t for t in v["items"] if t["type"] == "text" and t.get("rot") == 90}
+    count32, l32, l25 = turned["34ø32"], turned["L= 15600"], turned["L= 15500"]
+    count25 = max(
+        (t for t in v["items"] if t["type"] == "text" and t["text"] == "34ø25"), key=lambda t: t["at"][1]
+    )  # this cage's, not the lower one's
+
+    def across(t: dict) -> tuple[float, float]:  # turned a quarter: the letters left of the point
+        return t["at"][0] - t["h"], t["at"][0]
+
+    assert all(t["h"] == pytest.approx(h) for t in (count32, l32, count25, l25))
+    assert across(count32)[1] < across(l32)[0] and across(count25)[1] < across(l25)[0]
+    assert across(count25)[0] - across(l32)[1] >= h  # the next column a text height clear
+    assert count25["at"][1] < l32["at"][1] + 0.8 * h * len(l32["text"])  # and they are side by side
+
+
 def test_a_long_steel_only_length_is_broken_with_its_true_length():
     v = elevation(from_cages(cages(infill()), DrawingSettings()))
     # -25 to -39: 3 m drawn under the infill, 2 m over the toe, the 9 m between taken out for 1 m of break.

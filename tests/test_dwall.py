@@ -206,6 +206,11 @@ def test_drawings_and_revit_views():
         )
     assert "bar-16" in out["layers"]
     assert "D-WALL - WALL SECTION" in to_dxf(out)
+    # Every word 2.5 mm on paper or more (the levels, zones, faces and the scale line too).
+    for v in out["views"]:
+        hs = [it["h"] for it in v["items"] if it["type"] == "text"]
+        hs += [f["h"] for it in v["items"] for f in it.get("fallback", []) if f["type"] == "text"]
+        assert min(hs) >= 2.5 * v["scale"] - 1e-6, v["name"]
 
 
 def test_adsec_files_and_governing_sets_per_zone():
