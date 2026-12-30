@@ -681,7 +681,7 @@ def strips_with_other_face(
         if c is None or r["voided"] or q is None or "_calc" not in q:
             continue
         qc, hh = q["_calc"], c["h"]
-        other = [(a, hh - dd) for a, dd, _, _ in tension_layers(qc["o"], qc["d"], q["face"], hh)]
+        other = [(a, hh - dd) for a, dd, _, _ in tension_layers(qc["o"], qc["d"], q["face"], hh, direction)]
         mrd = mrd_of(c["o"], c["d"], c["n"], face, direction, False, other, hh=hh)
         r["MRd_kNm_per_m"] = round(mrd, 1)
         r["ratio"] = round(r["M_kNm_per_m"] / mrd, 3) if mrd > 0 else None
@@ -972,11 +972,21 @@ def layers_text(spec: list, mesh_layers: int = 1) -> str:
     return " + ".join(parts) if parts else "mesh only"
 
 
-def bar_layers(mesh: tuple, spec: list, cover: float, shift: float = 0.0) -> list[dict]:
+def mesh_thickness(mesh: tuple) -> float:
+    """How deep a mesh's bars of one direction reach from their outer side (mm): its layers and the clear
+    gaps between them."""
+    _, phi, _, layers = mesh[:4]
+    return layers * phi + (layers - 1) * max(25.0, phi)
+
+
+def bar_layers(mesh: tuple, spec: list, cover: float, shift: float = 0.0, between: float = 0.0) -> list[dict]:
     """Every layer of bars of one face and direction, outermost first: its bars, how far its centre is
     from the face (mm; the layers go inward, above the bottom mesh and below the top mesh), and its
     steel. The mesh is layer 1 (and 2 for a mesh in two layers); ``shift`` is how much deeper these bars
-    sit because the other direction's bars are outside them."""
+    sit because the other direction's bars are outside them. ``between`` is how deep the other
+    direction's bars between this mesh and its first added layer reach: the added bars sit on them (a
+    face is the X mesh, the Y mesh, the X added layers, then the Y added layers), so that no two layers
+    of bars at right angles share a depth."""
     _, phi_m, s_m, layers_m = mesh
     rows: list[dict] = []
     n = max(layers_m, len(spec))
@@ -987,14 +997,17 @@ def bar_layers(mesh: tuple, spec: list, cover: float, shift: float = 0.0) -> lis
         if k < len(spec) and spec[k] is not None:
             bars.append((spec[k][0], spec[k][1], "between the mesh bars" if k == 0 else "added"))
         if bars:
-            rows.append({"layer": k + 1, "bars": bars})
+            rows.append({"layer": k + 1, "bars": bars, "mesh": k < layers_m})
     at = cover + shift
     out = []
     for i, r in enumerate(rows):
         big = max(b[0] for b in r["bars"])
         if i:
             prev = max(b[0] for b in rows[i - 1]["bars"])
-            at += prev / 2 + max(25.0, prev, big) + big / 2
+            if between > 0 and rows[i - 1]["mesh"] and not r["mesh"]:
+                at += prev / 2 + between + big / 2  # on the other direction's bars, touching them
+            else:
+                at += prev / 2 + max(25.0, prev, big) + big / 2
         else:
             at += big / 2
         area = sum(1000 * math.pi * b[0] ** 2 / 4 / b[1] for b in r["bars"])
@@ -2437,19 +2450,32 @@ def design_slab(
     def depth(face: str, direction: str) -> float:
         return h - covers[face] - phi_est / 2 - (phi_est if direction == "y" else 0)
 
-    # The largest bar of each face's outer X layer, once that layer is designed: the Y bars sit inside it.
-    outer_x: dict[str, float] = {}
+    # Each face's stack: the X mesh, the Y mesh, the X added layers, then the Y added layers. Once the X
+    # bars of a face are designed: how deep their mesh reaches, and their added layers anywhere.
+    x_mesh_t: dict[str, float] = {}
+    x_top: dict[str, float] = {}  # how far in from the cover the X bars reach anywhere
 
-    def y_under(face: str, f: float) -> float:
-        """How much deeper the Y bars of ``face`` sit than its X bars: the X layer's largest bar (``f``, the Y
-        option's own, until the X layer is designed)."""
-        return outer_x.get(face, f)
+    def placing(face: str, direction: str, mesh: tuple) -> tuple[float, float]:
+        """(``shift``, ``between``) for ``bar_layers``: the X bars sit at the face with the Y mesh under
+        their added layers (the Y mesh as set, else as this mesh); the Y bars sit on the X mesh (this mesh,
+        until the X bars are designed) and their added layers on the X added layers where they reach."""
+        if direction == "x":
+            y_mesh = meshes.get(f"{face}_y")
+            return 0.0, mesh_thickness(y_mesh if y_mesh is not None else mesh)
+        shift = x_mesh_t.get(face, mesh_thickness(mesh))
+        return shift, max(x_top.get(face, 0.0) - shift - mesh_thickness(mesh), 0.0)
+
+    def parts_of(o: tuple) -> tuple[tuple, list]:
+        mesh, spec = opt_parts.get(o, (o, []))
+        return tuple(mesh[:4]), list(spec)
 
     def opt_depth(o: tuple, f: float, face: str, direction: str) -> float:
         """Effective depth of an option: bigger bars and more layers sit deeper in."""
-        under = y_under(face, f) if direction == "y" else 0
-        if len(o) > 4:  # the user's layers: their centroid
-            return h - o[4] - under
+        if len(o) > 4 or o in opt_parts:  # layers of bars: their centroid where they lie
+            mesh, spec = parts_of(o)
+            lay = bar_layers(mesh, spec, covers[face], *placing(face, direction, mesh))
+            return h - sum(r["_area"] * r["from_face_mm"] for r in lay) / sum(r["_area"] for r in lay)
+        under = placing(face, direction, o)[0]
         return h - covers[face] - f / 2 - under - (o[3] - 1) * (f + max(25.0, f)) / 2
 
     opt_parts: dict[tuple, tuple] = {}  # option -> (mesh, bar layers), for its layers of bars
@@ -2459,12 +2485,12 @@ def design_slab(
         return h_st.get(int(st), h)
 
     def tension_layers(
-        o: tuple, d_o: float, face: str, hh: float = h
+        o: tuple, d_o: float, face: str, hh: float = h, direction: str = "x"
     ) -> list[tuple[float, float, float, float]]:
         """The option's layers (mm²/m, depth from the other face, Ø, spacing), outermost first, with
         their centroid at d_o, in a slab ``hh`` thick."""
-        mesh, spec = opt_parts.get(o, (o, []))
-        lay = bar_layers(tuple(mesh[:4]), spec, covers[face], 0.0)
+        mesh, spec = parts_of(o)
+        lay = bar_layers(mesh, spec, covers[face], 0.0, placing(face, direction, mesh)[1])
         total = sum(r["_area"] for r in lay)
         cen = sum(r["_area"] * r["from_face_mm"] for r in lay) / total
         off = (hh - d_o) - cen
@@ -2472,9 +2498,9 @@ def design_slab(
 
     def rest_crack(o: tuple, face: str, direction: str) -> dict:
         """``slab_restraint`` of an option, with its layers of bars where they lie."""
-        mesh, spec = opt_parts.get(o, (o, []))
-        under = y_under(face, o[1]) if direction == "y" else 0.0
-        lay = bar_layers(tuple(mesh[:4]), spec, covers[face], under)
+        mesh, spec = parts_of(o)
+        under, between = placing(face, direction, mesh)
+        lay = bar_layers(mesh, spec, covers[face], under, between)
         rows = [(r["from_face_mm"], r["_area"]) for r in lay]
         return slab_restraint(o, face, direction, covers, h, settings, conc, R, under, rows)
 
@@ -2503,7 +2529,7 @@ def design_slab(
         return ss.crack_widths(
             np.abs(np.asarray(m, float)),
             np.asarray(n, float),
-            tension_layers(o, d_o, face, hh),
+            tension_layers(o, d_o, face, hh, direction),
             hh,
             other if other is not None else other_min(face, direction, hh),
             conc,
@@ -2559,7 +2585,7 @@ def design_slab(
         other face's ``other`` bars or else its minimum steel."""
         if voided and direction in vsec:
             return vd.mrd(o[0], d_o, hh, n_, fcd_s, fyd, vsec[direction], face)
-        lay = [(a, dd) for a, dd, _, _ in tension_layers(o, d_o, face, hh)]
+        lay = [(a, dd) for a, dd, _, _ in tension_layers(o, d_o, face, hh, direction)]
         m = ss.mrd(lay, hh, n_, fcd_s, steel, other if other is not None else other_min(face, direction, hh))
         return m if np.isfinite(m) else strip_mrd(o[0], d_o, hh, n_, fcd_s, fyd, steel)
 
@@ -2995,10 +3021,9 @@ def design_slab(
             """The layers of bars of an option, outermost first, with their distance from the face."""
             mesh_o = opts[oi] if mode == "mesh_only" else options[b]
             spec = [] if mode == "mesh_only" else specs[oi]
-            shift = y_under(face, dphis[oi]) if direction == "y" else 0
             return [
                 {k: v for k, v in r.items() if k != "_area"}
-                for r in bar_layers(mesh_o, spec, covers[face], shift)
+                for r in bar_layers(mesh_o, spec, covers[face], *placing(face, direction, mesh_o))
             ]
 
         if lstrips:
@@ -3239,12 +3264,12 @@ def design_slab(
         mesh_o = options[b] if mode != "mesh_only" else opts[int(chosen[0])]
         if mode != "mesh_only":
             # Each zone's bars layer by layer (for drawing tools): the mesh and the added bars.
-            shift = y_under(face, mesh_o[1]) if direction == "y" else 0
+            place = placing(face, direction, mesh_o)
             for zz in z["zones"]:
                 if zz.get("label") in labels:
                     zz["bar_layers"] = [
                         {k: v for k, v in r.items() if k != "_area"}
-                        for r in bar_layers(mesh_o, specs[labels.index(zz["label"])], covers[face], shift)
+                        for r in bar_layers(mesh_o, specs[labels.index(zz["label"])], covers[face], *place)
                     ]
         # The square where these bars are most used, for the 3D view's governing points.
         gw = int(np.argmax(ratio)) if len(ratio) else None
@@ -3267,19 +3292,19 @@ def design_slab(
             "cover_mm": covers[face],
             "mesh_bar_layers": [
                 {k: v for k, v in r.items() if k != "_area"}
-                for r in bar_layers(
-                    mesh_o, [], covers[face], y_under(face, mesh_o[1]) if direction == "y" else 0
-                )
+                for r in bar_layers(mesh_o, [], covers[face], *placing(face, direction, mesh_o))
             ],
         }
         if direction == "x":
-            # The largest bar in the outer layer anywhere: the Y mesh sits on it.
-            def first_layer(oi: int) -> float:
+            # How deep the X mesh and the X added layers reach anywhere: the Y bars sit on them.
+            def reach(oi: int) -> float:
                 m = opts[oi] if mode == "mesh_only" else options[b]
                 sp = [] if mode == "mesh_only" else specs[oi]
-                return max([m[1]] + ([sp[0][0]] if sp and sp[0] is not None else []))
+                last = bar_layers(tuple(m[:4]), sp, 0.0, *placing(face, "x", tuple(m[:4])))[-1]
+                return last["from_face_mm"] + max(bb["diameter_mm"] for bb in last["bars"]) / 2
 
-            outer_x[face] = max(first_layer(int(oi)) for oi in np.unique(chosen))
+            x_mesh_t[face] = mesh_thickness(opts[int(chosen[0])] if mode == "mesh_only" else options[b])
+            x_top[face] = max(reach(int(oi)) for oi in np.unique(chosen))
         per_cell[layer] = pd.DataFrame(
             {
                 "i": cell["i"],

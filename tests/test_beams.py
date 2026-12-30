@@ -591,8 +591,14 @@ def test_the_beam_bar_rule_puts_only_beams_out_of_date():
     assert now["Deck"] == fresh._hash(
         [
             [
-                [[[own["Deck"], fresh.SLAB_BARS_RULE], fresh.SLAB_ADSEC_RULE], fresh.SLAB_SECOND_PASS_RULE],
-                fresh.SLAB_Y_DEPTH_RULE,
+                [
+                    [
+                        [[own["Deck"], fresh.SLAB_BARS_RULE], fresh.SLAB_ADSEC_RULE],
+                        fresh.SLAB_SECOND_PASS_RULE,
+                    ],
+                    fresh.SLAB_Y_DEPTH_RULE,
+                ],
+                fresh.SLAB_STACK_RULE,
             ],
             fresh.PLATE_CHECK_RULE,
         ]

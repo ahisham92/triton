@@ -361,10 +361,12 @@ def test_bar_layers_set_by_the_user_and_the_mesh_across():
     )
     assert got["user_set"] and got["additional"]["top"] == spec and got["set_by"]["top"] == "your bars"
     lay = got["bar_layers"]["top"]
-    # The mesh alone at the cover (nothing between its bars); L1 and L2 inside it, deeper in.
+    # The mesh alone at the cover (nothing between its bars); L1 and L2 inside it, deeper in: L1 on the
+    # Ø20 mesh in Y direction, never at its depth.
     assert [x["layer"] for x in lay] == [1, 2, 3] and [b["kind"] for b in lay[0]["bars"]] == ["mesh"]
     m = lay[0]["bars"][0]["diameter_mm"]
-    assert lay[0]["from_face_mm"] == round(50 + m / 2) and lay[1]["from_face_mm"] == round(50 + m + 32 + 16)
+    assert lay[0]["from_face_mm"] == round(50 + m / 2) and lay[1]["from_face_mm"] == round(50 + m + 20 + 16)
+    assert lay[2]["from_face_mm"] == round(50 + m + 20 + 32 + 32 + 12.5)
     assert got["bars"]["top"].endswith("Ø32 @ 150 in L1 + Ø25 @ 150 in L2")
     assert got["ratio"] < row["ratio"]
     assert mine["layers"]["top_y"]["basic"]["label"] == "Ø20 @ 150"
@@ -770,3 +772,29 @@ def test_y_bars_sit_inside_the_x_bars():
     x = d["layers"]["bottom_x"]["mesh_bar_layers"][0]["from_face_mm"]
     y = d["layers"]["bottom_y"]["mesh_bar_layers"][0]["from_face_mm"]
     assert x == d["cover_bottom_mm"] + 16 and y == d["cover_bottom_mm"] + 32 + 8
+
+
+def test_added_layers_in_x_and_y_never_share_a_depth():
+    from triton.design.slabs import bar_layers
+
+    mesh = (1340.0, 16.0, 150.0, 1)
+    # X: the mesh at the cover, its added layers on the Ø16 mesh in Y direction.
+    x = bar_layers(mesh, [None, (32, 150), (25, 150)], 50, 0.0, 16.0)
+    assert [r["from_face_mm"] for r in x] == [58, 98, round(98 + 16 + 32 + 12.5)]
+    top_x = x[-1]["from_face_mm"] + 12.5
+    # Y: its mesh on the X mesh, its added layers on the X added layers.
+    y = bar_layers(mesh, [None, (20, 150)], 50, 16.0, top_x - 50 - 32)
+    assert y[0]["from_face_mm"] == 74 and y[1]["from_face_mm"] == round(top_x + 10)
+
+    def spans(rows):
+        return [
+            (
+                r["from_face_mm"] - r["bars"][0]["diameter_mm"] / 2,
+                r["from_face_mm"] + r["bars"][0]["diameter_mm"] / 2,
+            )
+            for r in rows
+        ]
+
+    for a in spans(x):
+        for b in spans(y):
+            assert min(a[1], b[1]) - max(a[0], b[0]) <= 0.5
