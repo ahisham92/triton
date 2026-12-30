@@ -16,6 +16,7 @@ DASHED (R12 has no line weights: thin and thick read by colour).
 
 from __future__ import annotations
 
+import unicodedata
 from typing import Any
 
 GAP_MM = 3000.0
@@ -58,18 +59,46 @@ def _pairs(out: list[str], *codes: tuple[int, Any]) -> None:
         out.append(str(value))
 
 
+# Characters R12's txt font has no glyph for: its codes (%%c the diameter sign, %%d degrees, %%p plus or
+# minus), the rest spelled out as the PDF spells them (sheets.pdf_text), superscripts as plain digits.
+_CAD_SWAP = {
+    "Ø": "%%c",
+    "ø": "%%c",
+    "φ": "%%c",
+    "Φ": "%%c",
+    "°": "%%d",
+    "±": "%%p",
+    "×": "x",
+    "·": "-",
+    "–": "-",
+    "—": "-",
+    "−": "-",
+    "²": "2",
+    "³": "3",
+    "≥": ">=",
+    "≤": "<=",
+    "≈": "~",
+    "Δ": "D",
+    "√": "sqrt",
+    "→": "->",
+    "‘": "'",
+    "’": "'",
+    "“": '"',
+    "”": '"',
+    "…": "...",
+    "µ": "u",
+    "μ": "u",
+}
+
+
 def _cad_text(text: str) -> str:
-    """Text as AutoCAD R12 reads it: Ø as %%c, other non-ASCII spelled out."""
-    t = (
-        text[:250]
-        .replace("Ø", "%%c")
-        .replace("ø", "%%c")
-        .replace("×", "x")
-        .replace("·", "-")
-        .replace("–", "-")
-        .replace("°", "%%d")
+    """Text as AutoCAD R12 reads it: Ø as %%c, ° as %%d, ± as %%p, other non-ASCII spelled out (accents
+    dropped: é as e); a character with no such form as "?"."""
+    t = "".join(_CAD_SWAP.get(c, c) for c in text[:250])
+    return "".join(
+        c if c.isascii() else "" if unicodedata.combining(c) else "?"
+        for c in unicodedata.normalize("NFKD", t)
     )
-    return t.encode("ascii", "replace").decode("ascii")
 
 
 def _cad_name(name: str) -> str:
