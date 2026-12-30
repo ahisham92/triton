@@ -148,7 +148,7 @@ def curtail(
         worst = np.maximum(strength, crack)
         band_util[c] = (strength, crack)
         ok[c] = np.concatenate([[0], np.cumsum(worst > aim + 1e-9)])  # failing bands before each index
-    cages = _prune(cages, ok)
+    cages = _prune(cages, ok, top_cage)
     if max_cages is not None and len(cages) > max_cages:
         cages = _spread(cages, top_cage, max_cages)
 
@@ -170,6 +170,7 @@ def curtail(
         coupled=coupled,
         into_slab=into_slab,
         length_step=length_step,
+        head_cage=top_cage,
     )
     unified = _search(
         pr, settings, [top_cage], fits, n_bands, head, ac, least=True, coupled=coupled, into_slab=into_slab
@@ -220,8 +221,9 @@ def _spread(cages: list[Arrangement], top_cage: Arrangement, n: int) -> list[Arr
     return rest + ([top_cage] if top_cage in cages else [])
 
 
-def _prune(cages: list[Arrangement], ok: dict) -> list[Arrangement]:
-    """Drop cages that are heavier than another cage that works everywhere they do."""
+def _prune(cages: list[Arrangement], ok: dict, top_cage: Arrangement) -> list[Arrangement]:
+    """Drop cages that are heavier than another cage that works everywhere they do. The head cage stays: one
+    set by the user can be heavier than the loads need."""
     keep = []
     for c in cages:
         works = ok[c][1:] == ok[c][:-1]
@@ -234,7 +236,7 @@ def _prune(cages: list[Arrangement], ok: dict) -> list[Arrangement]:
             and np.all((ok[d][1:] == ok[d][:-1]) | ~works)
             for d in cages
         )
-        if not dominated:
+        if not dominated or c == top_cage:
             keep.append(c)
     return keep
 
@@ -251,6 +253,7 @@ def _search(
     coupled=frozenset(),
     into_slab=0.0,
     length_step=LENGTH_STEP,
+    head_cage: Arrangement | None = None,
 ) -> list[Run] | None:
     """Best sequence of runs from the head (index 0) to the toe (index n_bands).
 
@@ -290,6 +293,8 @@ def _search(
                 if prev is not None and not below[prev][ci]:
                     continue
                 c = cages[ci]
+                if prev is None and head_cage is not None and c != head_cage:
+                    continue
                 lap = laps[ci]
                 above = head_above[ci] if p == 0 else ()
                 ext = max(lap) + max(above, default=0.0)
