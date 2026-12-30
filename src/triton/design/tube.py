@@ -46,6 +46,7 @@ import numpy as np
 import pandas as pd
 
 from ..elements import CombinationType, combination_type
+from ..forces import up_to_top_level
 from ..importer import SheetData
 from ..materials import structural_steel_fy
 from .sheet_piles import UF_CAP
@@ -277,8 +278,7 @@ def tube_loads(
         f = sheet.frame
         cols = [c for c in ("Node", "X", "Y", "Z", "N", "Q_12", "Q_13", "M_2", "M_3") if c in f.columns]
         f = f[cols].copy()
-        if top is not None:
-            f = f[f["Z"] <= top + above + 1e-9]
+        f = up_to_top_level(f, top, above)
         filled = f["Z"] >= filled_from - 1e-9
         own = steel_share(f["Z"].to_numpy()) if callable(steel_share) else steel_share
         share = np.where(filled, own, 1.0)
