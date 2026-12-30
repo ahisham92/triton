@@ -62,6 +62,7 @@ import pandas as pd
 from ..axes import sag_factor, sign_setting
 from ..drawn_inputs import DrawnSlab
 from ..elements import CombinationType, combination_type
+from ..forces import up_to_top_level
 from ..importer import SheetData
 from ..materials import REINFORCEMENT_GRADES, STEEL_DENSITY, concrete
 from ..project import DesignSettings, PartialFactors, PileInput, SlabInput, SlabStrips, with_project_grades
@@ -1386,8 +1387,7 @@ def pile_heads(
             f = sheet.frame
             if not {"N", "M_2", "M_3"} <= set(f.columns):
                 continue
-            if el.head_level is not None:
-                f = f[f["Z"] <= el.head_level + above + 1e-9]
+            f = up_to_top_level(f, el.head_level, above)
             f = f.assign(px=f["X"].round(2), py=f["Y"].round(2))
             # At the slab soffit, as in the pile design: the points from the pile's top level to
             # ``above`` inside the slab, or the topmost point when there are none.

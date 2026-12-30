@@ -770,7 +770,7 @@ def _strip_zones(d: dict[str, Any]) -> dict[str, list[dict]]:
     along, sign, origin = sd["along"], sd["sign"], sd["origin"]
     across = "Y" if along == "X" else "X"
     lines = sorted(sd.get("lines") or [])
-    cw, fw = sd.get("column_width_m") or 0.0, sd.get("field_width_m") or 0.0
+    cw = sd.get("column_width_m") or 0.0
     lo, hi = (box.get(across) or [min(lines, default=0.0), max(lines, default=0.0)])[:2]
     if len(lines) > 1:
         # The field strips fill the gaps between the column strips (their design width is per metre),
@@ -779,10 +779,18 @@ def _strip_zones(d: dict[str, Any]) -> dict[str, list[dict]]:
         column = [(c - cw / 2, c + cw / 2) for c in lines]
         column[0] = (min(lo, column[0][0]), column[0][1])
         column[-1] = (column[-1][0], max(hi, column[-1][1]))
-        field = [
-            (a[1], b[0]) if b[0] > a[1] else ((a[1] + b[0]) / 2 - fw / 2, (a[1] + b[0]) / 2 + fw / 2)
-            for a, b in zip(column, column[1:], strict=False)
-        ]
+        # Lines of piles closer than a column strip's width: their column strips overlap, and as the design
+        # takes them (slabs.locate: a point within half a column strip of any line is column strip) they
+        # are one column strip, with no field strip between (else each overlapping strip's bars would be
+        # issued on top of the others').
+        merged: list[tuple[float, float]] = []
+        for a, b in column:
+            if merged and a < merged[-1][1] + 0.1:  # (a gap under 100 mm holds no bar)
+                merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+            else:
+                merged.append((a, b))
+        column = merged
+        field = [(a[1], b[0]) for a, b in zip(column, column[1:], strict=False)]
     else:  # one line of piles: a field strip each side of it
         column = [(c - cw / 2, c + cw / 2) for c in lines]
         field = [(lo, lines[0] - cw / 2), (lines[0] + cw / 2, hi)] if lines else []

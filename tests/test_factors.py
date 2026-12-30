@@ -70,7 +70,9 @@ def test_results_10_cm_into_the_slab_are_used():
     assert any("Designed up to 1.78 m, 8 cm into the slab" in n for n in pile["notes"])
     settings = DesignSettings(results_into_connection=0)
     (pile,) = run_section(settings, section, sheets)["piles"]
-    assert pile["governing"]["M_kNm"] == pytest.approx(500.0)
+    # No point at 1.7 m itself: it is read there, between 1.0 m (500) and 1.78 m (2000).
+    assert pile["governing"]["M_kNm"] == pytest.approx(500 + 1500 * 0.7 / 0.78, abs=0.1)
+    assert pile["governing"]["z"] == 1.7
 
 
 def test_sheet_pile_wall_results_above_its_top_level_are_ignored():

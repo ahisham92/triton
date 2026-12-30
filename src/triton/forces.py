@@ -55,6 +55,41 @@ def design_forces(frame: pd.DataFrame, spec: ElementSpec, actions: list[str]) ->
     return to_concrete_sign(out) if spec.concrete else out
 
 
+_NOT_ACTIONS = {"Node", "X", "Y", "Z", "excel_row", "local_number"}
+
+
+def up_to_top_level(frame: pd.DataFrame, level: float | None, above: float = 0.0) -> pd.DataFrame:
+    """The results of piles or king piles up to ``above`` (m) over their top level.
+
+    Plaxis gives results only at its own points, which can be more than a metre apart at the head. A pile
+    with no point between the top level and ``above`` over it gets one at the top level, on the straight
+    line between its nearest points below and above. Nothing is extended past the results.
+    """
+    if level is None or frame.empty:
+        return frame
+    kept = frame[frame["Z"] <= level + above + 1e-9]
+    if "X" not in frame.columns or "Y" not in frame.columns:
+        return kept
+    actions = [c for c in frame.select_dtypes("number").columns if c not in _NOT_ACTIONS]
+    added = []
+    for _, pile in frame.groupby([frame["X"].round(2), frame["Y"].round(2)], sort=False):
+        z = pile["Z"]
+        under, over = pile[z < level - 1e-6], pile[z > level + above + 1e-9]
+        if len(under) + len(over) < len(pile) or under.empty or over.empty:
+            continue  # a point at the top level already, or none to one side
+        low = under[under["Z"] >= under["Z"].max() - 1e-6]
+        high = over[over["Z"] <= over["Z"].min() + 1e-6]
+        z0, z1 = float(low["Z"].iloc[0]), float(high["Z"].iloc[0])
+        t = (level - z0) / (z1 - z0)
+        row = low.iloc[0].to_dict() | {"Z": level}
+        a, b = low[actions].mean(), high[actions].mean()
+        row |= {c: float(a[c] + t * (b[c] - a[c])) for c in actions}
+        added.append(row)
+    if not added:
+        return kept
+    return pd.concat([kept, pd.DataFrame(added, columns=frame.columns)], ignore_index=True)
+
+
 @dataclass(frozen=True)
 class CombiSection:
     """Concrete-filled steel tube of the combi wall. Lengths in m, moduli in kPa."""

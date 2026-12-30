@@ -620,3 +620,155 @@ def test_each_set_of_additional_bars_has_its_mark_on_the_plan_the_long_section_a
     in_cut = {t["text"][:4] for t in texts(cut) if MARK.match(t["text"])}
     assert in_cut and in_cut <= set(cells)
     assert {m for m in in_cut if m.startswith("TX")} <= marks
+
+
+def test_a_wide_edge_beam_is_drawn_on_the_slab_plans():
+    data = deck()
+    data["beams"][0].update(width_mm=4500.0, centre_m=2.25)  # the front beam X 0 to 4.5, wider than 3 m
+    out = draw(data)
+    for name in ("bottom plan M11", "top plan M11", "bottom plan M22", "top plan M22"):
+        v = view(out, f"Deck - {name}")
+        rects = [i for i in v["items"] if i["type"] == "rect" and i["layer"] == "concrete"]
+        corners = {tuple(plan_pt(0, -8400)), tuple(plan_pt(4500, 8400))}
+        assert any({tuple(i["a"]), tuple(i["b"])} == corners for i in rects), name
+        assert {"FRONT BEAM", "REAR BEAM"} <= set(words(v)), name
+
+
+def test_no_words_on_a_plan_are_written_over_a_pile_head():
+    out = draw()
+    for name in ("bottom plan M11", "top plan M11", "bottom plan M22", "top plan M22"):
+        v = view(out, f"Deck - {name}")
+        piles = [i for i in v["items"] if i["type"] == "circle" and i["layer"] == "concrete"]
+        assert len(piles) == 9
+        for (x0, y0, x1, y1), t in text_boxes(v["items"], char=0.9):
+            for p in piles:
+                (cx, cy), r = p["c"], p["r"]
+                nx, ny = min(max(cx, x0), x1), min(max(cy, y0), y1)  # the box's point nearest the centre
+                assert math.hypot(nx - cx, ny - cy) >= r, (name, t, p["c"])
+
+
+def test_a_leaders_words_stay_in_their_own_strip():
+    # Three strips of 1.2 m side by side, each with three further layers that find no room by their bar.
+    data = deck()
+    face = data["slabs"][0]["faces"][2]
+    ys = (-1.2, 0.0, 1.2)
+    face["zones"] = [
+        zone(
+            (-4, 0),
+            (y, y + 1.2),
+            [face["mesh"]["layers"][0], *(layer(n, 25, 150, 495 - 50 * (n - 2)) for n in (2, 3, 4))],
+            "column",
+        )
+        for y in ys
+    ]
+    v = view(draw(data), "Deck - top plan M11")
+    assert text_overlaps(v["items"]) == []
+    # Each strip's sets numbered on from its family's (the strip's first layer), the strip at its middle.
+    strips = sorted((int(params(f)["Comments"]["text"][2:4]), f["at"][0]) for f in families(v))
+    assert [c for _, c in strips] == pytest.approx([(y + 0.6) * 1000 for y in ys])
+    labelled = 0
+    for (x0, _, x1, _), t in text_boxes(v["items"], char=0.9):
+        if MARK.match(t):
+            n = int(t[2:4])
+            c = max((m, c) for m, c in strips if m <= n)[1]
+            assert c - 600 - 1 <= x0 and x1 <= c + 600 + 1, t  # in the strip across the bars
+            labelled += 1
+    assert labelled == 9
+
+
+def test_the_cuts_and_the_typical_connection_are_at_the_slabs_own_piles():
+    data = deck()
+    rows = [{**r, "bar_top_m": 3.0, "leg_m": 0.5} for r in data["piles"][0]["runs"][0]["rows"]]
+    conn = {"host": "Deck", "host_kind": "slab", "host_top_m": 3.1, "host_soffit_m": 2.5, "shape": "L"}
+    for q in data["piles"][0]["positions"]:
+        q["connection"] = {**conn, "rows": rows}
+    # A larger pile under the rear beam, off the slab's pile lines (a beam's, not the slab's), and one under
+    # the slab with no connection to it in the results.
+    beam_piles = copy.deepcopy(data["piles"][0])
+    beam_piles.update(element="Pile(2)", diameter_mm=1500.0, positions=[{"x": -21.0, "y": 2.1}])
+    beam_piles["positions"][0]["connection"] = {**conn, "host": "Rear Beam", "rows": rows}
+    loose = copy.deepcopy(data["piles"][0])
+    loose.update(element="Pile(3)", diameter_mm=1200.0, positions=[{"x": -12.5, "y": 6.3}])
+    data["piles"] += [beam_piles, loose]
+    out = draw(data)
+    at = view(out, "Deck - slab reinforcement at piles strip")
+    between = view(out, "Deck - slab reinforcement between piles strips")
+    assert at["caption"][0].startswith(
+        "Cut in X direction through the column strip on the pile line Y +0.00 m"
+    )
+    assert between["caption"][0].startswith(
+        "Cut in X direction through the field strip at Y -2.10 m, between the pile lines Y -4.20 and +0.00 m"
+    )
+    # The typical connection at the pile joined to the slab: its bars up into it, to their top.
+    names = [v["name"] for v in out["views"] if " - section at " in v["name"]]
+    assert names == ["Deck - section at Pile(1)"]
+    v = view(out, "Deck - section at Pile(1)")
+    ups = [i for i in v["items"] if i["type"] == "line" and i["layer"] == "bar-32" and i["a"][0] == i["b"][0]]
+    assert ups and max(i["b"][1] for i in ups) == pytest.approx(500.0)
+    assert not any("CHECK" in w for w in words(v) + v["caption"])
+    # No pile of the slab joined to it: the largest of its own drawn, its bars not, and said so.
+    for p in data["piles"]:
+        for q in p["positions"]:
+            q.pop("connection", None)
+    v = view(draw(data), "Deck - section at Pile(3)")
+    assert not any(i["type"] == "line" and i["layer"] == "bar-32" for i in v["items"])
+    note = [t for t in texts(v) if t["text"] == "CHECK: NO CONNECTION OF THE PILES TO"]
+    assert note and note[0]["h"] >= TEXT_MM * 1.0 * v["scale"] - 1e-6
+    assert any(c.startswith("CHECK: no pile under Deck has its connection to it") for c in v["caption"])
+
+
+def test_strips_that_overlap_have_their_widths_on_rows_of_their_own():
+    # An older bar file: column strips of close pile lines overlapping, a field strip over them.
+    data = deck()
+    face = data["slabs"][0]["faces"][2]
+    m = face["mesh"]["layers"][0]
+    face["zones"] = [
+        zone((-4, 0), (-3.3, -1.1), [m, layer(2, 25, 150, 495)], "field"),
+        zone((-4, 0), (-1.1, 1.1), [m, layer(2, 25, 150, 495)], "column"),
+        zone((-4, 0), (0.5, 2.7), [m, layer(2, 20, 150, 495)], "column"),
+        zone((-4, 0), (-0.3, 1.7), [m, layer(2, 16, 300, 495)], "field"),
+    ]
+    v = view(draw(data), "Deck - top plan M11")
+    dims = [i for i in v["items"] if i["type"] == "dim" and i["a"][1] == i["b"][1] and i["a"][1] > 20000]
+    rows: dict[float, list[tuple[float, float]]] = {}
+    for i in dims:
+        rows.setdefault(i["a"][1], []).append(tuple(sorted((i["a"][0], i["b"][0]))))
+    assert len(rows) == 3 and sorted(len(r) for r in rows.values()) == [1, 1, 2]
+    for r in rows.values():  # none overlapping another on its row
+        r.sort()
+        assert all(a[1] <= b[0] + 1 for a, b in zip(r[:-1], r[1:], strict=True))
+    assert text_overlaps(v["items"]) == []
+
+
+def test_bars_in_x_and_y_direction_at_overlapping_depths_are_flagged_for_checking():
+    # The deck's bottom bars in Y direction (ø12 at 110) sit in its bars in X direction (ø25 and ø16 at
+    # 105), as do its top ones: the design's depths, not the drawing's, but the drawing says so.
+    v = view(draw(), "Deck - slab reinforcement at piles strip")
+    notes = [t for t in texts(v) if t["text"] == "CHECK: BARS IN X AND Y DIRECTION"]
+    assert len(notes) == 2 and all(t["h"] >= TEXT_MM * 1.0 * v["scale"] - 1e-6 for t in notes)  # top, bottom
+    assert "bottom: in X direction ø25 at 105 and in Y direction ø12 at 110, 12 mm overlap" in " ".join(
+        v["caption"]
+    )
+    # Layers clear of each other: nothing to check.
+    data = deck()
+    data["slabs"][0]["faces"][1]["zones"][0]["layers"][1]["above_soffit_mm"] = 130.0
+    data["slabs"][0]["faces"][3]["zones"][0]["layers"][1]["above_soffit_mm"] = 466.0
+    out = draw(data)
+    for name in ("at piles strip", "between piles strips"):
+        v = view(out, f"Deck - slab reinforcement {name}")
+        assert not any("CHECK" in w for w in words(v) + v["caption"]), name
+
+
+def test_a_shear_link_zones_words_stay_off_the_piles():
+    # The fixture's two zones each have a pile at their middle (X -15 and X -5, Y 0).
+    v = view(draw(deck()), "Deck - shear links")
+    piles = [i for i in v["items"] if i["type"] == "circle"]
+    labels = [t for t in texts(v) if t["text"].startswith("SHEAR LINKS")]
+    assert len(labels) == 2 and piles
+    for t in labels:
+        x0, y0, x1, y1 = text_boxes([t], char=0.9)[0][0]
+        for c in piles:
+            (cx, cy), r = c["c"], c["r"]
+            nx, ny = min(max(cx, x0), x1), min(max(cy, y0), y1)
+            assert (nx - cx) ** 2 + (ny - cy) ** 2 >= r * r, (t["text"], c["c"])
+    assert text_overlaps(v["items"]) == []

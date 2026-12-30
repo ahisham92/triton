@@ -101,6 +101,7 @@ SLAB_ADSEC_RULE = "deck strength counts the compression bars; crack width by AdS
 SLAB_SECOND_PASS_RULE = "deck strips failing the check with both faces' bars get more bars"
 SLAB_Y_DEPTH_RULE = "the Y bars sit inside the X layer's largest bar, not their own size"
 PILE_LINKS_RULE = "pile links: pitch 100, 150 or 200; least link steel of the sizes that pass"
+PILE_TOP_RULE = "forces at the pile top level itself, between the Plaxis points"
 BEAM_BARS_RULE = "beam bars: even, top as many as bottom; layers behind: same count, half or 2"
 PLATE_CHECK_RULE = (
     "independent check: plate axis directions, bar depths of shear and punching, layers in cracks"
@@ -227,6 +228,11 @@ def fingerprint(project: Project, section: Section, workbook: dict[str, Any] | N
             # Link pitches of 100, 150 or 200 mm only, and the size with the least link steel
             # (Ahmed, 2026-09-27): piles designed before ask for a redesign.
             value = [value, PILE_LINKS_RULE]
+        top = "head_level" if isinstance(element, PileInput) else "top_level_to_ignore"
+        if isinstance(element, (PileInput, CombiWallInput)) and getattr(element, top) is not None:
+            # A pile with no Plaxis point at its top level is read there, between the points below and
+            # above (2026-12-30): piles and combi walls with a top level ask for a redesign.
+            value = [value, PILE_TOP_RULE]
         if isinstance(element, BeamInput):
             # The first layers of top and bottom bars have the same count, so each link leg ties a
             # top bar and the bottom bar under it, and a layer behind holds the same count, half of it
