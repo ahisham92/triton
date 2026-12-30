@@ -50,6 +50,7 @@ _SECTION_OWN = {
     "existing",
     "sequence",
     "location",
+    "drawings_raise",  # the drawings' levels only: never a design input
 }
 
 

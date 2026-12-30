@@ -3140,6 +3140,16 @@ class Section(_Model):
         description="Results this close to each side of every element across the quay (sea side and land "
         "side) are not used. 0 (the default): none are left out.",
     )
+    drawings_raise: float | None = _m(
+        "Drawings raised by",
+        None,
+        ge=0,
+        le=5,
+        description="The structure as issued sits this much above the Plaxis model (raised after the "
+        "analysis). The design stays in model levels; the drawings add this to the deck, the beams and the "
+        "tops of piles, king piles and sheet piles. Toes, tide levels, the seabed and corrosion zones stay "
+        "where they are, so piles are drawn longer at the top. Empty: drawn at model levels.",
+    )
     peak_ratio: float = Field(
         1.5,
         title="A peak is a moment above both neighbours by",

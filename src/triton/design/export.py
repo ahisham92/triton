@@ -55,10 +55,20 @@ failed).
 
 Coordinates stay in the Plaxis model system; the script maps them to the
 Revit project base point.
+
+A section whose structure was raised after the analysis (``raise_m``, the section's "Drawings raised by")
+has its file in the levels as issued (``raised_m``, on the file and on each pile): the deck's and the
+beams' levels, tops and soffits, their construction joints, each pile's head, its top run (the bars'
+tops and lengths, the cage running on up to the raised head), its top link zone's top, the joints in the
+element over it, its casing's top, its connections (the element's levels and where the bars end; the L
+legs, ``up_m`` and what a bar lacks stay), and the sheet piles' top, all that much higher. The toes, the
+lower runs and link zones, the casing's bottom, the infill bottom and the corrosion zones stay where the
+design put them: the pile is drawn longer at its top.
 """
 
 from __future__ import annotations
 
+import copy
 import math
 import re
 from typing import Any
@@ -74,11 +84,13 @@ def pile_cages(
     section: str = "",
     clashes: Any = None,
     piles_in_section: bool | None = None,
+    raise_m: float | None = None,
 ) -> dict[str, Any]:
     """The bar file. ``clashes``: the section's Clashes settings (where the Plaxis plates sit in the deck
     and beams, tops given by element), the defaults without them. ``piles_in_section``: whether the
     section's results hold piles (None: whether these do; an export of picked elements gives the whole
-    section's, the deck's shear check depends on it: ``_slab_check``)."""
+    section's, the deck's shear check depends on it: ``_slab_check``). ``raise_m``: how far (m) the
+    structure as issued sits above the model (``_raised``); None or 0: the model's levels, as before."""
     from ..project import ClashSettings
     from .construction_joints import beam_top
 
@@ -205,7 +217,83 @@ def pile_cages(
             own = e.get("top_level_m")
             e["top_m"] = round(beam_top(rule, e["element"], level, float(depth or 0.0), own), 3)
     _connections(out, results, stored, rule)
+    if raise_m:
+        _raised(out, raise_m)
     return out
+
+
+def _up(level: float | None, by: float) -> float | None:
+    return None if level is None else round(level + by, 3)
+
+
+def _raised(out: dict[str, Any], by: float) -> None:
+    """The bar file ``out`` (worked out in the model's levels, its connections too) in the levels as issued:
+    the structure raised ``by`` (m) after the analysis. The deck and the beams go up whole; each pile's
+    head, its top run (bar tops and lengths: the cage runs on up to the raised head), its top link zone's
+    top, the construction joints at its top (in the element over it), its casing's top and its connections
+    (they follow the element over the head); the sheet piles' top. What the design set at a level down the
+    pile stays: the toe, the lower runs and link zones, the casing's bottom, a joint lower down, the infill
+    bottom, the king pile's toe and corrosion zones, the sheet piles' toe. A zone the design counted from the
+    head (closer links for a length D under it, EN 1992-1-1 9.5.3) is the top zone: it runs on up with the
+    head, its bottom kept, so it covers that length under the raised head too."""
+    out["raised_m"] = by
+    for p in out["piles"]:
+        _raised_pile(p, by)
+    for e in out["beams"] + out["slabs"]:
+        for key in ("level_m", "top_level_m", "top_m"):
+            if e.get(key) is not None:
+                e[key] = _up(e[key], by)
+        for j in e.get("construction_joints") or []:
+            j["level_m"] = _up(j.get("level_m"), by)
+
+
+def _raised_pile(p: dict[str, Any], by: float) -> None:
+    """One pile (or infill) of the bar file raised ``by`` (m) at its top (``_raised``)."""
+    runs = p.get("runs") or []
+    top = p.get("head_level_m")
+    top = top if top is not None else (runs[0].get("top_m") if runs else None)
+    soffits = [
+        float(c["host_soffit_m"])
+        for q in p.get("positions") or []
+        if (c := q.get("connection")) and c.get("host_soffit_m") is not None
+    ]
+    p["raised_m"] = by
+    p["head_level_m"] = _up(p.get("head_level_m"), by)
+    if runs:
+        runs[0]["top_m"] = _up(runs[0].get("top_m"), by)
+        for r in runs[0]["rows"]:
+            r["bar_top_m"] = _up(r.get("bar_top_m"), by)
+            r["bar_length_m"] = _up(r.get("bar_length_m"), by)
+    tops = [z["top_m"] for z in p.get("link_zones") or [] if z.get("top_m") is not None]
+    for z in p.get("link_zones") or []:
+        if tops and z.get("top_m") is not None and z["top_m"] >= max(tops) - 1e-6:
+            z["top_m"] = _up(z["top_m"], by)
+    if top is not None:  # a joint at the head or in the element over it goes up with them
+        floor = min([float(top)] + soffits) - 1e-3
+        for j in p.get("construction_joints") or []:
+            if j.get("level_m") is not None and j["level_m"] >= floor:
+                j["level_m"] = _up(j["level_m"], by)
+    if p.get("casing"):
+        p["casing"]["top_m"] = _up(p["casing"].get("top_m"), by)
+    sp = (p.get("tube") or {}).get("sheet_piles")
+    if sp:
+        sp["top_m"] = _up(sp.get("top_m"), by)
+    for q in p.get("positions") or []:
+        if not q.get("connection"):
+            continue
+        # Its own copy: a connection kept with the design can be the results' own (or one shared).
+        c = q["connection"] = copy.deepcopy(q["connection"])
+        for key in ("host_top_m", "host_soffit_m"):
+            if key in c:
+                c[key] = _up(c[key], by)
+        for r in c.get("rows") or []:
+            for key in ("anchor_top_m", "bar_top_m", "bar_length_m"):
+                if key in r:
+                    r[key] = _up(r[key], by)
+    for g in p.get("connections") or []:
+        for r in g.get("rows") or []:
+            if "bar_length_m" in r:
+                r["bar_length_m"] = _up(r["bar_length_m"], by)
 
 
 def _dwall(w: dict[str, Any]) -> dict[str, Any]:

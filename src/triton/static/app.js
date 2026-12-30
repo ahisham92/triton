@@ -1264,6 +1264,12 @@ function renderSections(host) {
     fs.style.padding = "0";
     part("main", fs);
     part("edges", edgesSketch(s));
+    // The levels the drawings are issued at: never a design input, so open while the section is locked.
+    const raise = renderObject({ properties: { drawings_raise: def.properties.drawings_raise } }, s, `sections.${i}`, "Drawings");
+    raise.style.border = "0";
+    raise.style.padding = "0";
+    raise.dataset.free = "";
+    part("raise", raise).dataset.free = "";
     const combos = document.createElement("div");
     combos.className = "field full";
     combos.innerHTML = `<label>Load combinations</label><div class="hint">${esc(def.properties.combinations.description)}</div>`;
@@ -3721,7 +3727,9 @@ function drawingHelp() {
       levels, project, design stage and the month of issue, scale, drawn, designed, checked and approved by (Project tab), sheet title and
       sheet number: project number, section code, then pile layout 1xx, slab 2xx, piles 4xx, beams 5xx (e.g. N25185-01A-SC-401). A sheet
       keeps its number when only some elements are picked. It opens on a phone and prints to scale. The notes, the stage, the sheet size,
-      the number prefix and the tidal levels are on the Project tab under <em>Drawing names › Sheets</em>.</p>
+      the number prefix and the tidal levels are on the Project tab under <em>Drawing names › Sheets</em>. A structure raised after the
+      analysis is drawn at its issued levels with <em>Drawings raised by</em> (Sections tab, <em>Name and edges</em>); the design stays in
+      model levels.</p>
     <h3>AutoCAD</h3>
     <p>Download <em>AutoCAD (DXF)</em> and open it (File › Open, file type DXF). It holds the same sheets side by side in model space in
       paper mm (1 unit = 1 mm on the printed sheet), frame and title column included; the office families are drawn as lines and dots.
