@@ -1872,11 +1872,14 @@ def pile_cage_export(project_id: str, section_id: str, elements: str | None = No
     results = store().load_results(project_id, section_id)
     if results is None:
         raise HTTPException(404, "This section has not been designed yet.")
+    piles = bool(results.get("piles"))  # the section's, whatever is picked (a deck's shear check)
     _, results, suffix = _picked(section, results, elements)
     results = _detailed(results, "Bars for Revit")
     name = _file_name(project.info.name, section.name + suffix)
     return JSONResponse(
-        pile_cages(project.info.name, results, section=section.name, clashes=section.clashes),
+        pile_cages(
+            project.info.name, results, section=section.name, clashes=section.clashes, piles_in_section=piles
+        ),
         headers={"Content-Disposition": f'attachment; filename="{name}-cages.json"'},
     )
 
@@ -1892,6 +1895,7 @@ def _drawings(
     # ?element=A&element=B (the drawings thread's form) and ?elements=A,B (every export) both pick.
     picked = ",".join([e for e in element or [] if e] + ([elements] if elements else []))
     whole = results
+    piles = bool(whole.get("piles"))  # the section's, whatever is picked (a deck's shear check)
     _, results, suffix = _picked(section, results, picked)
     results = _detailed(results, "Drawings")
     # Drawn from the whole section (a beam's elevation shows the piles under it), then only the picked
@@ -1904,6 +1908,7 @@ def _drawings(
         section.name,
         names,
         clashes=section.clashes,
+        piles_in_section=piles,
     )
     furn = _furniture_saved(project_id, section_id) if not suffix else None
     if furn and furn.get("use", True):
@@ -1922,7 +1927,13 @@ def _drawings(
         # Some elements: on the sheets the whole set has them on, so a sheet number is always one sheet.
         every, _ = standard_mod.detailed_only(whole, _BARS)
         full = drawings.drawings(
-            project.info.name, every, project.drawings, section.name, None, clashes=section.clashes
+            project.info.name,
+            every,
+            project.drawings,
+            section.name,
+            None,
+            clashes=section.clashes,
+            piles_in_section=piles,
         )
         like = sheets.compose(
             full, project.info, project.drawings, section.name, levels, sheets.kinds_of(every)
