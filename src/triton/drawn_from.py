@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from .drawn_inputs import LAYERS, DrawnBeam, DrawnPile, DrawnSlab
+from .drawn_inputs import LAYERS, DrawnBeam, DrawnPile, DrawnSlab, DrawnWall
 
 
 def pile_from(design: dict[str, Any]) -> DrawnPile | None:
@@ -215,3 +215,33 @@ def slab_from(design: dict[str, Any]) -> DrawnSlab | None:
             }
         )
     return DrawnSlab(mesh=mesh, bars=out, links=links, punching=punching)
+
+
+def wall_from(design: dict[str, Any]) -> DrawnWall | None:
+    """The bars and links of a diaphragm wall's design, level by level."""
+
+    def mesh(f: dict) -> dict:
+        return {"diameter": f["phi"], "spacing": f["spacing"], "layers": f.get("layers") or 1}
+
+    zones = design.get("zones") or []
+    out = []
+    for k, z in enumerate(zones):
+        lk = z["shear"].get("links") or {}
+        out.append(
+            {
+                "top": None if k == 0 else z["top"],
+                "bottom": None if k == len(zones) - 1 else z["bottom"],
+                "front": mesh(z["front"]),
+                "back": mesh(z["back"]),
+                "horizontal": mesh(z["horizontal"]["front"]),
+                "horizontal_back": mesh(z["horizontal"]["back"]),
+                "links": {
+                    "diameter": lk["phi"],
+                    "spacing": lk["spacing"],
+                    "leg_spacing": lk["leg_spacing"],
+                }
+                if lk.get("found")
+                else None,
+            }
+        )
+    return DrawnWall(zones=out) if out else None

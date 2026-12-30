@@ -249,6 +249,14 @@ class DrawnSlab(_Drawn):
 # --- Diaphragm wall --------------------------------------------------------------------------------
 
 
+class DrawnWallLinks(_Model):
+    """Links through the wall between its two faces."""
+
+    diameter: Size = _bar("Link", 12)
+    spacing: Size = _mm("Spacing up the wall", 200, gt=0, le=2000)
+    leg_spacing: Size = _mm("Spacing of the legs along the wall", 300, gt=0, le=4000)
+
+
 class DrawnWallZone(_Model):
     """The wall's bars between two levels."""
 
@@ -257,9 +265,12 @@ class DrawnWallZone(_Model):
     front: DrawnMesh = Field(default_factory=DrawnMesh, title="Vertical bars, sea side")
     back: DrawnMesh = Field(default_factory=DrawnMesh, title="Vertical bars, land side")
     horizontal: DrawnMesh = Field(
-        default_factory=lambda: DrawnMesh(diameter=16, spacing=200), title="Horizontal bars, each face"
+        default_factory=lambda: DrawnMesh(diameter=16, spacing=200), title="Horizontal bars, sea side"
     )
-    links: DrawnBeamLinks | None = Field(None, title="Links")
+    horizontal_back: DrawnMesh | None = Field(
+        None, title="Horizontal bars, land side", description="Empty: the same as the sea side."
+    )
+    links: DrawnWallLinks | None = Field(None, title="Links")
 
     @model_validator(mode="after")
     def _levels(self) -> DrawnWallZone:

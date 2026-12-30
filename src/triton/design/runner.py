@@ -448,7 +448,7 @@ def _design(
             continue
         tick(name)
         wall = with_project_grades(element, settings.materials, settings.durability)
-        d = design_diaphragm_wall(name, wall, settings, combos)
+        d = design_diaphragm_wall(name, wall, settings, combos, in_use(section.drawn, name))
         if d is None:
             skipped.append(f"{name}: no usable results in the workbook.")
             continue
@@ -464,6 +464,7 @@ def _design(
                 "steel": d["steel"],
                 "count": d["count"],
                 "length_m": d["height"],
+                **{k: d.pop(k) for k in ("drawn", "user_set", "failure") if k in d},
             }
         )
     beams = found_so_far["beams"]
