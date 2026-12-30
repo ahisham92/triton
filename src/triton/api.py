@@ -3034,6 +3034,28 @@ def issued_check(project_id: str, section_id: str, body: IssuedLoads) -> dict:
     return {"element": body.element, "rows": issued.check(sheets, rows)}
 
 
+@app.get(SECTION + "/drawn")
+def drawn_entry(project_id: str, section_id: str, key: str, fresh: bool = False) -> dict:
+    """What to show in the form for the bars on a drawing: what was entered for ``key`` (an element, or
+    a part of a corner berth), or with ``fresh`` (or nothing entered) the last design's own bars, so
+    only what differs on the drawing needs typing."""
+    from . import drawn_from
+
+    section = _section(_get(project_id), section_id)
+    name = key.split(" · ")[0]
+    if name not in section.elements:
+        raise HTTPException(404, f"No element {name!r} in this section.")
+    kept = section.drawn.get(key) or section.drawn.get(name)
+    if kept is not None and not fresh:
+        return {"key": key, "from": "saved", "entry": kept.model_dump(mode="json")}
+    entry = drawn_from.entry_from(store().load_results(project_id, section_id) or {}, key)
+    if entry is None:
+        raise HTTPException(404, f"Design {key} once first: the form starts from its bars.")
+    if kept is not None:
+        entry.drawing = kept.drawing
+    return {"key": key, "from": "design", "entry": entry.model_dump(mode="json")}
+
+
 @app.get(SECTION + "/site")
 def section_site(project_id: str, section_id: str) -> dict:
     """The site round the structure for the 3D views: seabed, water, soil, the furniture along the

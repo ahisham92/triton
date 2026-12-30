@@ -245,3 +245,25 @@ def wall_from(design: dict[str, Any]) -> DrawnWall | None:
             }
         )
     return DrawnWall(zones=out) if out else None
+
+
+def entry_from(results: dict[str, Any], key: str) -> DrawnPile | DrawnBeam | DrawnSlab | DrawnWall | None:
+    """The entry for ``key`` from a section's results, whichever kind of element it is."""
+
+    def named(kind: str) -> dict | None:
+        rows = results.get(kind) or []
+        return next((r for r in rows if (r.get("key") or r["element"]) == key), None) or next(
+            (r for r in rows if r["element"] == key), None
+        )
+
+    if (r := named("piles")) is not None:
+        return pile_from(r)
+    if (r := named("combi_walls")) is not None:
+        return pile_from(r.get("infill") or {})
+    if (r := named("beams")) is not None:
+        return beam_from(r)
+    if (r := named("slabs")) is not None:
+        return slab_from(r)
+    if (r := named("diaphragm_walls")) is not None:
+        return wall_from(r.get("design") or {})
+    return None
