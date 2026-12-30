@@ -366,6 +366,34 @@ def test_title_column_wraps_and_never_drops_unsaid():
     assert f"{len(DrawingSettings().sheet_notes)}." in words
 
 
+def test_every_text_on_the_sheets_is_2_5_mm_or_more():
+    # The office's least text height on paper, in the views and in the title column, crowded or not:
+    # crowding is met by wrapping and spacing, never by smaller text. No words over other words in a view.
+    many = DrawingSettings(sheet_notes=[f"NOTE NUMBER {k} " + "WORDS " * 50 for k in range(60)])
+    for data, settings in (
+        (sample(), DrawingSettings()),
+        (drawings_of(block("v", 100, 100, 20, "beams")), many),
+    ):
+        out = sheets.compose(data, INFO, settings, "Section 01a - Berth 5 north corner", TIDES)
+        for sh in out:
+            small = [
+                i["text"] for i in sheets.paper_items(data, sh) if i["type"] == "text" and i["h"] < 2.5 - 1e-6
+            ]
+            assert small == [], (sh["number"], small[:5])
+            for p in sh["views"]:
+                v = data["views"][p["index"]]
+                its = [i for i in sheets.to_paper(v["items"], v["scale"], *p["at"]) if i["type"] == "text"]
+                for k, a in enumerate(its):
+                    for b in its[k + 1 :]:
+                        hit = any(overlaps(x, y) for x in text_boxes(a) for y in text_boxes(b))
+                        assert not hit, (p["name"], a["text"], b["text"])
+    # The view titles stay larger than the rest.
+    data = sample()
+    (sh, *_) = sheets.compose(data, INFO, levels=TIDES)
+    titles = [i for i in sheets.paper_items(data, sh) if i["type"] == "text" and i.get("role") == "title"]
+    assert titles and all(i["h"] > 2.5 for i in titles if not i["text"].startswith("SCALE"))
+
+
 def test_text_at_its_height_and_length():
     # The PDF's Helvetica: capitals as high as the text (0.718 of the font size); condensed to about the
     # DXF's txt at its width factor, so a text measures the same in both, and boxes take the wider.
