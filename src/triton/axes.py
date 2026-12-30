@@ -11,8 +11,9 @@ them to the geometry:
   gradients are fitted from neighbouring nodes in global coordinates, and the
   assignment of local 1 to a global axis that makes the shears fit is the one
   the model uses. N_1 and N_2 act along the same local axes;
-* vertical plates (walls) whose moments are too small to tell: the in-plane
-  force that grows steadily with depth is the vertical one.
+* vertical plates (walls) whose shears are too scattered to tell: the in-plane
+  force that stays in compression and grows steadily with depth is the vertical one,
+  and the vertical moment is the one that dies out at the free toe.
 
 The quay line is the longer horizontal extent of the walls (combi wall or
 sheet pile wall), else of the beams. Results are inferred: they are shown for
@@ -247,23 +248,11 @@ def plate_axes(
     clear = fits[one] >= CLEAR and fits[one] - other_fit >= MARGIN
     how = f"the shears fit M11 and M22 that way ({fits[one]:.2f}; the other way {other_fit:.2f})"
     if not clear and vertical:
-        # Moments too small to tell: the vertical force is the one that builds up steadily with depth
-        # (skin friction), far more than the other. Median per 1 m band, down to 80% of the wall.
-        top, toe = f["Z"].max(), f["Z"].min()
-        body = f[f["Z"] >= toe + 0.2 * (top - toe)]
-        band = body.groupby(body["Z"].round(0))[["N_1", "N_2"]].median()
-        z = band.index.to_numpy(float)
-        steady = {n: np.nan_to_num(abs(_corr(band[n].to_numpy(float), z))) for n in ("N_1", "N_2")}
-        rise = {n: float(np.ptp(band[n].to_numpy(float))) for n in ("N_1", "N_2")}
-        big, small = sorted(rise, key=rise.get, reverse=True)
-        if steady[big] >= 0.8 and rise[big] >= 3 * max(rise[small], 1e-9):
+        found = _wall_vertical(f)
+        if found:
             other = next(a for a in plane if a != "Z")
-            one = "Z" if big == "N_1" else other
-            clear = True
-            how = (
-                f"{big.replace('_', '')} builds up steadily with depth, by {rise[big]:.0f} kN/m against "
-                f"{rise[small]:.0f} for {small.replace('_', '')} (the moments are too small to tell)"
-            )
+            one = "Z" if found[0] == "1" else other
+            clear, how = True, found[1]
     two = next(a for a in plane if a != one)
     label = {"Z": "vertical", line: "along the quay", _across(line): "across the quay"}
 
@@ -288,6 +277,61 @@ def plate_axes(
     if not vertical:
         out.update(plate_sign(combos, plane, plane.index(one), supports) or {})
     return out
+
+
+def _wall_vertical(f: pd.DataFrame) -> tuple[str, str] | None:
+    """Which local axis of a wall is vertical, when the shears are too scattered to tell.
+
+    Two signs, read on medians per band of depth: the vertical force stays in compression and builds
+    up steadily with depth (skin friction), while a horizontal force can be in tension at the top and
+    in compression lower down (arching in plan at a corner); and the vertical moment dies out at the
+    free toe, while the horizontal one need not. When both signs speak and disagree, it is unclear.
+    Returns ("1" or "2", the reason) or None.
+    """
+    top, toe = f["Z"].max(), f["Z"].min()
+    body = f[f["Z"] >= toe + 0.2 * (top - toe)]
+    band = body.groupby(body["Z"].round(0))[["N_1", "N_2"]].median()
+    z = band.index.to_numpy(float)
+    by_n = None
+    if len(band) >= 3:
+        steady = {n: np.nan_to_num(abs(_corr(band[n].to_numpy(float), z))) for n in ("N_1", "N_2")}
+        rise = {n: float(np.ptp(band[n].to_numpy(float))) for n in ("N_1", "N_2")}
+        squeezed = {n: float(band[n].max()) <= 0.1 * max(rise[n], 1e-9) for n in ("N_1", "N_2")}
+        ok = [n for n in ("N_1", "N_2") if steady[n] >= 0.8 and squeezed[n] and rise[n] > 1.0]
+        if len(ok) == 2:  # both build up in compression: the one that builds up far more
+            big, small = sorted(ok, key=rise.get, reverse=True)
+            ok = [big] if rise[big] >= 3 * max(rise[small], 1e-9) else []
+        if len(ok) == 1:
+            n = ok[0]
+            o = "N_2" if n == "N_1" else "N_1"
+            why = (
+                f"{o.replace('_', '')} goes from {band[o].max():.0f} to {band[o].min():.0f} kN/m"
+                if not squeezed[o]
+                else f"{o.replace('_', '')} builds up by only {rise[o]:.0f} kN/m"
+            )
+            by_n = (
+                n[-1],
+                f"{n.replace('_', '')} stays in compression and builds up steadily with depth, by "
+                f"{rise[n]:.0f} kN/m, while {why}",
+            )
+    bands = f.groupby((f["Z"] - toe).floordiv(0.5))[["M_11", "M_22"]].agg(lambda x: x.abs().median())
+    big = bands.max()
+    by_m = None
+    if len(bands) >= 4 and min(big) >= 0.25 * max(big) and max(big) > 1.0:
+        at_toe = bands.iloc[0] / big
+        if min(at_toe) <= 0.5 and max(at_toe) >= 0.8:
+            m = "M_11" if at_toe["M_11"] < at_toe["M_22"] else "M_22"
+            o = "M_22" if m == "M_11" else "M_11"
+            by_m = (
+                m[-1],
+                f"{m.replace('_', '')} dies out at the free toe ({at_toe[m]:.0%} of its largest) while "
+                f"{o.replace('_', '')} does not ({at_toe[o]:.0%})",
+            )
+    if by_n and by_m and by_n[0] != by_m[0]:
+        return None
+    if by_n and by_m:
+        return by_n[0], f"{by_n[1]}; and {by_m[1]}"
+    return by_n or by_m
 
 
 def _far_from(u: np.ndarray, v: np.ndarray, su: np.ndarray, sv: np.ndarray, clear: float) -> np.ndarray:

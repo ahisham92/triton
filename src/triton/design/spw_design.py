@@ -8,8 +8,10 @@ king piles left out), each with its own concurrent actions:
     V = |Q_13| (or |Q_23|)      the shear chosen on the element
     N = −N_1                    compression positive (Plaxis gives compression negative)
 
-and with the corrosion loss (front + back) of the zone the point lies in. M_22, the horizontal
-bending, is not a sheet pile action and is not checked.
+and with the corrosion loss (front + back) of the zone the point lies in. M_22, the bending along
+the wall, has no EN 1993-5 check: the profile has no section depth that way, so Triton sets it
+against the bending of the thinner plate itself, t² fy / (4 γM0) per metre of height, and reports
+the utilisation beside the result (or counts it, element setting "Bending along the wall").
 
 Plaxis sometimes gives axial forces or shears a sheet pile does not really carry (the plate
 smears the wall). For each combination, or all of them, N or V can be left out; the result is
@@ -33,6 +35,7 @@ from .sheet_piles import (
     CHECK_TITLES,
     CHECKS,
     SECTION_NAMES,
+    UF_CAP,
     Options,
     check,
     normalise,
@@ -120,9 +123,9 @@ def _frame(
     if wall.shear == "slope":
         f = f.dropna(subset=["Z", "M_11"]).reset_index(drop=True)
         f = f.assign(slope=moment_slope(f))
-    keep = ["combination", "Node", "X", "Y", "Z", "M_11", "N_1", wall.shear]
+    keep = ["combination", "Node", "X", "Y", "Z", "M_11", "M_22", "N_1", wall.shear]
     f = f[[c for c in dict.fromkeys(keep) if c in f.columns]].copy()
-    for c in ("N_1", wall.shear):
+    for c in ("N_1", "M_22", wall.shear):
         if c not in f.columns:
             f[c] = 0.0
     f = f.dropna(subset=["Z", "M_11"])
@@ -218,6 +221,29 @@ def _pass(f, M, V, N, loss, zone, name, opts) -> dict[str, Any]:
     }
 
 
+def along_wall(f: pd.DataFrame, sec, loss: np.ndarray, fy: float, gamma_m0: float) -> dict[str, Any] | None:
+    """Bending along the wall (M_22) against the bending of the thinner plate of the profile,
+    M_Rd = t² fy / (4 γM0) per metre of height, t the plate thickness less the loss at that level."""
+    m22 = np.abs(f["M_22"].to_numpy(float))
+    if not np.isfinite(m22).any() or np.nanmax(m22) <= 0:
+        return None
+    t = np.maximum(min(sec.tf, sec.tw) - loss, 0.1)
+    mrd = t**2 * fy / (4 * gamma_m0) / 1000  # kNm/m
+    uf = np.minimum(np.nan_to_num(m22 / mrd), UF_CAP)
+    i = int(np.argmax(uf))
+    m11 = np.abs(f["M_11"].to_numpy(float))
+    return {
+        "uf": round(float(uf[i]), 3),
+        "ok": bool(uf[i] <= 1.0 + 1e-9),
+        "M": round(float(m22[i]), 1),
+        "MRd": round(float(mrd[i]), 1),
+        "t": round(float(t[i]), 2),
+        "z": round(float(f["Z"].iloc[i]), 2),
+        "combination": str(f["combination"].iloc[i]),
+        "share": round(float(np.nanmax(m22) / max(float(np.nanmax(m11)), 1e-9)), 2),
+    }
+
+
 def summary_table(f, M, V, N, loss, opts: Options, class_from: str = "auto") -> list[dict[str, Any]]:
     """Durability's Uf summary: the wall's largest Uf for every AZ section and grade, with the
     actions as designed and the element's corrosion, settings and buckling length."""
@@ -290,6 +316,15 @@ def design_spw(
     if (N_des != 0).any():
         w = _pass(f, np.abs(m11), V_des, np.zeros(len(f)), loss, zone, sec_name, opts)
         without_n = {k: w[k] for k in ("uf", "ok", "governing")}
+    along = along_wall(f, sec, loss, fy, wall.gamma_m0)
+    if along and along["share"] >= 0.2:
+        notes.append(
+            f"Plaxis gives the wall a bending along its length up to {along['M']:g} kNm/m, "
+            f"{along['share']:.0%} of its largest vertical bending. A sheet pile wall resists it only by "
+            f"the bending of its plates ({along['MRd']:g} kNm/m here): the Plaxis plate was probably given "
+            "the same stiffness both ways. Sheet pile plates are normally given a far smaller EI and EA "
+            "along the wall; with that, this moment and N_2 would mostly go."
+        )
     if vertical == "2":
         notes.append(
             "Local 2 of the plates is vertical (element setting), so M_22, N_2 and Q_23 are read as the "
@@ -396,6 +431,7 @@ def design_spw(
             "welded": opts.welded,
             "shear": wall.shear,
             "vertical_axis": vertical,
+            "along_wall": wall.along_wall,
         },
         "zones": [
             {
@@ -416,6 +452,7 @@ def design_spw(
         "as_plaxis": as_plaxis,
         "designed": designed,
         "without_n": without_n,
+        "along": along,
         "uf": designed["uf"],
         "ok": designed["ok"],
         "by_combination": by_combo,
@@ -426,6 +463,9 @@ def design_spw(
         ),
         "notes": notes,
     }
+    if along and wall.along_wall == "counted" and along["uf"] > out["uf"]:
+        out["uf"], out["ok"] = along["uf"], along["ok"]
+        out["governed_by_along"] = True
     if uf_summary:
         out["uf_summary"] = {
             "grades": list(SHEET_PILE_GRADES),
