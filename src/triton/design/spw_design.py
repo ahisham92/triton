@@ -87,12 +87,38 @@ def _options(wall: SheetPileInput, fy: float, length: float) -> tuple[Options, s
     )
 
 
-def _frame(sheets: dict[str, SheetData], wall: SheetPileInput, king_piles) -> pd.DataFrame:
+# With local 2 vertical, the vertical actions are the 2-direction ones: read them under the 1 names.
+SWAP = {"M_11": "M_22", "M_22": "M_11", "N_1": "N_2", "N_2": "N_1", "Q_13": "Q_23", "Q_23": "Q_13"}
+
+
+def moment_slope(f: pd.DataFrame) -> np.ndarray:
+    """|dM_11/dz| at each row, down its line of nodes (same combination and plan position): the shear
+    the vertical bending needs. Rows at the same node and level are averaged first."""
+    out = np.zeros(len(f))
+    key = [f["combination"].astype(str), f["X"].round(2), f["Y"].round(2)]
+    for _, g in f.groupby(key, sort=False):
+        z = g["Z"].round(3)
+        line = g.groupby(z)["M_11"].mean().sort_index()
+        if len(line) < 2:
+            continue
+        slope = pd.Series(np.abs(np.gradient(line.to_numpy(float), line.index.to_numpy(float))), line.index)
+        out[f.index.get_indexer(g.index)] = slope.reindex(z).to_numpy(float)
+    return out
+
+
+def _frame(
+    sheets: dict[str, SheetData], wall: SheetPileInput, king_piles, vertical: str = "1"
+) -> pd.DataFrame:
     f = uls_frame(sheets)
+    if vertical == "2":
+        f = f.rename(columns=SWAP)
     if f.empty or "M_11" not in f.columns:
         return pd.DataFrame()
     for x, y, r in king_piles:
         f = f[np.hypot(f["X"] - x, f["Y"] - y) >= r - 1e-6]
+    if wall.shear == "slope":
+        f = f.dropna(subset=["Z", "M_11"]).reset_index(drop=True)
+        f = f.assign(slope=moment_slope(f))
     keep = ["combination", "Node", "X", "Y", "Z", "M_11", "N_1", wall.shear]
     f = f[[c for c in dict.fromkeys(keep) if c in f.columns]].copy()
     for c in ("N_1", wall.shear):
@@ -216,8 +242,10 @@ def design_spw(
     sheets: dict[str, SheetData],
     king_piles: list[tuple[float, float, float]] = (),
     uf_summary: bool = True,
+    vertical: str = "1",
 ) -> dict[str, Any] | None:
-    f = _frame(sheets, wall, king_piles)
+    """``vertical``: the plates' local axis that is vertical ("1" or "2", see SheetPileInput)."""
+    f = _frame(sheets, wall, king_piles, vertical)
     if f.empty:
         return None
     z = f["Z"].to_numpy(float)
@@ -256,6 +284,20 @@ def design_spw(
     for x in (as_plaxis, designed):
         x.pop("_gov", None)
         x.pop("_z", None)
+    # Plaxis's axial force is a design choice: the result always gives the wall without it as well.
+    without_n = None
+    if (N_des != 0).any():
+        w = _pass(f, np.abs(m11), V_des, np.zeros(len(f)), loss, zone, sec_name, opts)
+        without_n = {k: w[k] for k in ("uf", "ok", "governing")}
+    if vertical == "2":
+        notes.append(
+            "Local 2 of the plates is vertical (element setting), so M_22, N_2 and Q_23 are read as the "
+            "sheet pile's bending, axial force and shear."
+        )
+    if wall.shear == "slope":
+        notes.append(
+            "Shear from the slope of the moment, V = dM/dz down each line of nodes, not Plaxis's plate shear."
+        )
     if not wall.buckling_length and (N_des > 0).any():
         where = (
             f"the firm soil level {firm:g} m"
@@ -352,6 +394,7 @@ def design_spw(
             "head": opts.head,
             "welded": opts.welded,
             "shear": wall.shear,
+            "vertical_axis": vertical,
         },
         "zones": [
             {
@@ -371,6 +414,7 @@ def design_spw(
         "adjusted": bool(adjusted),
         "as_plaxis": as_plaxis,
         "designed": designed,
+        "without_n": without_n,
         "uf": designed["uf"],
         "ok": designed["ok"],
         "by_combination": by_combo,

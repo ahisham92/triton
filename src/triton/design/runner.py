@@ -389,7 +389,14 @@ def _design(
             fy = SHEET_PILE_GRADES[wall.steel or settings.materials.sheet_pile_steel]
             if geometry is None:
                 geometry = section_geometry(workbook)
-            entry["design"] = design_spw(name, wall, fy, combos, king_piles(section, geometry))
+            entry["design"] = design_spw(
+                name,
+                wall,
+                fy,
+                combos,
+                king_piles(section, geometry),
+                vertical=wall.vertical_axis,
+            )
             entry["notes"] = [n for n in (_multiplier_note(section, combos), _zone_note(section)) if n]
         spws.append(entry)
     for name, element in section.elements.items():

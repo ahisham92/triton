@@ -40,6 +40,7 @@ export function spwCard(w, h) {
     <div class="counts" style="margin-top:0">
       <div class="count"><b class="${des.uf > 1 ? "bad" : ""}">${fu(des.uf)}</b>Uf${d.adjusted ? " as designed" : ""}: ${esc(T[g.governs])}, ${where(g)}</div>
       ${d.adjusted ? `<div class="count"><b class="${pla.uf > 1 ? "bad" : ""}">${fu(pla.uf)}</b>Uf with every Plaxis action: ${esc(T[gp.governs])}, ${where(gp)}</div>` : ""}
+      ${d.without_n ? `<div class="count"><b class="${d.without_n.uf > 1 ? "bad" : ""}">${fu(d.without_n.uf)}</b>Uf without Plaxis N (your choice): ${esc(T[d.without_n.governing.governs])}, ${where(d.without_n.governing)}</div>` : ""}
       <div class="count"><b>${fmt(p.mass, 1)}</b>kg/m² of wall (${fmt(d.top, 2)} to ${fmt(d.toe, 2)} m)</div>
       <div class="count"><b>${fmt(s.buckling_length, 2)} m</b>buckling length${s.buckling_length_given ? "" : " (assumed)"}</div>
     </div>
