@@ -13,7 +13,7 @@ from triton.dxf import to_dxf
 from triton.project import DrawingSettings
 
 SAMPLE = json.loads((Path(__file__).parent / "data" / "sample_cages.json").read_text("utf-8"))
-MARK = re.compile(r"^(P\d+|KP)-\d{2}$")
+MARK = re.compile(r"^(P\d+|KP)-\d{2}\*?$")
 
 
 def section() -> dict:
@@ -32,7 +32,7 @@ def section() -> dict:
     rear = copy.deepcopy(data["beams"][0])
     rear.update(element="Rear Beam", kind="rear_beam", centre_m=-15.0, start_m=-6.0, end_m=6.0)
     data["beams"].append(rear)
-    data["slabs"][0]["box_m"] = {"X": [-14.0, -1.0], "Y": [-16.8, 16.8]}
+    data["slabs"][0]["box_m"] = {"X": [-16.0, -1.0], "Y": [-16.8, 16.8]}
     return data
 
 
@@ -56,6 +56,7 @@ def test_layout_plan_has_every_pile_with_its_mark():
     v = views(data)["Pile layout plan"]
     assert v["group"] == "layout" and v["scale"] == 200 and v["title"].endswith("pile layout plan")
     circles = [i for i in v["items"] if i["type"] == "circle" and i["layer"] == "concrete"]
+    assert not any(i["layer"] == "hidden" for i in v["items"])  # no pile outside the deck and beams
     marks = [t for t in texts(v) if MARK.match(t["text"])]
     near: list[str] = []
     for p in data["piles"]:
@@ -94,11 +95,14 @@ def test_layout_plan_grid_dimensions_and_tables():
     v = next(x for x in d["views"] if x["name"] == "Pile layout plan")
     grid = [i for i in v["items"] if i["layer"] == "grid"]
     assert grid and d["layers"]["grid"]["cad_layer"] == "TRITON-GRID"
+    assert d["layers"]["grid"]["revit_line_pattern"].startswith("Center")
     assert "TRITON-GRID" in to_dxf(d)
     words = [t["text"] for t in texts(v)]
-    # Rows lettered from the sea (A at the king piles), columns numbered along the berth.
-    bubbles = [i for i in grid if i["type"] == "circle"]
+    # One chain line per grid line (the layer draws the pattern), the bubbles solid on the dimensions.
+    assert len(grid) == 3 + 7 and all(i["type"] == "line" for i in grid)
+    bubbles = [i for i in v["items"] if i["type"] == "circle" and i["layer"] == "dims"]
     assert len(bubbles) == 3 + 7
+    # Rows lettered from the sea (A at the king piles), columns numbered along the berth.
     label = {t["text"]: t for t in texts(v) if t["text"] in {"A", "B", "C", "1", "7"}}
     assert label["A"]["at"][1] < label["B"]["at"][1] < label["C"]["at"][1]
     assert label["1"]["at"][0] < label["7"]["at"][0]
@@ -111,6 +115,9 @@ def test_layout_plan_grid_dimensions_and_tables():
         words
     )
     assert {"-12.800", "+12.600", "-15.000", "+2.70"} <= set(words)
+    # The setting-out's axes on the sheet: each grid line's coordinate at its bubble, and a note.
+    assert {"X = +0.000", "X = -7.500", "X = -15.000", "Y = -12.600", "Y = +12.600"} <= set(words)
+    assert "NOTES" in words and any("AS WRITTEN AT THE GRID" in w for w in words)
     title = next(t for t in texts(v) if t["text"] == "PILE TYPES")
     plan_right = max(
         i["c"][0] + i["r"] for i in v["items"] if i["type"] == "circle" and i["layer"] == "concrete"
@@ -153,14 +160,20 @@ def test_beam_elevations_for_each_beam_in_parts_past_30_m():
     assert "FRONT BEAM - ELEVATION (PART 1/2)" in w1 and "FRONT BEAM - ELEVATION (PART 2/2)" in w2
     assert "MATCH LINE - SEE PART 2/2" in w1 and "MATCH LINE - SEE PART 1/2" in w2
     assert "REAR BEAM - ELEVATION" in [t["text"] for t in texts(rear)]
-    # The parts meet at the match line: 16800 each of 33600.
-    assert [i["text"] for i in one["items"] if i["type"] == "dim"][-1] == "16800 (OF 33600)"
-    # Leaders as the office writes them, the levels and the section mark A (on the first part only).
+    # The parts meet at the match line, moved off the king pile at the middle (16800) to the middle of the
+    # gap before it.
+    assert [i["text"] for i in one["items"] if i["type"] == "dim"][-1] == "15200 (OF 33600)"
+    assert [i["text"] for i in two["items"] if i["type"] == "dim"][-1] == "18400 (OF 33600)"
+    # Leaders as the office writes them (the laps under), the levels and the section mark A (on the first
+    # part only).
     assert {
-        "19ø25 (TOP), LAPS 1125",
-        "48ø25 (BOTTOM, 2 LAYERS), LAPS 1125",
-        "2 x 11ø32 (SIDES), LAPS 1440",
-        "LINKS ø16 @175 (5 LEGS) THROUGHOUT",
+        "19ø25 (TOP)",
+        "48ø25 (BOTTOM, 2 LAYERS)",
+        "2 x 11ø32 (SIDES)",
+        "LINKS ø16 @175 (5 LEGS)",
+        "THROUGHOUT",
+        "LAPS 1125",
+        "LAPS 1440",
         "+3.50",
         "+1.90",
     } <= set(w1)
@@ -281,3 +294,183 @@ def test_rooms_on_the_elevation_and_the_section_mark_clear_of_them():
     a = [t for t in texts(v) if t["text"] == "A"]
     assert a and all(not 4000 <= t["at"][0] <= 8000 for t in a)  # room from 4 to 8 m along the beam
     assert vs["Rear Beam - Room 1"]["group"] == "beams" and vs["Rear Beam - Room 1"]["scale"] == 25
+
+
+def _boxes(v: dict) -> list[tuple[float, float, float, float, str]]:
+    """The text items' boxes (as box() counts them), frame, title and caption left out."""
+    out = []
+    for t in texts(v):
+        if t.get("role"):
+            continue
+        w, h = 0.8 * t["h"] * len(t["text"]), t["h"]
+        x, y = t["at"]
+        out.append((x - h, y, x, y + w, t["text"]) if t.get("rot") == 90 else (x, y, x + w, y + h, t["text"]))
+    return out
+
+
+def _clashes(v: dict) -> list[tuple[str, str]]:
+    b = _boxes(v)
+    tol = 0.1 * v["scale"]
+    return [
+        (p[4], q[4])
+        for i, p in enumerate(b)
+        for q in b[i + 1 :]
+        if min(p[2], q[2]) - max(p[0], q[0]) > tol and min(p[3], q[3]) - max(p[1], q[1]) > tol
+    ]
+
+
+def test_picked_elements_keep_the_section_around_them():
+    """Picking a beam: its elevation still shows the piles under it (from the whole section); the
+    section's layout plan is left out of a pick."""
+    d = from_cages(section(), DrawingSettings(), ["Front Beam"])
+    names = [v["name"] for v in d["views"]]
+    assert "Pile layout plan" not in names and names[0] == "Front Beam - elevation part 1"
+    marks = {t["text"] for v in d["views"] for t in texts(v) if MARK.match(t["text"])}
+    assert marks == {f"KP-{i:02d}" for i in range(1, 10)}
+    assert [v["element"] for v in from_cages(section(), DrawingSettings(), ["Pile(2)"])["views"]] == [
+        "Pile(2)"
+    ]
+
+
+def test_the_drawings_route_draws_a_pick_from_the_whole_section(tmp_path, monkeypatch):
+    from conftest import pile_sheet
+    from fastapi.testclient import TestClient
+    from test_design import xlsx_bytes
+
+    from triton import drawings
+    from triton.api import app
+
+    monkeypatch.setenv("TRITON_DATA_DIR", str(tmp_path))
+    client = TestClient(app)
+    names = ["Pile(1)", "Pile(2)"]
+    p = client.post("/api/projects", json={"info": {"name": "Berth 1"}, "element_names": names}).json()
+    url = f"/api/projects/{p['id']}/sections/{p['sections'][0]['id']}"
+    sheets = {f"{n}-{c}": pile_sheet() for n in names for c in ("PT-B-Apron", "QP")}
+    client.post(f"{url}/workbook", files={"file": ("s.xlsx", xlsx_bytes(sheets))})
+    assert client.post(f"{url}/design").status_code == 200
+    seen = []
+    real = drawings.drawings
+
+    def spy(project_name, results, settings, section="", element=None):
+        seen.append(({x["element"] for x in results["piles"]}, element))
+        return real(project_name, results, settings, section, element)
+
+    monkeypatch.setattr(drawings, "drawings", spy)
+    views = client.get(f"{url}/design/drawings.json", params={"elements": "Pile(2)"}).json()["views"]
+    assert [v["element"] for v in views] == ["Pile(2)"]
+    assert seen[-1] == ({"Pile(1)", "Pile(2)"}, ["Pile(2)"])
+    every = client.get(f"{url}/design/drawings.json").json()["views"]
+    assert seen[-1][1] is None and every[0]["name"] == "Pile layout plan"
+
+
+def test_beam_elevations_fit_the_office_a1_sheet():
+    """Each part of an elevation fits the A1 sheet's drawing area (about 560 mm on paper): a 29.6 m beam
+    in two parts, a 60 m one in more."""
+    for length, parts in ((29.6, 2), (60.0, 3)):
+        data = section()
+        data["beams"][0].update(start_m=-length / 2, end_m=length / 2)
+        vs = [
+            v for v in from_cages(data, DrawingSettings())["views"] if v["name"].startswith("Front Beam - el")
+        ]
+        assert len(vs) >= parts
+        for v in vs:
+            x0, _, x1, _ = v["box"]
+            assert (x1 - x0) / v["scale"] <= 560
+            assert not _clashes(v)
+        # The match lines clear of the king piles (3.2 m apart: 1.6 m from each at best).
+        kings = [(y + length / 2) * 1000 for y in [-12.8 + 3.2 * i for i in range(9)]]
+        for v in vs[:-1]:
+            end = max(i["a"][0] for i in v["items"] if i["type"] == "line" and i["layer"] == "grid")
+            assert min(abs(end - u) for u in kings) >= 1000
+
+
+def test_single_lines_for_grid_match_and_hidden_lines():
+    d = from_cages(section(), DrawingSettings())
+    vs = {v["name"]: v for v in d["views"]}
+    one = vs["Front Beam - elevation part 1"]
+    assert [i["type"] for i in one["items"] if i["layer"] == "grid"] == ["line"]  # the match line
+    # The king piles' heads in the beam: hidden, three lines each (two sides and the head).
+    kings = {t["text"] for t in texts(one) if t["text"].startswith("KP-")}
+    hidden = [i for i in one["items"] if i["layer"] == "hidden"]
+    assert len(hidden) == 3 * len(kings) and all(i["type"] == "line" for i in hidden)
+    assert d["layers"]["hidden"] == {
+        "cad_layer": "TRITON-HIDDEN",
+        "revit_line_style": "TRITON-HIDDEN",
+        "revit_line_pattern": "Hidden|Dash|Dashed",
+    }
+
+
+def test_skewed_piles_get_no_grid_lines_and_names_keep_clear():
+    data = section()
+    arm = copy.deepcopy(data["piles"][0])
+    arm["element"] = "Pile(5)"  # a corner arm: piles drifting 0.35 m a pile, no two in line
+    arm["positions"] = [{"x": -7.5 - 1.5 * i, "y": 20.0 + 0.35 * i} for i in range(8)]
+    data["piles"].append(arm)
+    cross = copy.deepcopy(data["beams"][0])  # a beam across the quay on a pile column
+    cross.update(element="Cross Beam", along="X", start_m=-16.0, end_m=-1.0, centre_m=0.0, width_mm=1200.0)
+    data["beams"].append(cross)
+    v = views(data)["Pile layout plan"]
+    bubbles = [i for i in v["items"] if i["type"] == "circle" and i["layer"] == "dims"]
+    assert len(bubbles) == 3 + 7  # the arm's piles add none
+    tight = 1.5 * 7 * v["scale"]
+    for i, a in enumerate(bubbles):
+        for b in bubbles[i + 1 :]:
+            assert math.dist(a["c"], b["c"]) >= tight - 1
+    assert "CROSS BEAM" in [t["text"] for t in texts(v)]
+    assert not _clashes(v)
+    # Where the row is clear, a mark stands up and right of its pile, also off whole millimetres.
+    data = section()
+    data["piles"][0]["positions"] = [{"x": -7.5123, "y": y + 0.0123} for y in (-12.6, -4.2, 4.2, 12.6)]
+    v = views(data)["Pile layout plan"]
+    for q in data["piles"][0]["positions"]:
+        cx, cy = plan_pt(q["x"] * 1000, q["y"] * 1000)
+        m = min(
+            (t for t in texts(v) if t["text"].startswith("P1-")), key=lambda t: math.dist(t["at"], (cx, cy))
+        )
+        assert "rot" not in m and m["at"][0] > cx and m["at"][1] > cy
+
+
+def test_a_pile_head_below_the_soffit_is_drawn_where_it_is_and_noted():
+    data = section()
+    p2 = data["piles"][1]
+    p2["head_level_m"] = 1.0  # the rear beam's soffit is +1.90 (top +3.50, 1600 deep)
+    for q in p2["positions"]:
+        q["connection"] = {"host": "Rear Beam", "host_top_m": 3.5, "host_soffit_m": 1.9}
+    vs = views(data)
+    rear = vs["Rear Beam - elevation"]
+    words = [t["text"] for t in texts(rear)]
+    assert "+1.00" in words and "PILE HEAD (CHECK GAP)" in words
+    assert [i["text"] for i in rear["items"] if i["type"] == "dim"][0] == "900"  # the gap
+    head = -800.0 - 900.0  # mm from the beam's mid-depth
+    sides = [
+        i
+        for i in rear["items"]
+        if i["type"] == "line" and i["layer"] == "concrete" and i["a"][0] == i["b"][0]
+    ]
+    assert any(i["a"][1] == head for i in sides) and not any(i["a"][1] == -800.0 for i in sides[4:])
+    assert any(
+        "Pile heads below the soffit (+1.90)" in c and "P2 +1.00 (900 below)" in c for c in rear["caption"]
+    )
+    plan = " ".join(" ".join(t["text"] for t in texts(vs["Pile layout plan"])).split())  # notes wrapped
+    assert "P2 HEAD +1.00, REAR BEAM SOFFIT +1.90 (900 BELOW)" in plan
+
+
+def test_piles_outside_the_deck_and_beams_are_flagged():
+    data = section()
+    data["piles"][0]["positions"].append({"x": -7.5, "y": 17.6})  # past the deck's end (16.8)
+    data["piles"][2]["positions"].append({"x": 0.0, "y": 16.0 + 2.0})  # past the front beam's end
+    vs = views(data)
+    v = vs["Pile layout plan"]
+    words = [t["text"] for t in texts(v)]
+    dashed = [i for i in v["items"] if i["type"] == "circle" and i["layer"] == "hidden"]
+    assert sorted(tuple(i["c"]) for i in dashed) == sorted(
+        [tuple(plan_pt(-7500, 17600)), tuple(plan_pt(0, 18000))]
+    )
+    assert words.count("P1-08*") == 2 and words.count("KP-10*") == 2  # the mark and its setting-out row
+    assert "8 (1*)" in words and "10 (1*)" in words
+    assert any("ARE OUTSIDE THE DECK AND BEAMS" in w for w in words)
+    assert any("P1-08, KP-10." in w for w in words)
+    assert any("2 outside the deck and beams" in c for c in v["caption"])
+    front = vs["Front Beam - elevation part 2"]
+    assert any("past the beam's ends, not drawn" in c and "KP-10 (Y +18.00)" in c for c in front["caption"])
+    assert "KP-10" not in [t["text"] for t in texts(front)]

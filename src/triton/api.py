@@ -1831,9 +1831,19 @@ def _drawings(
         raise HTTPException(404, "This section has not been designed yet.")
     # ?element=A&element=B (the drawings thread's form) and ?elements=A,B (every export) both pick.
     picked = ",".join([e for e in element or [] if e] + ([elements] if elements else []))
+    whole = results
     _, results, suffix = _picked(section, results, picked)
     results = _detailed(results, "Drawings")
-    data = drawings.drawings(project.info.name, results, project.drawings, section.name, None)
+    # Drawn from the whole section (a beam's elevation shows the piles under it), then only the picked
+    # elements' views kept (the section's pile layout plan is left out of a pick).
+    names = [n.strip() for n in picked.split(",") if n.strip()] if suffix else None
+    data = drawings.drawings(
+        project.info.name,
+        _detailed(whole, "Drawings") if names else results,
+        project.drawings,
+        section.name,
+        names,
+    )
     furn = _furniture_saved(project_id, section_id) if not suffix else None
     if furn and furn.get("use", True):
         data["views"] += furniture_report.views(furn)
