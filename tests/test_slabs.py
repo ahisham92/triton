@@ -186,7 +186,7 @@ def test_slab_user_meshes_punching_depth_crane_and_peaks():
     assert plain["layers"]["top_x"]["basic"]["set_by"] == "least steel"
     (p,) = d["punching"]
     assert p["thickness_mm"] == 900 and p["thickness_from"] == "set for this pile"
-    assert p["d_mm"] == plain["punching"][0]["d_mm"] + 100
+    assert p["d_mm"] == 900 - 50 - 20  # to the mean of the Ø20 bars both ways
     assert p["r_u1_mm"] == 600 + 2 * p["d_mm"]
     # The crane adds sagging My over X -8 to -6: heavier bottom bars along Y there only.
     zones = d["layers"]["bottom_y"]["zones"]

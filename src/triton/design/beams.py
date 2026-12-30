@@ -79,7 +79,14 @@ from . import ductility
 from .along import envelope, thin_curve, thin_points
 from .bollard import check_bollard
 from .circular import ConcreteLaw, SteelLaw
-from .crack import autogenous_shrinkage, crack_width, restraint_crack, restraint_factor
+from .crack import (
+    autogenous_shrinkage,
+    crack_width,
+    layers_in_reach,
+    restraint_crack,
+    restraint_factor,
+    strain_shape,
+)
 from .governing import crack_terms, pick_sets
 from .rect import Bars, RectSection
 from .rooms import design_rooms
@@ -732,6 +739,7 @@ class Geometry:
     h: float
     cover: float  # to links
     link: float
+    dg: float = 20.0  # aggregate size, for the gap between layers
 
     def inner(self, phi: float) -> float:
         """Distance from a face to the centre of a first-layer bar of diameter phi."""
@@ -870,36 +878,42 @@ def as_min_beam(fctm: float, fyk: float, b: float, d: float) -> float:
 # --- Cracking -------------------------------------------------------------------------------------
 
 
-def face_crack(sec: RectSection, g: Geometry, face: Face, n: float, m: float, e_eff: float, conc) -> dict:
-    """Crack width at the tension face of a QP load (N, Mv) with the face's bars ``face``."""
+def face_cracks(
+    sec: RectSection, g: Geometry, cage: Cage, n: float, m: float, e_eff: float, conc
+) -> dict[str, dict]:
+    """Crack width of a QP load (N, Mv) at the face its moment stretches, and at both faces when the
+    whole section is in tension (the other face may hold fewer bars)."""
     res = sec.cracked(n, m, e_eff)
+    main = "bottom" if m >= 0 else "top"
+    faces = [main] if res["x"] > 0 else [main, "top" if main == "bottom" else "bottom"]
     H = g.h
-    d = H - g.inner(face.phi)
-    outer = np.isclose(np.abs(sec.bars.v), H / 2 - g.inner(face.phi))
-    tension_side = -1 if res["sign"] > 0 else 1  # sagging: bottom bars
-    in_face = outer & (np.sign(sec.bars.v) == tension_side)
-    sigma = float(-res["stress"][in_face].min()) if in_face.any() else 0.0
-    e1, e2 = (res["eps_bottom"], res["eps_top"]) if res["sign"] > 0 else (res["eps_top"], res["eps_bottom"])
-    k2 = 0.5
-    if res["x"] <= 0 and e1 < 0:
-        a, c = -e1, -e2
-        k2 = (max(a, c) + min(a, c)) / (2 * max(a, c)) if max(a, c) > 0 else 0.5
-    spacing = (g.b - 2 * g.inner(face.phi)) / max(face.count - 1, 1)
-    out = crack_width(
-        sigma,
-        h=H,
-        d=d,
-        x=res["x"],
-        b=g.b,
-        area=face.area,
-        phi=face.phi,
-        cover=g.cover + g.link,
-        spacing=spacing,
-        fctm=conc.fctm,
-        ecm=conc.ecm,
-        k2=k2,
-    )
-    out["x_mm"] = round(res["x"])
+    out = {}
+    for name in faces:
+        face = getattr(cage, name)
+        v = (-1 if name == "bottom" else 1) * (H / 2 - g.inner(face.phi))
+        outer = np.isclose(sec.bars.v, v)
+        sigma = float(-res["stress"][outer].min()) if outer.any() else 0.0
+        one = math.pi * face.phi**2 / 4
+        rows = [
+            (g.inner(face.phi) + k * g.layer_gap(face.phi, g.dg), len(row) * one)
+            for k, row in enumerate(face.rows)
+        ]
+        d, area = layers_in_reach(H, res["x"], rows)
+        out[name] = crack_width(
+            sigma,
+            h=H,
+            d=d,
+            x=res["x"],
+            b=g.b,
+            area=area,
+            phi=face.phi,
+            cover=g.cover + g.link,
+            spacing=(g.b - 2 * g.inner(face.phi)) / max(face.count - 1, 1),
+            fctm=conc.fctm,
+            ecm=conc.ecm,
+            k2=strain_shape(res),
+        )
+        out[name]["x_mm"] = round(res["x"])
     return out
 
 
@@ -929,17 +943,15 @@ def crack_check(sec, g, cage: Cage, qp: pd.DataFrame, e_eff: float, conc) -> dic
     """Worst QP crack width at the top and bottom faces over the QP stations."""
     worst: dict[str, dict] = {}
     for _, r in qp.iterrows():
-        face_name = "bottom" if r["Mv"] >= 0 else "top"
-        face = cage.bottom if face_name == "bottom" else cage.top
-        c = face_crack(sec, g, face, float(r["N"]), float(r["Mv"]), e_eff, conc)
-        if face_name not in worst or c["wk"] > worst[face_name]["wk"]:
-            worst[face_name] = {
-                **c,
-                "combination": r["combination"],
-                "s": round(float(r["s"]), 2),
-                "N_kN": round(float(r["N"]), 1),
-                "M_kNm": round(float(r["Mv"]), 1),
-            }
+        for face, c in face_cracks(sec, g, cage, float(r["N"]), float(r["Mv"]), e_eff, conc).items():
+            if face not in worst or c["wk"] > worst[face]["wk"]:
+                worst[face] = {
+                    **c,
+                    "combination": r["combination"],
+                    "s": round(float(r["s"]), 2),
+                    "N_kN": round(float(r["N"]), 1),
+                    "M_kNm": round(float(r["Mv"]), 1),
+                }
     return worst
 
 
@@ -1035,8 +1047,25 @@ def link_design(
     for part, keys in (("governing", ("V_kN", "T_kNm")), ("horizontal", ("V_kN",))):
         for k in keys if part in out else ():
             out[part][k] = round(out[part][k] * aim, 1)
+    if "horizontal" in out:
+        out["horizontal"]["utilisation"] = round(out["horizontal"]["utilisation"] * aim, 3)
+    if "transverse_utilisation" in out:
+        out["transverse_utilisation"] = round(out["transverse_utilisation"] * aim, 3)
     out["notes"].append(f"Links designed for a utilisation of at most {aim:g}.")
     return out
+
+
+def _struts(use, cot_top: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """cot θ of each action set, the flattest strut up to ``cot_top`` that does not crush, and where even
+    45° crushes. ``use(cot)``: the part of the strut's strength used, V / VRd,max + T / TRd,max (6.29)."""
+    cot = np.array(cot_top, float)
+    ok = use(cot) <= 1
+    for c in np.linspace(2.5, 1.0, 31):
+        m = ~ok & (c <= cot_top + 1e-9) & (use(np.full_like(cot, c)) <= 1)
+        cot[m] = c
+        ok |= m
+    cot[~ok] = 1.0
+    return cot, ~ok
 
 
 def _link_design(
@@ -1058,7 +1087,8 @@ def _link_design(
     b, h = g.b, g.h
     ac = b * h
     nu1 = 0.6 * (1 - fck / 250)
-    d = h - max(g.inner(cage.top.phi), g.inner(cage.bottom.phi))
+    # To the centroid of each face's bars, all its layers.
+    d = h - max(g.centroid(cage.top, g.dg), g.centroid(cage.bottom, g.dg))
     z = 0.9 * d
     rho = min(cage.top.area, cage.bottom.area) / (b * d)
     notes = []
@@ -1085,14 +1115,7 @@ def _link_design(
         return 2 * nu1 * fcd * ak * tef / (cot + 1 / cot) / 1e6
 
     cot_top = pf.cot_max(N)  # 2.5, or the National Annex value in tension
-    cot = cot_top.copy()
-    ok = V / vmax(cot) + T / tmax(cot) <= 1
-    for c in np.linspace(2.5, 1.0, 31):
-        m = ~ok & (c <= cot_top) & (V / vmax(c) + T / tmax(c) <= 1)
-        cot[m] = c
-        ok |= m
-    crushed = ~ok
-    cot[crushed] = 1.0
+    cot, crushed = _struts(lambda c: V / vmax(c) + T / tmax(c), cot_top)
     # Per mm of beam: all vertical legs for V, each outer leg for T.
     asw_v = np.where(concrete_only, 0.0, V * 1e3 / (z * fywd * cot))
     at_leg = np.where(concrete_only, 0.0, T * 1e6 / (2 * ak * fywd * cot))
@@ -1102,20 +1125,34 @@ def _link_design(
     dh = b - g.inner(cage.side.phi if cage.side.count else cage.top.phi)
     rho_h = (cage.side.area + math.pi * cage.top.phi**2 / 4 + math.pi * cage.bottom.phi**2 / 4) / (h * dh)
     vrdc_h = np.where(N < 0, 0.0, _vrdc(fck, pf.gamma_c, h, dh, rho_h, sigma_cp))
-    ash = np.where(Vh > vrdc_h, Vh * 1e3 / (0.9 * dh * fywd * cot_top), 0.0) / 2  # per horizontal leg
-    ash += at_leg  # torsion acts on every side of the outer link
+    zh = 0.9 * dh
+
+    def vmax_h(cot):
+        return h * zh * nu1 * fcd / (cot + 1 / cot) / 1e3
+
+    cot_h, crushed_h = _struts(lambda c: Vh / vmax_h(c) + T / tmax(c), cot_top)
+    plain_h = Vh / np.maximum(vrdc_h, 1e-9) + T / trdc <= 1.0  # the concrete alone carries both (6.31)
+    # Per horizontal leg: half the shear, and the torsion that acts on every side of the outer link.
+    ash = np.where(plain_h, 0.0, Vh * 1e3 / (zh * fywd * cot_h) / 2 + T * 1e6 / (2 * ak * fywd * cot_h))
 
     # Transverse shear per metre (vertical legs spread over the width).
     ast_m2 = np.zeros(0)
+    strut_t = 0.0  # Vt / VRd,max
     if len(trans) and trans_bars:
         dt = trans_bars["d_mm"]
         rho_t = trans_bars["as_min_face"] / (1000 * dt)
         nt = trans["N"].to_numpy(float)
+
+        def _strut_t(c):
+            return 1000 * 0.9 * dt * nu1 * fcd / (c + 1 / c) / 1e3  # VRd,max, kN per m
+
         sig_t = np.minimum(nt * 1e3 / (1000 * h), 0.2 * fcd)
         vt = np.abs(trans["V"].to_numpy(float))
         vrdc_t = np.where(nt < 0, 0.0, _vrdc(fck, pf.gamma_c, 1000, dt, rho_t, sig_t))
         # mm² of vertical leg per mm along the beam per mm across
-        ast_m2 = np.where(vt > vrdc_t, vt * 1e3 / (0.9 * dt * fywd * pf.cot_max(nt)) / 1000, 0.0)
+        cot_t, _ = _struts(lambda c: vt / _strut_t(c), pf.cot_max(nt))
+        ast_m2 = np.where(vt > vrdc_t, vt * 1e3 / (0.9 * dt * fywd * cot_t) / 1000, 0.0)
+        strut_t = float((vt / _strut_t(cot_t)).max())
 
     rho_w_min = 0.08 * math.sqrt(fck) / fyk
     s_max = min(0.75 * d, 600.0)
@@ -1177,9 +1214,16 @@ def _link_design(
     util_v = np.where(concrete_only, V / np.maximum(vrdc, 1e-9) + T / trdc, V / vrds + T / trds_leg)
     util_v = np.maximum(util_v, V / vmax(cot) + T / tmax(cot))
     util_v = np.where(crushed, np.inf, util_v)
-    u = float(util_v.max()) if len(util_v) else 0.0
+    # The same links across the width, and spread over it for the transverse shear.
+    vrds_h = 2 * a_leg / s * zh * fywd * cot_h / 1e3
+    trds_h = a_leg / s * 2 * ak * fywd * cot_h / 1e6
+    util_h = np.where(plain_h, Vh / np.maximum(vrdc_h, 1e-9) + T / trdc, Vh / vrds_h + T / trds_h)
+    util_h = np.maximum(util_h, Vh / vmax_h(cot_h) + T / tmax(cot_h))
+    util_t = max(float(ast_m2.max()) * s * best["leg_gap_mm"] / a_leg, strut_t) if len(ast_m2) else 0.0
+    u = max(float(util_v.max()) if len(util_v) else 0.0, float(util_h.max()) if len(util_h) else 0.0, util_t)
+    crush = bool(crushed.any() or crushed_h.any() or strut_t > 1)
     gi = int(np.argmax(util_v)) if len(util_v) else None
-    if crushed.any():
+    if crush:
         notes.append(
             "The concrete strut crushes under shear and torsion: a larger section or concrete is needed."
         )
@@ -1195,7 +1239,7 @@ def _link_design(
             **({"leg_bars": [i + 1 for i in spread(pairs, legs)]} if pairs else {}),
         },
         "utilisation": round(u, 3) if math.isfinite(u) else None,
-        "passed": bool(math.isfinite(u) and u <= 1 + 1e-6) and not crushed.any(),
+        "passed": bool(math.isfinite(u) and u <= 1 + 1e-6) and not crush,
         "max_spacing_mm": round(s_max),
         "torsion_long_steel_mm2": round(asl_t),
         "notes": notes,
@@ -1215,8 +1259,14 @@ def _link_design(
         }
     if len(Vh):
         j = int(np.argmax(Vh))
-        out["horizontal"] = {"V_kN": round(float(Vh[j]), 1), "VRd_c_kN": round(float(vrdc_h[j]), 1)}
+        out["horizontal"] = {
+            "V_kN": round(float(Vh[j]), 1),
+            "VRd_c_kN": round(float(vrdc_h[j]), 1),
+            "VRd_max_kN": round(float(vmax_h(cot_h[j])), 1),
+            "utilisation": round(float(util_h.max()), 3),
+        }
     if len(ast_m2):
+        out["transverse_utilisation"] = round(util_t, 3)
         out["transverse_shear_needs_links"] = bool((ast_m2 > 0).any())
     return out
 
@@ -1276,25 +1326,35 @@ def transverse_design(beam, settings, g: Geometry, cage: Cage, uls: pd.DataFrame
         u = sec.utilisation(uls["N"].to_numpy(float), uls["M"].to_numpy(float)) if len(uls) else np.zeros(0)
         worst = {}
         for _, q in qp.iterrows():
-            face = "bottom" if q["M"] >= 0 else "top"
-            o = options[bi] if face == "bottom" else options[ti]
             res = sec.cracked(float(q["N"]), float(q["M"]), e_eff)
-            sig = float(-res["stress"][(np.sign(sec.bars.v) == (-1 if face == "bottom" else 1))].min())
-            c = crack_width(
-                sig,
-                h=h,
-                d=d_of(o[1], o[3]),
-                x=res["x"],
-                b=1000,
-                area=o[0],
-                phi=o[1],
-                cover=g.cover + g.link + long_phi,
-                spacing=o[2],
-                fctm=conc.fctm,
-                ecm=conc.ecm,
-            )
-            if face not in worst or c["wk"] > worst[face]["wk"]:
-                worst[face] = {**c, "combination": q["combination"], "M_kNm_per_m": round(float(q["M"]), 1)}
+            main = "bottom" if q["M"] >= 0 else "top"
+            # The whole depth in tension: the other face cracks too, and may hold fewer bars.
+            faces = [main] if res["x"] > 0 else [main, "top" if main == "bottom" else "bottom"]
+            for face in faces:
+                o = options[bi] if face == "bottom" else options[ti]
+                sig = float(-res["stress"][np.sign(sec.bars.v) == (-1 if face == "bottom" else 1)].min())
+                rows = [(h - d_of(o[1]) + k * pitch(o[1]), o[0] / o[3]) for k in range(o[3])]
+                d, area = layers_in_reach(h, res["x"], rows)
+                c = crack_width(
+                    sig,
+                    h=h,
+                    d=d,
+                    x=res["x"],
+                    b=1000,
+                    area=area,
+                    phi=o[1],
+                    cover=g.cover + g.link + long_phi,
+                    spacing=o[2],
+                    fctm=conc.fctm,
+                    ecm=conc.ecm,
+                    k2=strain_shape(res),
+                )
+                if face not in worst or c["wk"] > worst[face]["wk"]:
+                    worst[face] = {
+                        **c,
+                        "combination": q["combination"],
+                        "M_kNm_per_m": round(float(q["M"]), 1),
+                    }
         fail = None
         if len(u) and u.max() > 1:
             j = int(np.argmax(u))
@@ -1375,8 +1435,8 @@ def design_beam(
     conc = concrete(beam.concrete)
     fyk = REINFORCEMENT_GRADES[settings.reinforcement.grade]
     b = beam.width if beam.width is not None else round(lay.width * 1000)
-    g = Geometry(float(b), beam.depth, beam.cover, beam.link_diameter)
     dg = settings.piles.aggregate_size
+    g = Geometry(float(b), beam.depth, beam.cover, beam.link_diameter, dg)
     cl, sl = _laws(beam, settings)
     e_eff = conc.ecm / (1 + settings.cracking.creep_coefficient)
     supports = find_supports(lay, geometry, elements)
@@ -2070,9 +2130,8 @@ def _profile_qp(sec, g, cage, qp: pd.DataFrame, e_eff, conc, limits) -> list[dic
         u = 0.0
         for i in {rows["Mv"].idxmax(), rows["Mv"].idxmin()}:
             r = rows.loc[i]
-            face = "bottom" if r["Mv"] >= 0 else "top"
-            c = face_crack(sec, g, getattr(cage, face), float(r["N"]), float(r["Mv"]), e_eff, conc)
-            u = max(u, c["wk"] / limits[face])
+            for face, c in face_cracks(sec, g, cage, float(r["N"]), float(r["Mv"]), e_eff, conc).items():
+                u = max(u, c["wk"] / limits[face])
         out.append(
             {
                 "s": float(s),
@@ -2085,9 +2144,11 @@ def _profile_qp(sec, g, cage, qp: pd.DataFrame, e_eff, conc, limits) -> list[dic
 
 
 def beam_crack_terms(sec, g: Geometry, cage: Cage, n: float, mv: float, e_eff: float, conc, limits) -> dict:
-    """A QP set's crack width at its tension face (vertical bending, as the crack check)."""
-    face = "bottom" if mv >= 0 else "top"
-    c = face_crack(sec, g, getattr(cage, face), float(n), float(mv), e_eff, conc)
+    """A QP set's crack width at its tension face, the worse one when both are in tension (vertical
+    bending, as the crack check)."""
+    faces = face_cracks(sec, g, cage, float(n), float(mv), e_eff, conc)
+    face = max(faces, key=lambda f: faces[f]["wk"] / limits[f])
+    c = faces[face]
     out = crack_terms(c["wk"], limits[face], c["sigma_s"], c["sr_max"], c["x_mm"], g.h)
     return {**out, "face": face, "b_mm": g.b}
 
@@ -2101,9 +2162,8 @@ def beam_crack_bands(sec, g, cage, qp: pd.DataFrame, e_eff, conc, limits, lay: L
     for i, rows in qp.assign(k=k).groupby("k"):
         worst = 0.0
         for _, r in rows.iterrows():
-            face = "bottom" if r["Mv"] >= 0 else "top"
-            c = face_crack(sec, g, getattr(cage, face), float(r["N"]), float(r["Mv"]), e_eff, conc)
-            worst = max(worst, c["wk"] / limits[face])
+            for face, c in face_cracks(sec, g, cage, float(r["N"]), float(r["Mv"]), e_eff, conc).items():
+                worst = max(worst, c["wk"] / limits[face])
         out.append([*_band_at(lay, int(i)), round(worst, 3)])
     return out
 

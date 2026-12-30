@@ -4328,7 +4328,7 @@ function combiParts(w) {
   ];
 }
 
-const DWALL_CHECK = { bending: "bending with N", shear: "shear", crack_front: "front face crack width", crack_back: "back face crack width" };
+const DWALL_CHECK = { bending: "bending with N", shear: "shear", crack_front: "front face crack width", crack_back: "back face crack width", horizontal: "horizontal bars" };
 
 function alerts(res) {
   // Unsafe first, then close to the limit, then very safe.

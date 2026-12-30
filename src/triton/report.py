@@ -2996,7 +2996,7 @@ def _dwall(r: Report, w: dict) -> None:
                 z["back"]["wk_mm"],
                 z["shear"].get("V_kN_per_m"),
                 z["shear"].get("VRd_c_kN_per_m"),
-                *[dwall_fmt(z["util"][k]) for k in DWALL_CHECKS],
+                *[dwall_fmt(z["util"].get(k)) for k in DWALL_CHECKS],
                 dwall_fmt(z["uf"]),
             ]
             for z in d["zones"]

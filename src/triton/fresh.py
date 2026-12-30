@@ -14,7 +14,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from .furniture_inputs import costing_left_out
-from .project import BeamInput, CombiWallInput, PileInput, Project, Section, SlabInput
+from .project import BeamInput, CombiWallInput, DiaphragmWallInput, PileInput, Project, Section, SlabInput
 
 _SECTION_OWN = {
     "id",
@@ -92,6 +92,10 @@ SLAB_SECOND_PASS_RULE = "deck strips failing the check with both faces' bars get
 SLAB_Y_DEPTH_RULE = "the Y bars sit inside the X layer's largest bar, not their own size"
 PILE_LINKS_RULE = "pile links: pitch 100, 150 or 200; least link steel of the sizes that pass"
 BEAM_BARS_RULE = "beam bars: even, top as many as bottom; layers behind: same count, half or 2"
+PLATE_CHECK_RULE = (
+    "independent check: plate axis directions, bar depths of shear and punching, layers in cracks"
+)
+WALL_CHECK_RULE = "independent check: horizontal bars and shared nodes counted in the result"
 BEAM_N_RULE = "beam N: the peak node's own N x the design width, as the office sheets"
 
 
@@ -211,6 +215,12 @@ def fingerprint(project: Project, section: Section, workbook: dict[str, Any] | N
             value = [value, BEAM_BARS_RULE]
             # N with each peak moment is the node's own, not integrated (Ahmed, 2026-09-27).
             value = [value, BEAM_N_RULE]
+        if isinstance(element, SlabInput | BeamInput):
+            # The independent check of 2026-12-30 (which way the plates' axes point, the real bars' depth in
+            # shear and punching, layers in the crack width): decks and beams ask for a redesign once.
+            value = [value, PLATE_CHECK_RULE]
+        if isinstance(element, DiaphragmWallInput):
+            value = [value, WALL_CHECK_RULE]
         parts[name] = _hash([value, sorted(each.items())] if each else value)
     if project.approach is not None:
         rear = _rear_beam(section)

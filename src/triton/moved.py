@@ -41,7 +41,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from . import atomic, fresh
 from .alignment import combine_parts
-from .axes import infer_axes, sag_factor, set_signs, sign_setting
+from .axes import in_global_directions, infer_axes, needs_directions, sag_factor, set_signs, sign_setting
 from .design.grillage import Grid, Solver, Spring, actions, sample
 from .design.runner import run_section
 from .design.slabs import _map
@@ -275,11 +275,13 @@ def _moved_position(s: dict[str, Any], moves: list[PileMove]) -> tuple[float, fl
 
 def plate_signs(
     settings: Any, workbook: ImportResult, names: list[str], elements: dict[str, Any] | None = None
-) -> tuple[dict[str, dict[str, str] | None], dict[str, float], list[str]]:
-    """Local axes and the sagging factor of each plate, as the slab and beam designs read them."""
+) -> tuple[dict[str, dict[str, str] | None], dict[str, float], list[str], dict[str, dict[str, Any]]]:
+    """Local axes and the sagging factor of each plate, as the slab and beam designs read them, the notes
+    on them, and the axis findings by plate."""
     found = list(getattr(workbook, "axes", None) or [])
-    if settings.plate_positive_moment == "auto" and any(
-        a["kind"] == "plate" and a["element"] in names and "positive" not in a for a in found
+    if needs_directions(found, names) or (
+        settings.plate_positive_moment == "auto"
+        and any(a["kind"] == "plate" and a["element"] in names and "positive" not in a for a in found)
     ):
         found = infer_axes(workbook.elements())[0]
     axes = {a["element"]: a.get("local") for a in found}
@@ -288,7 +290,7 @@ def plate_signs(
     for n in names:
         sag[n], note = sag_factor(sign_setting(settings, (elements or {}).get(n)), signs.get(n))
         notes.append(f"{n}: {note}")
-    return axes, sag, notes
+    return axes, sag, notes, signs
 
 
 def changes(project: Project, section: Section, workbook: ImportResult, scenario: Scenario) -> dict[str, Any]:
@@ -476,7 +478,7 @@ def moved_workbook(
     col = {c: j for j, c in enumerate(combos)}
     sup = ch["supports"]
     names = [n for n, e in section.elements.items() if isinstance(e, SlabInput | BeamInput)]
-    axes, sag, sign_notes = plate_signs(project.design, workbook, names, section.elements)
+    axes, sag, sign_notes, found = plate_signs(project.design, workbook, names, section.elements)
     # Plaxis's moments are one tensor (M11 = sag·Mx, M12 = sag·Mxy) and its shears Q = s·div M, with s
     # read from the slab's own results.
     elements = workbook.elements()
@@ -485,7 +487,8 @@ def moved_workbook(
     s_q, notes = 1.0, []
     if ref is not None:
         cols = _map(axes.get(ref))
-        f = max((sh.frame for sh in elements[ref].values()), key=len)
+        sh = max(elements[ref].values(), key=lambda sh: len(sh.frame))
+        f = in_global_directions({"": sh}, found.get(ref))[""].frame
         held = np.array([[p["x"], p["y"]] for p in sup])
         s_q, r = shear_sign(f, cols, held)
         if r:
@@ -523,13 +526,17 @@ def moved_workbook(
         if name in names:
             f = f.copy()
             cols = _map(axes.get(name))
+            # The change is worked out along +X and +Y: a local axis that points the other way turns the
+            # sign of the twisting moment and of its own shear.
+            s1, s2 = (found.get(name) or {}).get("directions") or (1, 1)
+            way = {"Q_13": s1 * s_q * sag[name], "Q_23": s2 * s_q * sag[name]}
             x, y = f["X"].to_numpy(float), f["Y"].to_numpy(float)
             add = {
                 cols["Mx"]: sag[name] * sample(grid, delta["Mx"][..., j : j + 1], x, y)[:, 0],
                 cols["My"]: sag[name] * sample(grid, delta["My"][..., j : j + 1], x, y)[:, 0],
-                "M_12": sag[name] * sample(grid, delta["Mxy"][..., j : j + 1], x, y)[:, 0],
-                cols["Vx"]: s_q * sag[name] * sample(grid, delta["Qx"][..., j : j + 1], x, y)[:, 0],
-                cols["Vy"]: s_q * sag[name] * sample(grid, delta["Qy"][..., j : j + 1], x, y)[:, 0],
+                "M_12": s1 * s2 * sag[name] * sample(grid, delta["Mxy"][..., j : j + 1], x, y)[:, 0],
+                cols["Vx"]: way[cols["Vx"]] * sample(grid, delta["Qx"][..., j : j + 1], x, y)[:, 0],
+                cols["Vy"]: way[cols["Vy"]] * sample(grid, delta["Qy"][..., j : j + 1], x, y)[:, 0],
             }
             for c, v in add.items():
                 for cc in (c, f"{c}_min", f"{c}_max"):

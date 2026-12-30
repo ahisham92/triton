@@ -17,7 +17,7 @@ from ..alignment import (
     tag_part,
     trim_ends,
 )
-from ..axes import infer_axes, set_signs
+from ..axes import in_global_directions, infer_axes, needs_directions, set_signs
 from ..elements import ElementType
 from ..forces import scale_forces
 from ..geometry import elements_geometry, section_geometry
@@ -465,6 +465,12 @@ def _design(
         a["kind"] == "plate" and a["element"] in plates and "positive" not in a for a in found
     ):
         found = infer_axes(workbook.elements())[0]  # read before Triton read the sign
+    elif needs_directions(found, plates):
+        found = infer_axes(workbook.elements())[0]  # read before Triton read which way the axes point
+    if plates:
+        # Every plate as if its local axes pointed along +X and +Y, before anything is turned.
+        by_name = {a["element"]: a for a in found if a["kind"] == "plate"}
+        sheets = {n: in_global_directions(c, by_name.get(n)) if n in plates else c for n, c in sheets.items()}
     axes = {a["element"]: a.get("local") for a in found}
     signs = set_signs({a["element"]: a for a in found if a["kind"] == "plate"}, section.elements, settings)
     parts, alignment = line if plates else ([], {"parts": [], "points": []})

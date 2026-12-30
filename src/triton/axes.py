@@ -10,7 +10,9 @@ them to the geometry:
 * plates: Q_13 = dM_11/dx1 + dM_12/dx2 and Q_23 = dM_12/dx1 + dM_22/dx2. The
   gradients are fitted from neighbouring nodes in global coordinates, and the
   assignment of local 1 to a global axis that makes the shears fit is the one
-  the model uses. N_1 and N_2 act along the same local axes;
+  the model uses. N_1 and N_2 act along the same local axes. The signs in the same two
+  equations, with the compatibility of the curvatures, show whether each axis points along the
+  positive global axis or against it, which sets the sign of M_12, Q_12 and the shears;
 * vertical plates (walls) whose shears are too scattered to tell: the in-plane
   force that stays in compression and grows steadily with depth is the vertical one,
   and the vertical moment is the one that dies out at the free toe.
@@ -23,6 +25,7 @@ one kind disagree.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 import numpy as np
@@ -38,6 +41,8 @@ NEIGHBOURS = 16
 # Nodes up to which every pair is compared to find each node's neighbours (see _nearest).
 BRUTE_NODES = 6000
 GRID = 1.0  # m, cells the plate sign is read on
+DIRECTION_COMBOS = 4  # combinations the directions of a plate's local axes are read in
+POISSON = 0.2
 SUPPORT_CLEAR = 1.8  # m, cells this close to a pile or wall are left out of it
 WALLS = (ElementType.COMBI_WALL, ElementType.SHEET_PILE_WALL, ElementType.DIAPHRAGM_WALL)
 
@@ -276,6 +281,12 @@ def plate_axes(
     }
     if not vertical:
         out.update(plate_sign(combos, plane, plane.index(one), supports) or {})
+        out.update(
+            plate_directions(combos, plane, plane.index(one), supports)
+            or {"directions": [1, 1], "directions_clear": False}
+        )
+        if not clear:  # its axes are not sure, so neither is the way they point: the deck's, if it shows it
+            out.update({"directions": [1, 1], "directions_clear": False})
     return out
 
 
@@ -431,6 +442,178 @@ def plate_sign(
         "combinations read agree."
     )
     return {"positive": sign, "positive_clear": agree == len(votes), "sign_text": text}
+
+
+def plate_directions(
+    combos: dict[str, SheetData], plane: list[str], i: int, supports: np.ndarray | None = None
+) -> dict[str, Any] | None:
+    """Which way local 1 and local 2 point: along the positive global axes they run on, or against them.
+
+    M11 and M22 are the same either way, but the twisting moment M12 and the in-plane shear N12 change
+    sign when one of the two axes is reversed, and each shear changes sign with its own axis. Read from
+    the results in up to ``DIRECTION_COMBOS`` combinations, away from the supports, by two rules that
+    hold for any plate. Q13 = dM11/dx1 + dM12/dx2 and Q23 = dM22/dx2 + dM12/dx1 (equilibrium); and the
+    curvatures of one deflected surface agree, d(M11 - v M22)/dx2 = (1 + v) dM12/dx1 and
+    d(M22 - v M11)/dx1 = (1 + v) dM12/dx2 (compatibility, which needs no shear).
+    """
+    j = 1 - i
+    cols = ["M_11", "M_22", "M_12", "Q_13", "Q_23"]
+    usable = [
+        c
+        for c in sorted(combos)
+        if {*cols, *plane} <= set(combos[c].frame.columns) and len(combos[c].frame) >= 10
+    ]
+    if len(usable) > DIRECTION_COMBOS:
+        at = np.linspace(0, len(usable) - 1, DIRECTION_COMBOS).round().astype(int)
+        usable = [usable[k] for k in at]
+    rows = []
+    for c in usable:
+        f = combos[c].frame
+        f = f.drop_duplicates("Node") if "Node" in f.columns else f
+        if len(f) < 10:
+            continue
+        g = _gradients(f[plane].to_numpy(float), f, cols[:3])
+        m11, m22, m12 = g["M_11"], g["M_22"], g["M_12"]
+        r = np.column_stack(
+            [
+                f["Q_13"].to_numpy(float),
+                f["Q_23"].to_numpy(float),
+                m11[:, i],
+                m12[:, j],
+                m22[:, j],
+                m12[:, i],
+                m11[:, j] - POISSON * m22[:, j],
+                m22[:, i] - POISSON * m11[:, i],
+            ]
+        )
+        if supports is not None and len(supports):
+            su, sv = supports[:, "XYZ".index(plane[i])], supports[:, "XYZ".index(plane[j])]
+            far = _far_from(f[plane[i]].to_numpy(float), f[plane[j]].to_numpy(float), su, sv, SUPPORT_CLEAR)
+            if far.sum() >= 10:
+                r = r[far]
+        rows.append(r)
+    if not rows:
+        return None
+    r = np.concatenate(rows)
+    r = r[np.isfinite(r).all(1)]
+    if len(r) < 10:
+        return None
+
+    def corr(a: np.ndarray, b: np.ndarray) -> float:
+        if np.ptp(a) < 1e-9 or np.ptp(b) < 1e-9:
+            return 0.0
+        return float(np.nan_to_num(_corr(a, b)))
+
+    bent = (corr(r[:, 6], r[:, 5]) + corr(r[:, 7], r[:, 3])) / 2
+    fits = {}
+    for s1 in (1, -1):
+        for s2 in (1, -1):
+            t = s1 * s2
+            fits[s1, s2] = (
+                corr(s1 * r[:, 0], r[:, 2] + t * r[:, 3]) + corr(s2 * r[:, 1], r[:, 4] + t * r[:, 5])
+            ) / 2
+    best, second = sorted(fits, key=fits.get, reverse=True)[:2]
+    # The shears choose; the curvatures confirm a choice the shears make narrowly, or put it in doubt.
+    lead, agree = fits[best] - fits[second], best[0] * best[1] * bent
+    clear = fits[best] >= CLEAR and (lead >= MARGIN if agree > -MARGIN else lead >= 2 * MARGIN)
+    clear = clear or (fits[best] >= CLEAR and lead > 0 and agree >= MARGIN)
+    return {
+        "directions": list(best) if clear else [1, 1],
+        "directions_clear": bool(clear),
+        "directions_fit": round(fits[best], 2),
+    }
+
+
+def _directions_text(a: dict[str, Any], source: str | None = None) -> str:
+    s1, s2 = a["directions"]
+    one, two = a["local"]["1"], a["local"]["2"]
+    if not a["directions_clear"]:
+        return (
+            f"Which way local 1 and 2 point could not be read, so they are taken along +{one} and +{two} "
+            "(this sets the sign of the twisting moment and the shears only)."
+        )
+    said = (
+        f"Local 1 points along {'+' if s1 > 0 else '-'}{one} and local 2 along {'+' if s2 > 0 else '-'}{two}"
+    )
+    said += f", as in {source}." if source else ", as the shears and the twisting moment fit."
+    if s1 * s2 < 0:
+        said += " M12 and N12 change sign when they are read in the global axes."
+    return said
+
+
+def _share_directions(found: list[dict[str, Any]], issues: list[Issue], corner: bool) -> None:
+    """A plate whose own results do not show which way its axes point takes the largest plate's that do;
+    clear plates that disagree get a warning, and so do plates of a corner berth none of them can tell:
+    an inclined part cannot be turned without the sign of the twisting moment."""
+    plates = [a for a in found if a.get("directions")]
+    told = [a for a in plates if a["directions_clear"]]
+    for a in plates:
+        same = [t for t in told if t["local"] == a["local"]]
+        if not a["directions_clear"] and same:
+            src = max(same, key=lambda t: t.get("nodes", 0))
+            a["directions"], a["directions_clear"] = list(src["directions"]), True
+            a["directions_from"] = src["element"]
+        a["text"] += " " + _directions_text(a, a.get("directions_from"))
+    lost = [a["element"] for a in plates if not a["directions_clear"]]
+    if corner and lost:
+        issues.append(
+            Issue(
+                Severity.WARNING,
+                "plate_directions_unclear",
+                f"{', '.join(lost)}: the results do not show which way the plates' local axes point, so they "
+                "are taken along +X and +Y. The moments of an inclined part depend on it: check in the "
+                "Plaxis model that local 1 and 2 point that way.",
+            )
+        )
+    seen = {(a["local"]["1"], *a["directions"]) for a in told}
+    if len(seen) > 1:
+        desc = "; ".join(
+            f"{a['element']}: local 1 {'+' if a['directions'][0] > 0 else '-'}{a['local']['1']}, local 2 "
+            f"{'+' if a['directions'][1] > 0 else '-'}{a['local']['2']}"
+            for a in told
+        )
+        issues.append(
+            Issue(
+                Severity.WARNING,
+                "plate_directions_differ",
+                f"The plates' local axes do not all point the same way ({desc}). Each is designed with its "
+                "own; check them in the Plaxis model.",
+            )
+        )
+
+
+def needs_directions(found: list[dict[str, Any]], names: Any) -> bool:
+    """Whether a workbook was checked before Triton read which way the plates' axes point."""
+    walls = {t.value for t in WALLS}
+    return any(
+        a["kind"] == "plate"
+        and a.get("type") not in walls
+        and a["element"] in names
+        and "directions" not in a
+        for a in found
+    )
+
+
+def in_global_directions(combos: dict[str, SheetData], found: dict[str, Any] | None) -> dict[str, SheetData]:
+    """A plate's results as if its local axes pointed along the positive global axes they run on, which
+    is what every rotation and torsion formula after this assumes: M12 and N12 change sign when one axis
+    is reversed, and each shear with its own axis. The moments M11, M22 and forces N1, N2 stay."""
+    s1, s2 = (found or {}).get("directions") or (1, 1)
+    flip = {"M_12": s1 * s2, "Q_12": s1 * s2, "Q_13": s1, "Q_23": s2}
+    flip = {c: s for c, s in flip.items() if s < 0}
+    if not flip:
+        return combos
+    out = {}
+    for name, sheet in combos.items():
+        f = sheet.frame.copy()
+        for c in flip:
+            lo, hi = f"{c}_min", f"{c}_max"
+            if c in f.columns:
+                f[c] = -f[c]
+            if lo in f.columns and hi in f.columns:
+                f[lo], f[hi] = -f[hi], -f[lo]
+        out[name] = replace(sheet, frame=f)
+    return out
 
 
 def _supports(elements: dict[str, dict[str, SheetData]], specs: dict[str, Any], name: str) -> np.ndarray:
@@ -629,6 +812,7 @@ def infer_axes(elements: dict[str, dict[str, SheetData]]) -> tuple[list[dict[str
                         )
                     )
     _share_sign(found, issues)
+    _share_directions(found, issues, corner)
     # Elements of one type should agree (all piles bending mainly about the same local axis, all decks alike).
     by_type: dict[str, dict[str, list[str]]] = {}
     for a in found:

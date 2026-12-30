@@ -210,8 +210,11 @@ def test_designs_without_joints_keep_their_fingerprint():
     # and more bars where the check with both faces fails.)
     assert before["Deck"] == fresh._hash(
         [
-            [[[own, fresh.SLAB_BARS_RULE], fresh.SLAB_ADSEC_RULE], fresh.SLAB_SECOND_PASS_RULE],
-            fresh.SLAB_Y_DEPTH_RULE,
+            [
+                [[[own, fresh.SLAB_BARS_RULE], fresh.SLAB_ADSEC_RULE], fresh.SLAB_SECOND_PASS_RULE],
+                fresh.SLAB_Y_DEPTH_RULE,
+            ],
+            fresh.PLATE_CHECK_RULE,
         ]
     )
     with_joint = _deck_section(slab=[SlabJoint(at=-2.0)])
