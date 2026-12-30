@@ -93,6 +93,10 @@ class View:
         self.items: list[dict[str, Any]] = []
         self.caption: list[str] = []
         self.base, self.base_text = base, base_text
+        # Sheets (sheets.py): views of one ``group`` share sheets, in order; ``stack``: under the view before
+        # it (in the same column) rather than beside it, as a pile's sections sit beside its elevation.
+        self.group = ""
+        self.stack = False
         self._done = False
 
     def sub(self) -> View:
@@ -226,6 +230,7 @@ class View:
             return
         self._done = True
         s = self.scale
+        n0 = len(self.items)
         if self.base is not None:
             bx, by = self.base
             r = 1.5 * s
@@ -233,11 +238,18 @@ class View:
             self.line("zones", (bx - 2 * r, by), (bx + 2 * r, by))
             self.line("zones", (bx, by - 2 * r), (bx, by + 2 * r))
             self.text((bx + 2 * r, by + r), "BP", 0.8)
-        x0, y0, x1, y1 = box(self.items)
+        for it in self.items[n0:]:
+            it["role"] = "bp"  # for copying in CAD; left off the sheets
+        x0, y0, x1, y1 = box(self.items[:n0])
         m = 5 * s
         x0, y0, x1, y1 = x0 - m, y0 - m, x1 + m, y1 + m
         self.rect("zones", (x0, y0), (x1, y1))
+        self.items[-1]["role"] = "frame"
+        n1 = len(self.items)
         self.title((x0, y0 - 5 * s), self.heading.upper().replace(": ", " - "))
+        for it in self.items[n1:]:
+            it["role"] = "title"
+        n1 = len(self.items)
         lines = [(c, 0.9) for c in self.caption]
         if self.base is not None:
             lines.append(
@@ -248,6 +260,8 @@ class View:
             y -= TEXT_MM * size * s
             self.text((x0, y), words, size)
             y -= 0.8 * TEXT_MM * s
+        for it in self.items[n1:]:
+            it["role"] = "caption"
 
     def as_dict(self) -> dict[str, Any]:
         self.finish()
@@ -258,6 +272,8 @@ class View:
             "scale": self.scale,
             "base": _pt(self.base) if self.base is not None else None,
             "caption": self.caption,
+            "group": self.group or self.element,
+            "stack": self.stack,
             "box": box(self.items),
             "items": self.items,
         }
