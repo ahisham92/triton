@@ -717,10 +717,102 @@ def plan_geometry(
             entry = {**g, "key": key, "part": part.name}
             if part.turned:
                 entry["turn"] = {"deg": part.rotation, "pivot": list(part.pivot)}
+            if outline := _part_outline(elements.get(g["element"], {}), parts, part, g["box"]):
+                entry["outline"] = outline
             boxes.setdefault(g["element"], []).append(entry)
     out = []
     for g in geometry:
         out.extend(boxes.get(g["element"], [g]) if "box" in g and g.get("type") not in WALL_PLATES else [g])
+    return out
+
+
+def _part_outline(
+    combos: dict[str, SheetData], parts: list[Part], part: Part, box: dict[str, list[float]]
+) -> list[list[float]] | None:
+    """The real plan shape of a plate's part, in the part's turned frame, corners in order round it: the
+    box is wider where the part meets the next one on the line halving the corner, or where the model
+    ends askew to it. None when the part fills its box."""
+    frames = [s.frame for s in combos.values() if {"X", "Y"} <= set(s.frame.columns)]
+    if not frames:
+        return None
+    xy = np.unique(np.concatenate([f[["X", "Y"]].to_numpy(float) for f in frames]).round(3), axis=0)
+    # The nodes just over the line too, so the parts meet on it with no gap between.
+    ways = []
+    for i in range(1, len(parts)):
+        a, b = parts[i - 1], parts[i]
+        n = np.subtract(a.end, a.start) / max(a.length, 1e-9) + np.subtract(b.end, b.start) / max(
+            b.length, 1e-9
+        )
+        n = n / max(float(np.hypot(*n)), 1e-9)
+        if part.index in (i - 1, i):
+            ways.append((n if part.index == i else -n, np.array(b.start)))
+    own, keep = np.ones(len(xy), bool), np.ones(len(xy), bool)
+    for n, c in ways:
+        own &= (xy - c) @ n >= 0
+        keep &= (xy - c) @ n >= -EDGE_REACH
+    # Of those, only the ones within the part's own width: past the corner the quay face turns away.
+    width = rotate_points(part, xy[:, 0], xy[:, 1])[0]
+    if own.any():
+        keep &= (width >= width[own].min() - 0.01) & (width <= width[own].max() + 0.01)
+    poly = _hull(xy[keep])
+    for n, c in ways:
+        poly = _clip(poly, n, c)
+    if len(poly) < 3:
+        return None
+    area = 0.5 * abs(sum(_cross(p, q) for p, q in zip(poly, np.roll(poly, -1, axis=0), strict=True)))
+    if area > 0.98 * (box["X"][1] - box["X"][0]) * (box["Y"][1] - box["Y"][0]):
+        return None
+    x, y = rotate_points(part, poly[:, 0], poly[:, 1])
+    return [[round(float(a), 3), round(float(b), 3)] for a, b in zip(x, y, strict=True)]
+
+
+EDGE_REACH = 1.5  # m: how far over the line halving a corner a part's plan outline looks for nodes
+
+
+def _hull(p: np.ndarray) -> np.ndarray:
+    """The convex outline of plan points, anticlockwise."""
+    pts = sorted(map(tuple, p))
+    if len(pts) < 3:
+        return np.array(pts, float).reshape(-1, 2)
+
+    def half(seq: list) -> list:
+        out: list = []
+        for q in seq:
+            while len(out) > 1 and _cross(np.subtract(out[-1], out[-2]), np.subtract(q, out[-1])) <= 1e-9:
+                out.pop()
+            out.append(q)
+        return out[:-1]
+
+    return np.array(half(pts) + half(pts[::-1]), float)
+
+
+def _clip(poly: np.ndarray, n: np.ndarray, c: np.ndarray) -> np.ndarray:
+    """The part of a convex outline on the side of the line through ``c`` that ``n`` points to."""
+    out = []
+    for p, q in zip(poly, np.roll(poly, -1, axis=0), strict=True):
+        dp, dq = float((p - c) @ n), float((q - c) @ n)
+        if dp >= 0:
+            out.append(p)
+        if dp * dq < 0:
+            out.append(p + (q - p) * dp / (dp - dq))
+    return np.array(out, float).reshape(-1, 2)
+
+
+def wall_lines(
+    geometry: list[dict[str, Any]], elements: dict[str, dict[str, SheetData]]
+) -> list[dict[str, Any]]:
+    """The 3D view's geometry with the plan line of each plate wall that is not square to the axes: a
+    corner berth's sheet pile wall turns with the quay, so the box round it is not where it stands."""
+    out = []
+    for g in geometry:
+        box = g.get("box")
+        if g.get("type") in WALL_PLATES and box and min(b - a for a, b in (box["X"], box["Y"])) >= 0.05:
+            frames = [s.frame for s in elements.get(g["element"], {}).values()]
+            xy = [f[["X", "Y"]].to_numpy(float) for f in frames if {"X", "Y"} <= set(f.columns)]
+            line = fit_alignment(np.concatenate(xy).round(3)) if xy else []
+            if len(line) >= 2:
+                g = {**g, "plan": [[round(v, 3) for v in q] for q in line]}
+        out.append(g)
     return out
 
 

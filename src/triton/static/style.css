@@ -138,13 +138,33 @@ table.sets td { white-space: nowrap; }
 .chart .peak { fill: var(--err); stroke: var(--panel); stroke-width: 2; }
 .chart .peak.out { fill: var(--panel); stroke: var(--err); }
 .view3d { position: relative; }
-.view3d canvas { width: 100%; display: block; cursor: grab; touch-action: none; border-radius: 8px; background: var(--bg); }
+.view3d canvas { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; border-radius: 8px; background: var(--bg); }
+.view3d canvas:active { cursor: grabbing; }
+.v3d-stage { position: relative; height: var(--v3d-h, 460px); }
+.v3d-tools { position: absolute; top: 8px; right: 8px; display: flex; flex-direction: column; gap: 4px; }
+.v3d-tools button { width: 34px; height: 34px; padding: 0; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--panel); color: var(--text); opacity: .92; }
+.v3d-tools button[hidden] { display: none; }
+.v3d-tools button:hover { border-color: var(--accent); color: var(--accent); }
+.v3d-tools button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+.v3d-cut { position: absolute; left: 88px; right: 12px; bottom: 10px; display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; padding: 6px 10px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--panel); font-size: 13px; }
+.v3d-cut[hidden] { display: none; }
+.v3d-cut input[type="range"] { flex: 1 1 120px; min-width: 90px; margin: 0; }
+.v3d-cut select { font-size: 13px; padding: 3px 6px; width: auto; }
+.v3d-cut button { padding: 3px 8px; font-size: 13px; }
+.v3d-cut output { min-width: 64px; font-variant-numeric: tabular-nums; }
+.view3d.full { position: fixed; inset: 0; z-index: 60; background: var(--panel); padding: 10px 12px calc(10px + env(safe-area-inset-bottom)); display: flex; flex-direction: column; }
+.view3d.full .v3d-stage { flex: 1; height: auto; min-height: 0; }
+.view3d.full .v3d-legend { max-height: 22vh; overflow-y: auto; }
+html.v3d-full { overflow: hidden; }
+
 .v3d-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; }
 .v3d-bar button { padding: 4px 10px; font-size: 13px; }
-.v3d-tip { position: absolute; pointer-events: none; background: var(--panel); border: 1px solid var(--line);
-  border-radius: 6px; padding: 4px 8px; font-size: 12px; max-width: 260px; box-shadow: 0 2px 8px rgba(0,0,0,.12); }
+.v3d-tip { position: absolute; z-index: 2; pointer-events: none; background: var(--panel); border: 1px solid var(--line);
+  border-radius: 8px; padding: 6px 10px; font-size: 12.5px; line-height: 1.4; width: max-content; max-width: min(280px, 80%); box-shadow: 0 4px 14px rgba(0,0,0,.16); }
 .v3d-layout { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 16px; align-items: start; }
-@media (max-width: 800px) { .v3d-layout { grid-template-columns: 1fr; } }
+@media (max-width: 800px) { .v3d-layout { grid-template-columns: minmax(0, 1fr); } }
 .v3d-side h3 { font-size: 15px; margin: 16px 0 6px; }
 .v3d-picks { display: flex; flex-direction: column; gap: 4px; }
 .v3d-picks button { display: flex; align-items: center; gap: 8px; text-align: left; width: 100%; }
@@ -317,6 +337,18 @@ button.small { padding: 3px 10px; font-size: 13px; }
 .v3d-waters { display: inline-flex; flex-wrap: wrap; gap: 6px; }
 .v3d-mode { display: inline-flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
 .v3d-mode select { font-size: 13px; padding: 3px 6px; }
+.v3d-levels { position: relative; }
+.v3d-levels summary { cursor: pointer; font-size: 13px; color: var(--accent); }
+.v3d-levels .v3d-waters { padding: 4px 0; }
+.v3d-note { margin-top: 8px; padding: 8px 10px; border-left: 3px solid #d97706; border-radius: 6px; background: var(--warn-bg); font-size: 13px; line-height: 1.45; max-width: 640px; }
+@media (max-width: 700px) {
+  .v3d-stage { height: min(var(--v3d-h, 460px), 66vh); }
+  .v3d-site { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 4px; }
+  .v3d-site > * { flex: none; white-space: nowrap; }
+  .v3d-mode { margin-left: 0; }
+  .v3d-tools button { width: 40px; height: 40px; }
+  .v3d-cut { left: 8px; right: 56px; }
+}
 .tension-legend p { margin: 4px 0 0; }
 .factor-sheets { width: 100%; border-collapse: collapse; font-size: 13px; }
 .factor-sheets th, .factor-sheets td { padding: 6px 8px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
