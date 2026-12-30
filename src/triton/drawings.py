@@ -701,6 +701,7 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
                 "bar_top_m": c["bar_top_m"],
                 "bar_length_m": c["bar_length_m"],
                 "leg_m": c.get("leg_m") or 0.0,
+                "short_m": c.get("short_m") or 0.0,
             }
             for r, c in zip(runs[0]["rows"], conn["rows"], strict=True)
         ]
@@ -764,7 +765,18 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
     # A head under the host's soffit (the pile's design and its connection disagree on the levels) is drawn
     # where the data has it: the gap shows, and the drawing says to check it.
     gap = soffit - y_head if host_name and soffit - y_head > 25.0 else 0.0
+    # A combi wall's infill stops with its tube: at the host's soffit when no king pile top level is set (as
+    # its king pile elevation draws it). Its design's top inside the host (``high`` over the soffit) is said.
+    tube = p.get("tube") if infill else None
+    high = (
+        y_head - soffit
+        if tube and not tube.get("top_level_set") and host_name and y_head > soffit + 25.0
+        else 0.0
+    )
+    y_top = y_head - high  # the pile's (the infill's) concrete drawn up to here
     warn = f"CHECK: {HEAD} {_mm(gap)} BELOW SOFFIT" if gap else ""  # over the host, on the left
+    if high:
+        warn = "CHECK: KING PILE TOP LEVEL NOT SET"
     joints_all = [j for j in p.get("construction_joints") or [] if j.get("level_m") is not None]
     joints = [j for j in joints_all if y_toe - 1 <= j["level_m"] * 1000 <= max(y_head, soffit) + 1]
 
@@ -822,7 +834,7 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
         v.line("concrete", (D / 2, soffit), (w, soffit))
     v.line("concrete", (-w, cap_top), (w, cap_top))
     # Its break lines at mid-height, or clear of a level marked inside it.
-    inside = sorted(y for y in [y_head] + [j["level_m"] * 1000 for j in joints] if soffit < y < cap_top)
+    inside = sorted(y for y in [y_top] + [j["level_m"] * 1000 for j in joints] if soffit < y < cap_top)
     ym = (soffit + cap_top) / 2
     if any(abs(y - ym) < 4.5 * s for y in inside):
         edges = [soffit] + inside + [cap_top]
@@ -836,10 +848,10 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
         v.line("concrete", (x, ym + 3 * s), (x, cap_top))
     v.text((-w, cap_top + 1.0 * s), host)
     # The pile, from its toe to its head (into the host, or short of it), and its bars.
-    vline("concrete", -D / 2, y_toe, y_head)
-    vline("concrete", D / 2, y_toe, y_head)
+    vline("concrete", -D / 2, y_toe, y_top)
+    vline("concrete", D / 2, y_toe, y_top)
     v.line("concrete", (-D / 2, Y(y_toe)), (D / 2, Y(y_toe)))
-    v.line("concrete", (-D / 2, y_head), (D / 2, y_head))
+    v.line("concrete", (-D / 2, y_top), (D / 2, y_top))
     for key, x, yb, yt, end in seen:
         vline(key, x, yb, yt)
         if end is not None:
@@ -865,7 +877,7 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
         if not sp or zt is None or zb is None or zt <= zb:
             continue
         zones.append((sp, zt * 1000, zb * 1000))
-        y, yb = zt * 1000, zb * 1000
+        y, yb = (min(zt * 1000, y_top) if high else zt * 1000), zb * 1000
         while y - sp / 2 >= yb - 1e-6 and lines < 4000:
             if not (brk and y > lo and y - sp / 2 < hi):
                 v.line("spiral", (-r, Y(y)), (r, Y(y - sp / 2)))
@@ -890,7 +902,9 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
     # ("+2.06 CD") over the line and what it is under it; marks close together keep their words apart
     # (over the line, under it, or further out).
     levels: dict[int, list[str]] = {}
-    if head is not None:
+    if high:  # the infill and its tube stop at the soffit
+        levels[round(y_top)] = ["TOP OF TUBE", f"{host_name.upper()} SOFFIT"]
+    elif head is not None:
         levels[round(y_head)] = [HEAD]
     levels.setdefault(round(y_toe), []).append(TOE)
     if gap:
@@ -1035,8 +1049,13 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
             n = sum(r["count"] for r in rs)
             length = max(r["bar_length_m"] for r in rs) * 1000
             legs = max((r.get("leg_m") or 0.0) for r in rs) * 1000
+            short = max((r.get("short_m") or 0.0) for r in rs) * 1000  # under the host's top bars
             count = f"{n}ø{_mm(d)}"
-            words = f"L= {_mm(length)}" + (f" (L-BAR, LEG {_mm(legs)})" if legs else "")
+            words = (
+                f"L= {_mm(length)}"
+                + (f" (L-BAR, LEG {_mm(legs)})" if legs else "")
+                + (f" ({_mm(short)} SHORT OF ANCHORAGE)" if short >= 0.5 else "")
+            )
             half = max(wide(count), wide(words)) / 2
             a, b = max(pieces, key=lambda pc: pc[1] - pc[0])
             ym = (a + b) / 2
@@ -1059,18 +1078,39 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
             v.text((x - 0.6 * s, ym - wide(words) / 2), words, 1.0, 90)
     v.dim((-D / 2, Y(y_toe)), (D / 2, Y(y_toe)), -4 * s, f"ø{_mm(D)}")
     n = p.get("count") or 1
-    caption = [f"{n} No. ø{_mm(D)} {'infills' if infill else 'piles'}, cover {_mm(cover)}"]
+    kind = "infills" if infill else "piles"
+    caption = [f"{n} No. ø{_mm(D)} {kind}, cover {_mm(cover)}"]
     if conn:
+        # Every pile counted: the group drawn, the others' top bars (their L legs, any shortfall), the rest.
         caption.append(
             f"Top bars into the {conn['host']}: "
             + ("L bars, legs turned outwards" if conn.get("shape") == "L" else "straight")
-            + (f" ({groups[0]['count']} of the piles)" if len(groups) > 1 else "")
+            + (f" ({groups[0]['count']} of the {n} {kind})" if groups[0]["count"] < n else "")
         )
         for g_ in groups[1:]:
             ls = ", ".join(
-                f"{r['count']}ø{r['diameter_mm']} L={_mm(r['bar_length_m'] * 1000)}" for r in g_["rows"]
+                f"{r['count']}ø{_mm(r['diameter_mm'])} L={_mm(r['bar_length_m'] * 1000)}"
+                + (f" leg {_mm(r['leg_m'] * 1000)}" if (r.get("leg_m") or 0) > 0 else "")
+                + (f" ({_mm(r['short_m'] * 1000)} short)" if (r.get("short_m") or 0) > 0 else "")
+                for r in g_["rows"]
+                if r.get("bar_length_m") is not None
             )
-            caption.append(f"{g_['count']} piles into the {g_['host']} ({g_['shape']}): top bars {ls}")
+            shape = "L bars" if g_["shape"] == "L" else "straight"
+            caption.append(f"{g_['count']} of the {n} {kind} into the {g_['host']} ({shape}): top bars {ls}")
+        rest = len(p.get("positions") or []) - sum(g_["count"] for g_ in groups)  # with no connection
+        if rest > 0:
+            caption.append(
+                f"{rest} of the {n} {kind}: no deck or beam found over the head in the model, top bars to"
+                " be detailed (see the pile layout plan)"
+            )
+        if _short_words(conn):
+            caption.append(_short_words(conn))
+    if high:
+        caption.append(
+            f"CHECK: no king pile top level is set, so the infill was designed up to {_f(y_head / 1000)},"
+            f" {_mm(high)} above the {host_name} soffit {_f(soffit / 1000)}: drawn to the soffit, where the"
+            " tube and the spiral stop (set the king pile top level on the element)"
+        )
     if gap:
         caption.append(
             f"CHECK: the {HEAD.lower()} {_f(y_head / 1000)} is {_mm(gap)} below the {host_name} soffit "
@@ -1199,6 +1239,10 @@ def _combi_views(p: dict[str, Any]) -> list[View]:
         notes.append("Front beam soffit not in the results: the tube is drawn up to the pile head")
     else:
         return []
+    # The host is drawn where its connection has it, the tube's top where the element has it: they can
+    # differ (a king pile top level set), a tube top under the soffit (``gap``, mm) to be checked.
+    base = soffit if soffit is not None else top
+    gap = (base - top) * 1000 if base - top > 0.025 else 0.0
     bottom = t.get("infill_bottom_m")
     if bottom is None:
         bottom = min(r["bottom_m"] for r in runs)
@@ -1255,9 +1299,9 @@ def _combi_views(p: dict[str, Any]) -> list[View]:
             (_combi_dashed if dashed else View.line)(v, layer, (x, Y(a)), (x, Y(b)))
 
     bar_top = max((r["bar_top_m"] for run in runs for r in run["rows"]), default=top)
-    if beam_top is None or beam_top <= top:
+    if beam_top is None or beam_top <= base:
         beam_top = None
-    cap_top = beam_top if beam_top is not None else max(bar_top + 0.15, top + 1.5)
+    cap_top = beam_top if beam_top is not None else max(bar_top + 0.15, base + 1.5)
     height = (Y(cap_top) - Y(toe_draw)) / 50
     scale = 50 if height <= COMBI_MAX_HEIGHT_MM else 100
     el = p["element"]
@@ -1276,10 +1320,14 @@ def _combi_views(p: dict[str, Any]) -> list[View]:
     # Drawn to mid-way to the next king pile (no further than 2 m past the tube).
     half = min(max(R + 300.0, spacing * 500 if spacing else R + 900.0), R + 2000.0)
 
-    # The front beam over the tube, broken off at mid-span each side.
-    yb, yt = Y(top), Y(cap_top)
-    v.line("concrete", (-half, yb), (-R, yb))
-    v.line("concrete", (R, yb), (half, yb))
+    # The front beam over the tube, broken off at mid-span each side; a tube short of its soffit closed.
+    yb, yt = Y(base), Y(cap_top)
+    if gap:
+        v.line("concrete", (-half, yb), (half, yb))
+        v.line("concrete", (-R, Y(top)), (R, Y(top)))
+    else:
+        v.line("concrete", (-half, yb), (-R, yb))
+        v.line("concrete", (R, yb), (half, yb))
     v.line("concrete", (-half, yt), (half, yt))
     for sx in (-1, 1):
         x, ym = sx * half, (yb + yt) / 2
@@ -1289,6 +1337,13 @@ def _combi_views(p: dict[str, Any]) -> list[View]:
         v.line("concrete", (x - sx * 120, ym + 50), (x, ym + 150))
         v.line("concrete", (x, ym + 150), (x, yt))
     v.text((-half, yt + 1.0 * s), f"{host.upper()} (SEE ITS SECTION)", 0.8)
+    unset = not t.get("top_level_set") and head is not None and head > base + 0.025  # designed into the host
+    short = _short_words(conn) if conn else ""
+    warns = [f"CHECK: TOP OF TUBE {_mm(gap)} BELOW SOFFIT"] if gap else []
+    warns += ["CHECK: INFILL BARS SHORT OF ANCHORAGE"] if short else []
+    warns += ["CHECK: KING PILE TOP LEVEL NOT SET"] if unset else []
+    for k, words in enumerate(warns):  # over the host's name
+        v.text((-half, yt + 1.0 * s + 0.8 * h + 0.6 * h + k * 1.4 * h), words)
     # The tube: both faces of its wall each side, from the soffit to the toe.
     for x in sorted({-R, -Ri, Ri, R}):
         if x:
@@ -1372,7 +1427,13 @@ def _combi_views(p: dict[str, Any]) -> list[View]:
 
     if beam_top is not None:
         mark(beam_top, ["TOP OF " + host.upper()], -half)
-    mark(top, ["TOP OF TUBE", f"{host.upper()} SOFFIT"], -half)
+    if abs(base - top) < 0.005:
+        mark(top, ["TOP OF TUBE", f"{host.upper()} SOFFIT"], -half)
+    elif abs(base - top) < 0.15:  # close: one mark, the soffit's level in its words
+        mark(top, ["TOP OF TUBE", f"{host.upper()} SOFFIT {base:+.2f}"], -half)
+    else:
+        mark(base, [f"{host.upper()} SOFFIT"], -half)
+        mark(top, ["TOP OF TUBE"], -R)
     if sp and sp_toe is not None and sp_toe < top:
         mark(sp_toe, ["TOE OF SHEET PILES"], -half)
     mark(bottom, ["BOTTOM OF CONCRETE INFILL"], -R)
@@ -1380,7 +1441,7 @@ def _combi_views(p: dict[str, Any]) -> list[View]:
         mark(toe, ["TOE OF TUBE"], -R)
     words_w = max(_combi_wide(v, w) for lv, (ws, _) in marks.items() for w in [f"{lv:+.2f} CD", *ws])
     x_t = -half - 4 * s - words_w - 1.6 * s  # the triangles' tips
-    busy: list[tuple[float, float]] = [(Y(top) - 2 * s, Y(cap_top) + 3 * s)]  # heights taken on the left
+    busy: list[tuple[float, float]] = [(Y(min(top, base)) - 2 * s, Y(cap_top) + 3 * s)]  # taken on the left
     low = math.inf  # the foot of the mark above
     for lv in sorted(marks, reverse=True):
         ws, x_to = marks[lv]
@@ -1475,10 +1536,27 @@ def _combi_views(p: dict[str, Any]) -> list[View]:
         f"Concrete infill ø{_mm(Di)} (designed as a pile) from the top down to {_f(bottom)}, the tube alone "
         f"below; cage sections: see the {el} infill pile sheet"
     )
+    stop = "its soffit" if abs(base - top) < 0.005 else f"the top of the tube {_f(top)}"
+    if base - top <= -0.005:
+        stop += f", {_mm((top - base) * 1000)} into it"
     v.caption.append(
-        f"Infill bars straight up into the {host}; the spiral and the tube stop at its soffit"
+        f"Infill bars straight up into the {host}; the spiral and the tube stop at {stop}"
         + (f"; bars welded to the tube, {weld[0]} {weld[1]:g} mm fillet welds" if weld else "")
     )
+    if gap:
+        v.caption.append(
+            f"CHECK: the top of the tube {_f(top)} is {_mm(gap)} below the {host} soffit {_f(base)}: the"
+            " king pile's top level and its connection take different levels; set the real soffit or the"
+            " king pile top level on the element"
+        )
+    if short:
+        v.caption.append(short)
+    if unset:
+        v.caption.append(
+            f"CHECK: no king pile top level is set, so the infill was designed up to {_f(head)},"
+            f" {_mm((head - base) * 1000)} above the {host} soffit {_f(base)}: the tube and the spiral drawn"
+            " to the soffit (set the king pile top level on the element)"
+        )
     if bands:
         v.caption.append(
             "Corrosion: loss of the tube wall over the design life, outside (and inside where it is empty)"
@@ -1989,6 +2067,26 @@ def _heads_below(piles: list[dict[str, Any]]) -> list[tuple[dict[str, Any], str,
         if gap > 5.0:
             out.append((p, str(conn.get("host") or ""), float(conn["host_soffit_m"]), gap))
     return out
+
+
+def _short_words(conn: dict[str, Any]) -> str:
+    """The CHECK line for top bars that stop under the deck or beam's top bars short of the anchorage the
+    pile design asks (straight bars into a beam: the connection's ``short_m``), per bar size; "" if none."""
+    by: dict[float, list[float]] = {}
+    for r in conn.get("rows") or []:
+        if (r.get("short_m") or 0.0) * 1000 >= 0.5:
+            c = by.setdefault(float(r["diameter_mm"]), [0.0, 0.0])
+            c[0] += r["count"]
+            c[1] = max(c[1], float(r["short_m"]))
+    each = ", ".join(
+        f"{n:.0f}ø{_mm(d)} {_mm(sh * 1000)} short" for d, (n, sh) in sorted(by.items(), reverse=True)
+    )
+    return (
+        f"CHECK: the top bars stop under the {conn.get('host')}'s top bars, short of the anchorage the pile"
+        f" design asks: {each}; hooks, couplers or a deeper {conn.get('host_kind') or 'beam'} to be checked"
+        if by
+        else ""
+    )
 
 
 def _links_words(links: dict[str, Any]) -> str:
