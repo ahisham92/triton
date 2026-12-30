@@ -158,6 +158,7 @@ def block(
     gamma_s: float = 1.15,
     alpha_cc: float = 1.0,
     bollards: Bollards | None = None,
+    acc_bending: float | None = None,
 ) -> dict[str, Any]:
     """Design of one fender block and its joint to the front beam (all mm, kN). ``bollards``: the
     project's bollard, pulling on the block when ``p.bollard_on_block``."""
@@ -183,7 +184,7 @@ def block(
     v_bot = -h / 2 + edge + phs / 2
     u_side = L / 2 - edge - phs / 2
     n_bot = _count(L - 2 * edge - phs, p.max_spacing)
-    laws = rect_laws(conc.fck, gamma_c, gamma_s, alpha_cc, FYK)
+    laws = rect_laws(conc.fck, gamma_c, gamma_s, acc_bending or alpha_cc, FYK)
 
     def section(pht: int, n_top: int, layers: int) -> RectSection:
         v_top = h / 2 - edge - pht / 2

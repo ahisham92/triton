@@ -63,7 +63,7 @@ from ..axes import sag_factor, sign_setting
 from ..elements import CombinationType, combination_type
 from ..importer import SheetData
 from ..materials import REINFORCEMENT_GRADES, STEEL_DENSITY, concrete
-from ..project import DesignSettings, PileInput, SlabInput, SlabStrips, with_project_grades
+from ..project import DesignSettings, PartialFactors, PileInput, SlabInput, SlabStrips, with_project_grades
 from . import ductility
 from . import slab_section as ss
 from . import voids as vd
@@ -1394,9 +1394,6 @@ def pile_heads(
     return out
 
 
-KMAX = 1.5  # EN 1992-1-1/A1 6.4.5(1), recommended
-
-
 def with_links(q: dict) -> dict:
     """A pile head's punching utilisation as designed: where it needs links, the governing ratio of
     the check with links (the face against vRd,max, and vEd against kmax·vRd,c; the links themselves
@@ -1423,6 +1420,42 @@ def punching_depth(slab: SlabInput, x: float, y: float) -> tuple[float, str]:
 def punching(
     heads: list[dict],
     slab: SlabInput,
+    *args,
+) -> list[dict]:
+    """``_punching``, with the slab's spare capacity: each head is designed for its force divided by
+    ``link_utilisation`` (same eccentricity), and its results given for the force itself. A head no bars
+    or links can bring within it is designed to 1.0 (``spare_not_kept``)."""
+    aim = slab.link_utilisation
+    if aim >= 1:
+        return _punching(heads, slab, *args)
+    out = _punching([{**hd, "N": hd["N"] / aim, "M": hd["M"] / aim} for hd in heads], slab, *args)
+    for i, q in enumerate(out):
+        more_bars = slab.punching_fix == "bars" and (q.get("fix") or {}).get("rho_l_with_links")
+        if not q["passed"] and not more_bars:
+            own = [hd for hd in heads if (hd["pile"], hd["x"], hd["y"]) == (q["pile"], q["x"], q["y"])]
+            out[i] = _punching(own, slab, *args)[0] | {"spare_not_kept": True}
+            continue
+        for key, digits in _PUNCH_LOADS.items():
+            if q.get(key) is not None:
+                q[key] = round(q[key] * aim, digits)
+    return out
+
+
+# A head's results in proportion to its force, with their decimals.
+_PUNCH_LOADS = {
+    "V_kN": 1,
+    "vEd_MPa": 3,
+    "vEd_face_MPa": 3,
+    "utilisation": 3,
+    "utilisation_no_links": 3,
+    "utilisation_with_links": 3,
+    "kmax_ratio": 3,
+}
+
+
+def _punching(
+    heads: list[dict],
+    slab: SlabInput,
     settings: DesignSettings,
     rho_at,
     conc,
@@ -1432,7 +1465,7 @@ def punching(
     """6.4 punching at each pile head, each with the slab thickness at that pile (see ``punching_depth``)."""
     pf = settings.partial_factors
     fck = conc.fck
-    fcd = pf.alpha_cc * fck / pf.gamma_c
+    fcd = pf.acc_other * fck / pf.gamma_c
     fywd_ef = lambda d: min(250 + 0.25 * d, REINFORCEMENT_GRADES[settings.reinforcement.grade] / pf.gamma_s)  # noqa: E731
     nu = 0.6 * (1 - fck / 250)
     by_pile: dict[tuple, list[dict]] = {}
@@ -1468,7 +1501,7 @@ def punching(
             if slab.punching_face_beta == "office":
                 beta0 = max(beta, 1 + 0.6 * math.pi * e / D)  # from the pile diameter, as the office sheets
             ved0 = beta0 * v * 1e3 / (u0 * d)
-            vrdmax = 0.4 * nu * fcd
+            vrdmax = pf.punch_face * nu * fcd
             u = max(ved / vrdc, ved0 / vrdmax)
             if worst is None or u > worst["utilisation"]:
                 worst = {
@@ -1502,7 +1535,7 @@ def punching(
         worst["needs_reinforcement"] = bool(needs)
         worst["passed"] = worst["vEd_face_MPa"] <= worst["vRd_max_MPa"]
         # EN 1992-1-1/A1 6.4.5(1): links can raise the resistance to kmax·vRd,c at most.
-        worst["kmax_ratio"] = round(worst["vEd_MPa"] / (KMAX * worst["vRd_c_MPa"]), 3)
+        worst["kmax_ratio"] = round(worst["vEd_MPa"] / (pf.punch_kmax * worst["vRd_c_MPa"]), 3)
         if needs and worst["kmax_ratio"] > 1:
             worst["passed"] = False
         with_links(worst)
@@ -1526,7 +1559,7 @@ def punching(
                 "link_radii_mm": [round(D / 2 + 0.5 * d + i * sr) for i in range(perimeters)],
             }
         if not worst["passed"]:
-            worst["fix"] = _punching_fix(worst, h, D, cover, fck, fcd, nu, pf.gamma_c)
+            worst["fix"] = _punching_fix(worst, h, D, cover, fck, fcd, nu, pf)
         for k_ in ("_v", "_beta", "_vrdc", "_e"):
             worst.pop(k_)
         out.append(worst)
@@ -1652,11 +1685,12 @@ def unify_punching(heads: list[dict], per: str = "type") -> tuple[list[dict], li
 
 
 def _punching_fix(
-    w: dict, h: float, D: float, cover: float, fck: float, fcd: float, nu: float, gc: float
+    w: dict, h: float, D: float, cover: float, fck: float, fcd: float, nu: float, pf: PartialFactors
 ) -> dict:
     """What would make a failing pile head pass: more steel on the tension face (so links can take the
     rest, up to kmax·vRd,c), or a thicker slab at the pile, with and without links. Same V and e."""
     v, e, rho = w["_v"], w["_e"], w["rho_l"]
+    gc, kmax = pf.gamma_c, pf.punch_kmax
 
     def at(hh: float, rr: float) -> tuple[float, float, float]:
         d = hh - cover - 20
@@ -1665,13 +1699,13 @@ def _punching_fix(
         u1 = math.pi * (D + 4 * d)
         beta = 1 + 0.6 * math.pi * e / (D + 4 * d)
         ved = beta * v * 1e3 / (u1 * d)
-        face = beta * v * 1e3 / (math.pi * D * d) / (0.4 * nu * fcd)
-        return ved / vrdc, ved / (KMAX * vrdc), face
+        face = beta * v * 1e3 / (math.pi * D * d) / (pf.punch_face * nu * fcd)
+        return ved / vrdc, ved / (kmax * vrdc), face
 
     out: dict = {}
     d = h - cover - 20
     k = min(1 + math.sqrt(200 / d), 2.0)
-    need = w["vEd_MPa"] / KMAX / (0.18 / gc * k)
+    need = w["vEd_MPa"] / kmax / (0.18 / gc * k)
     rho_req = need**3 / (100 * fck)
     if w["vEd_face_MPa"] <= w["vRd_max_MPa"]:
         out["rho_l_with_links"] = round(rho_req, 4) if rho_req <= 0.02 else None
@@ -1913,9 +1947,15 @@ def design_slab_meshes(
             }
         )
     # The lighter of those whose bars carry the loads (punching fails or passes with either mesh).
-    lighter = min(options, key=lambda o: ((o["utilisation"] or 0) > 1 + 1e-6, o["kg_per_m3"] or math.inf))[
-        "spacing_mm"
-    ]
+    # With spare capacity asked for and no mesh enough, the one that fails by the least: its extra links
+    # must not swing the choice to a mesh further from passing.
+    spare = min(slab.target_utilisation, slab.link_utilisation) < 1
+
+    def rank(o: dict) -> tuple:
+        short = (o["utilisation"] or 0) > 1 + 1e-6
+        return (short, o["utilisation"] if short and spare else 0, o["kg_per_m3"] or math.inf)
+
+    lighter = min(options, key=rank)["spacing_mm"]
     want = choices.spacing if choices is not None else None
     if want is None and choices is not None and choices.bars:
         want = _spacing_of_bars(choices.bars.values(), spacings)
@@ -2248,7 +2288,7 @@ def design_slab(
         uloc = locate(frame, uls_m[ax].to_numpy(), uls_m[cx].to_numpy())
         qloc = locate(frame, qp_m[ax].to_numpy(), qp_m[cx].to_numpy()) if len(qp_m) else None
 
-    fcd_s = settings.partial_factors.alpha_cc * conc.fck / settings.partial_factors.gamma_c
+    fcd_s = settings.partial_factors.acc_bending * conc.fck / settings.partial_factors.gamma_c
     R = (
         slab.restraint_factor
         if slab.restraint_factor is not None
@@ -3098,6 +3138,7 @@ def design_slab(
     dv = (h - max(covers.values()) - 20) / 1000 * (2 if settings.shear_check_distance == "2d" else 1)
     # Within 2d of a pile face the punching check (6.4) governs, so one-way shear starts there at the least.
     sh = uls[outside(uls, max(dv, 2 * (h - max(covers.values()) - 20) / 1000))].reset_index(drop=True)
+    short_links = 0
     shear = {"cells_needing_links": 0, "utilisation": 0.0, "passed": True, "links": []}
     if len(sh):
         d_s = h - max(covers.values()) - 20
@@ -3107,7 +3148,7 @@ def design_slab(
         # force per metre in the direction the shear flows.
         c2 = np.where(v > 0, (vx / np.where(v > 0, v, 1.0)) ** 2, 1.0)
         ncp = sh["Nx"].to_numpy() * c2 + sh["Ny"].to_numpy() * (1 - c2)
-        fcd = pf.alpha_cc * conc.fck / pf.gamma_c
+        fcd = pf.acc_other * conc.fck / pf.gamma_c
         sigma = np.minimum(ncp * 1e3 / (1000 * h), 0.2 * fcd)
         k = min(1 + math.sqrt(200 / d_s), 2.0)
         si, sj = _cells(sh["X"].to_numpy(), sh["Y"].to_numpy(), x0, y0, size)
@@ -3139,13 +3180,18 @@ def design_slab(
         nu1 = 0.6 * (1 - conc.fck / 250)
         vrd_max = 1000 * z_s * nu1 * fcd / (2.5 + 1 / 2.5) / 1e3  # kN/m at cot θ = 2.5
         vrd_max_at = vrd_max * wf
-        need = v > vrdc
+        v_des = v / slab.link_utilisation  # the links' own shear, with the spare capacity asked for
+        cot_top = pf.cot_max(ncp)  # 2.5, or the National Annex value in tension
+        vrd_max_at = np.where(
+            cot_top < 2.5, vrd_max_at * (2.5 + 1 / 2.5) / (cot_top + 1 / cot_top), vrd_max_at
+        )
+        need = v_des > vrdc
         if slab.shear_links == "office":
             fyk = REINFORCEMENT_GRADES[settings.reinforcement.grade]
             carried = 0.8 * d_s * 0.8 * fyk  # N per (mm²/mm): V = Asw/s · 0.8d · 0.8fyk
         else:
-            carried = z_s * fyw * 2.5
-        asw = np.where(need, v * 1e3 / carried, 0.0) * 1000  # mm² per m² of slab
+            carried = z_s * fyw * cot_top
+        asw = np.where(need, v_des * 1e3 / carried, 0.0) * 1000  # mm² per m² of slab
         cells = (
             pd.DataFrame({"i": si, "j": sj, "need": need, "asw": asw, "void": vm_s}).groupby(["i", "j"]).max()
         )
@@ -3261,9 +3307,11 @@ def design_slab(
             notes.append(
                 f"{short} cells need more shear links than Ø20 at the mesh spacing: a thicker slab there."
             )
+        short_links = short
         heaviest = max(links, key=lambda q: q["asw_mm2_per_m2"]) if links else None
-        j = int(np.argmax(v - vrdc))
+        j = int(np.argmax(v_des - vrdc))
         u_max = float((v / vrd_max_at).max())
+        in_tension = f" ({cot_top.min():g} in tension)" if cot_top.min() < 2.5 else ""
         shear = {
             "zones": len(links),
             "link_spacing_mm": {"x": sx_mesh, "y": sy_mesh},
@@ -3275,7 +3323,11 @@ def design_slab(
                 else "no concrete contribution in tension"
             )
             + "; links "
-            + ("V = Asw/s · 0.8d · 0.8fyk" if slab.shear_links == "office" else "6.2.3, cot θ = 2.5"),
+            + (
+                "V = Asw/s · 0.8d · 0.8fyk"
+                if slab.shear_links == "office"
+                else "6.2.3, cot θ = 2.5" + in_tension
+            ),
             "cells_needing_links": int(len(cells)),
             "links": links,
             "heaviest": heaviest,
@@ -3339,9 +3391,11 @@ def design_slab(
         if left:
             notes.append(f'Punching not checked for {", ".join(left)} (slab setting "Punching for").')
 
+    slab_p = slab
+
     def run_punching() -> tuple[list[dict], list[dict]]:
         return unify_punching(
-            punching(heads, slab, settings, rho_at, conc, max(covers.values()), beams), slab.punching_per
+            punching(heads, slab_p, settings, rho_at, conc, max(covers.values()), beams), slab.punching_per
         )
 
     punch, punch_types = run_punching()
@@ -3350,6 +3404,15 @@ def design_slab(
         punch, punch_types, punch_bars = _punching_bars(
             punch, punch_types, slab, settings, layers, strip_rows, as_at, punch_extra, run_punching
         )
+        if slab.link_utilisation < 1 and not all(q["passed"] for q in punch):
+            # The bars over the piles cannot keep the spare capacity everywhere: punching at 1.0.
+            slab_p = slab.model_copy(update={"link_utilisation": 1.0})
+            punch_extra.clear()
+            punch, punch_types, punch_bars = _punching_bars(
+                *run_punching(), slab, settings, layers, strip_rows, as_at, punch_extra, run_punching
+            )
+            for q in punch:
+                q["spare_not_kept"] = True
         if punch_bars:
             notes.append(
                 "Punching: where links alone cannot carry it (vEd over kmax·vRd,c), bars are added over the "
@@ -3590,6 +3653,26 @@ def design_slab(
             + " and all column (field) strips are designed together "
             f"at {len(frame['bounds']) - 1} stations measured from the {frame['from']}. The bars along "
             f"{frame['across']} are one design over the whole deck, with zones only where it needs more."
+        )
+    if slab.link_utilisation < 1:
+        off = sorted({p["pile"] for p in punch if p.get("spare_not_kept")})
+        if short_links:
+            # No links are heavy enough with the spare capacity: the shear and punching at 1.0.
+            out = design_slab(name, slab.model_copy(update={"link_utilisation": 1.0}), *asked[2:])
+            out["notes"].append(
+                f"The shear links cannot keep to the utilisation of {slab.link_utilisation:g} asked for: "
+                "links and punching are designed to 1.0 instead."
+            )
+            return out
+        notes.append(
+            f"Shear links, punching links and bars over the piles designed for a utilisation of at most "
+            f"{slab.link_utilisation:g}"
+            + (f", except punching at {', '.join(off)}, which cannot keep to it." if off else ".")
+            + (
+                f" The concrete itself reaches {shear['utilisation']:.2f} in shear (VRd,max)."
+                if shear["utilisation"] > slab.link_utilisation
+                else ""
+            )
         )
     if aim < 1 and lay_u > 1 + 1e-6:
         # Fails somewhere whatever the spare capacity: the design at 1.0, which fails by the least.

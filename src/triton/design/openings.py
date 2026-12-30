@@ -82,7 +82,7 @@ def _bars_at(layer: dict, x0: float, x1: float, y0: float, y1: float) -> tuple[f
 def _laws(slab: SlabInput, settings: DesignSettings):
     pf = settings.partial_factors
     fyk = REINFORCEMENT_GRADES[settings.reinforcement.grade]
-    return ConcreteLaw(concrete(slab.concrete).fck, pf.gamma_c, pf.alpha_cc), SteelLaw.of(
+    return ConcreteLaw(concrete(slab.concrete).fck, pf.gamma_c, pf.acc_bending), SteelLaw.of(
         fyk, pf.gamma_s, pf.steel_curve
     )
 
@@ -210,7 +210,7 @@ def check_manhole(
         d = h - cov - top[1] / 2
         rho = min(top[0], bot[0]) / (1000 * d)
         nmin = float(fu[n].min())
-        sig = min(max(nmin, 0.0) * 1e3 / (1000 * h), 0.2 * pf.alpha_cc * conc.fck / pf.gamma_c)
+        sig = min(max(nmin, 0.0) * 1e3 / (1000 * h), 0.2 * pf.acc_other * conc.fck / pf.gamma_c)
         vrdc = 0.0 if nmin < 0 else _vrdc(conc.fck, pf.gamma_c, 1000, d, rho, sig)
         shear: dict[str, Any] = {"V_kN_per_m": round(vmax, 1), "VRd_c_kN_per_m": round(vrdc, 1)}
         if vmax <= vrdc:
