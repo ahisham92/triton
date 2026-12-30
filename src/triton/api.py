@@ -3007,6 +3007,31 @@ def element_governing(project_id: str, section_id: str, element: str) -> dict:
     return out
 
 
+class IssuedLoads(BaseModel):
+    element: str
+    rows: list[dict[str, float | str | None]] = Field(default_factory=list, max_length=200)
+
+
+@app.post(SECTION + "/issued-check")
+def issued_check(project_id: str, section_id: str, body: IssuedLoads) -> dict:
+    """Loads typed in a calculation, looked for among the element's own Plaxis results (triton/issued.py):
+    the closest node as typed and once scaled (an implied width or multiplier)."""
+    from . import issued
+
+    project = _get(project_id)
+    section = _section(project, section_id)
+    wb = _workbook(project_id, section)
+    if wb is None:
+        raise HTTPException(404, "This section has no workbook.")
+    sheets = factored_elements(section, wb).get(body.element)
+    if not sheets:
+        raise HTTPException(404, f"{body.element} has no results in the workbook.")
+    rows = [
+        {k: v for k, v in r.items() if k == "combination" or isinstance(v, int | float)} for r in body.rows
+    ]
+    return {"element": body.element, "rows": issued.check(sheets, rows)}
+
+
 @app.get(SECTION + "/site")
 def section_site(project_id: str, section_id: str) -> dict:
     """The site round the structure for the 3D views: seabed, water, soil, the furniture along the

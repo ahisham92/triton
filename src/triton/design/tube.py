@@ -387,7 +387,9 @@ def _office(
     )
     n, v, m = (loads[c].to_numpy(float) for c in ("N", "V", "M"))
     nt = loads["N_total"].to_numpy(float) if "N_total" in loads.columns else n
-    forces, combos = [], []
+    forces, combos, spots = [], [], []
+    nodes = loads["Node"].to_numpy() if "Node" in loads.columns else None
+    zs = loads["Z"].to_numpy(float)
     for j in range(len(segs)):
         k = seg_of == j
         pick = lambda a, k=k: float(a[k].max()) if k.any() else 0.0  # noqa: E731
@@ -398,6 +400,14 @@ def _office(
             own = {"N": max(pick(-n), 0.0), "N_t": max(pick(n), 0.0), "V": pick(v), "M": pick(m)}
         forces.append({**own, "N_total": max(pick(-nt), 0.0)})
         combos.append(str(loads["combination"].to_numpy()[k][np.argmax(m[k])]) if k.any() else "")
+        # Where the zone's largest moment is (which king pile and level), so the sheet's forces can be traced.
+        at = np.flatnonzero(k)[int(np.argmax(m[k]))] if k.any() else None
+        spots.append(
+            {
+                "node": None if at is None or nodes is None or pd.isna(nodes[at]) else int(nodes[at]),
+                "z": None if at is None else round(float(zs[at]), 2),
+            }
+        )
     firm = column.get("firm")
     length = max(top - (toe if firm is None else max(firm, toe)), 0.1)
     sh = office_sheet(
@@ -464,6 +474,7 @@ def _office(
             "V": c["V"],
             "M_Rd": c["M_Rd"],
             "combination": combos[j],
+            **spots[j],
         }
     b = min(cols, key=lambda c: c["Nb_Rd"]) if cols else None
     col = {
@@ -603,6 +614,7 @@ def check_tube(
             M_Rd_kNm=round(governs["M_Rd"]),
             combination=governs["combination"],
             envelope=True,
+            **{k: governs[k] for k in ("node", "z") if governs.get(k) is not None},
         )
     return {
         "utilisation": _num(u_max, 3),
