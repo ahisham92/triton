@@ -512,8 +512,8 @@ def _check(d: dict[str, Any] | None, lacking: list[str] | None = None) -> dict[s
 
 
 NO_PILES_SHEAR = (
-    "Shear not checked: this section's results hold no piles, so the shear at the pile heads cannot be "
-    "left out. Shear links as designed without the piles: design the deck with the full workbook."
+    "Shear and the shear links drawn not checked: this section's results hold no piles, so the shear at "
+    "the pile heads cannot be left out. Design the deck with the full workbook."
 )
 
 

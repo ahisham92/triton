@@ -12,8 +12,8 @@ from triton.drawings import TEXT_MM, from_cages
 from triton.project import DrawingSettings
 
 NOT_CHECKED = (
-    "CHECK: SHEAR NOT CHECKED: THIS SECTION'S RESULTS HOLD NO PILES, SO THE SHEAR AT THE PILE HEADS CANNOT "
-    "BE LEFT OUT. SHEAR LINKS AS DESIGNED WITHOUT THE PILES: DESIGN THE DECK WITH THE FULL WORKBOOK."
+    "CHECK: SHEAR AND THE SHEAR LINKS DRAWN NOT CHECKED: THIS SECTION'S RESULTS HOLD NO PILES, SO THE SHEAR "
+    "AT THE PILE HEADS CANNOT BE LEFT OUT. DESIGN THE DECK WITH THE FULL WORKBOOK."
 )
 
 
@@ -98,9 +98,13 @@ def test_a_deck_failing_only_on_shear_with_no_piles_in_its_section_is_not_checke
     for v in (first, links):  # over the deck plan and the shear link zones, in full
         assert notes(v) == [NOT_CHECKED], v["name"]
         assert all(abs(i["h"] - TEXT_MM * v["scale"]) < 0.1 for i in note_items(v))
+    sections = [v for v in out if any(c.startswith("Shear links drawn straight") for c in v["caption"])]
+    assert sections  # the long sections draw the links: the same note over them
+    for v in sections:
+        assert notes(v) == [NOT_CHECKED], v["name"]
     for v in out:
         assert "NOT PASSED" not in " ".join(notes(v)) and not any("not passed" in c for c in v["caption"])
-        if v is not first and v is not links:
+        if v is not first and v is not links and v not in sections:
             assert notes(v) == [], v["name"]
 
 

@@ -5945,6 +5945,7 @@ def _long_section(
             "rearranged"
         )
     v.caption.append("Shear links drawn straight, no hooks: ø @ spacing in X (@ spacing in Y)")
+    v.shows = "shear"  # its links: a note when the shear could not be checked
     for kind, beyond in mitred.items():
         x = x_sea if kind == "front" else x_land
         v.caption.append(
