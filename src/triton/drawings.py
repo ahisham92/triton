@@ -393,15 +393,19 @@ def _spiral_label(link: float, pitch: float | None) -> str:
 def _pile_section(
     v: View, p: dict[str, Any], run: dict[str, Any], c: tuple[float, float], st: DrawingSettings
 ) -> None:
-    """A cage's section centred at ``c``: the office Round Col family (pile, spiral, up to four rings of
-    bars and its own labels), inner hoops and any further rings as items, the labels by leaders."""
+    """A cage's section centred at ``c``, as the office draws it at 1:25: the office Round Col family (pile,
+    spiral, up to four rings of bars and its own labels), inner hoops and any further rings as items. Drawn
+    with lines, leaders name the spiral (up on the left) and the rings (up on the right) and the diameter is
+    written along a line across."""
     D, cover, link = p["diameter_mm"], p["cover_mm"], p["link_diameter_mm"]
     cx, cy = c
     s = v.scale
+    h = TEXT_MM * s
     z = _links_in(p, run["top_m"], run["bottom_m"])
     pitch = z["spacing_mm"] if z else None
     rows = run["rows"]
-    r_link = D / 2 - cover - link / 2
+    R = D / 2
+    r_link = R - cover - link / 2
 
     def ring(w: View, row: dict[str, Any]) -> None:
         n = row["count"]
@@ -411,38 +415,59 @@ def _pile_section(
                 row["diameter_mm"], (cx + row["radius_mm"] * math.cos(a), cy + row["radius_mm"] * math.sin(a))
             )
 
+    def wide(words: str) -> float:
+        return 0.8 * h * len(words)
+
+    def bar_at(row: dict[str, Any], deg: float) -> tuple[float, float]:
+        """The outer edge of the ring's bar nearest ``deg``, for a leader's tip."""
+        step = 360.0 / row["count"]
+        a = math.radians(row["first_bar_angle_deg"] + step * round((deg - row["first_bar_angle_deg"]) / step))
+        rr = row["radius_mm"] + row["diameter_mm"] / 2
+        return (cx + rr * math.cos(a), cy + rr * math.sin(a))
+
     in_family = rows[:4]
     fb = v.sub()
-    fb.circle("concrete", c, D / 2)
+    fb.circle("concrete", c, R)
     fb.circle(bar_key(link), c, r_link)
     for row in in_family:
         ring(fb, row)
-    # The family writes these itself; drawn with lines, leaders say them.
-    a = math.radians(135)
-    fb.leader(
-        (cx + r_link * math.cos(a), cy + r_link * math.sin(a)),
-        (cx - D / 2 - 2 * s, cy + D / 2 + 3 * s),
-        _spiral_label(link, pitch),
-        0.8,
-    )
+    # The family writes these itself; drawn with lines, leaders say them, as the office: the spiral up on
+    # the left in two lines ("SPIRAL ø10" over "PITCH 150"), the rings up on the right.
+    y_b = cy + R + 1.2 * s  # the labels' bottom line
+    lines = [f"SPIRAL ø{_mm(link)}"] + ([f"PITCH {_mm(pitch)}"] if pitch else [])
+    x_r = cx - 0.45 * R
+    x_l = x_r - max(wide(t) for t in lines)
+    for k, words in enumerate(reversed(lines)):
+        fb.text((x_l, y_b + k * 1.4 * h), words)
+    a = math.radians(125)
+    fb.line("dims", (x_l, y_b - 0.4 * s), (x_r, y_b - 0.4 * s))
+    fb.line("dims", (x_r, y_b - 0.4 * s), (cx + r_link * math.cos(a), cy + r_link * math.sin(a)))
     if rows:
-        r0 = rows[0]["radius_mm"]
-        a = math.radians(20)
-        fb.leader(
-            (cx + r0 * math.cos(a), cy + r0 * math.sin(a)),
-            (cx + D / 2 + 3 * s, cy + D / 2 * 0.55),
-            _ring_label(in_family),
-            0.8,
-        )
+        x = cx + 0.15 * R
+        words = _ring_label(in_family)
+        fb.line("dims", (x, y_b - 0.4 * s), (x + wide(words), y_b - 0.4 * s))
+        fb.line("dims", (x, y_b - 0.4 * s), bar_at(rows[0], 70.0))
+        fb.text((x, y_b), words)
+    # The diameter along a line across (the office's "ø 1200"), ticked at the face, the words over the line.
     a = math.radians(25)
-    diam = fb.sub()  # the diameter across, drawn as lines under the family's own
-    diam.dim(
-        (cx - D / 2 * math.cos(a), cy - D / 2 * math.sin(a)),
-        (cx + D / 2 * math.cos(a), cy + D / 2 * math.sin(a)),
-        0.0,
-        f"ø {_mm(D)}",
+    u, n = (math.cos(a), math.sin(a)), (-math.sin(a), math.cos(a))
+    ext = R + 1.0 * s
+    fb.line("dims", (cx - ext * u[0], cy - ext * u[1]), (cx + ext * u[0], cy + ext * u[1]))
+    t = 0.7 * s
+    for sg in (-1, 1):
+        px, py = cx + sg * R * u[0], cy + sg * R * u[1]
+        fb.line(
+            "dims",
+            (px - t * (u[0] + n[0]), py - t * (u[1] + n[1])),
+            (px + t * (u[0] + n[0]), py + t * (u[1] + n[1])),
+        )
+    words = f"ø{_mm(D)}"
+    fb.text(
+        (cx - wide(words) / 2 * u[0] + 0.6 * s * n[0], cy - wide(words) / 2 * u[1] + 0.6 * s * n[1]),
+        words,
+        1.0,
+        25.0,
     )
-    fb.items += diam.items[0]["fallback"] if diam.items else []
     if rows:
         r0 = rows[0]
         params = [
@@ -475,19 +500,25 @@ def _pile_section(
     for row in rows[4:]:
         ring(v, row)
     if len(rows) > 4:
-        r = rows[4]["radius_mm"]
-        v.leader((cx + r, cy), (cx + D / 2 + 3 * s, cy - D / 4), _ring_label(rows[4:]) + " (INNER)", 0.8)
+        v.leader(
+            bar_at(rows[4], -30.0), (cx + R + 3 * s, cy - 0.6 * R), _ring_label(rows[4:]) + " (INNER)", 1.0
+        )
 
 
 def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
-    """One sheet per pile, as the office draws it: the elevation at true levels (the cap, the bars of each
-    cage with their laps and lengths, the spiral at its pitch, section marks and levels) and, to its
-    right at the level of its mark, the section of each cage."""
-    el = p["element"] + (" infill" if p["part"] == "infill" else "")
-    EL = el.upper()
-    code = re.sub(r"[^A-Z0-9]+", "", EL)[:6] or "P"
+    """A pile's drawings as the office's piles sheet has them: the elevation at 1:50 at true levels (the host
+    its head is built into, the bars of each cage with their laps and lengths, the spiral as fine lines at
+    its pitch, level marks, section marks; a long plain length broken out so it fits an A1 sheet) and a
+    section of each cage at 1:25, stacked in a column beside it (group "piles")."""
+    import textwrap
+
+    infill = p["part"] == "infill"
+    el = p["element"] + (" infill" if infill else "")
+    # The section marks' prefix, as the office's "MP1": the initials and the number ("Pile(1)": P1).
+    code = "".join(w if w.isdigit() else w[0].upper() for w in re.findall(r"[A-Za-z]+|\d+", el)) or "P"
     D, cover, link = p["diameter_mm"], p["cover_mm"], p["link_diameter_mm"]
     head, toe = p["head_level_m"], p["toe_level_m"]
+    HEAD, TOE = ("TOP OF INFILL", "BOTTOM OF INFILL") if infill else ("PILE HEAD", "PILE TOE")
     runs = p["runs"]
     # Where the top bars really end (the Clashes thread's connection to the slab or beam over the head):
     # drawn and marked from it, the first group of positions if they differ.
@@ -513,173 +544,391 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
     top = max(t for t in tops if t is not None)
     bottom = toe if toe is not None else min(r["bottom_m"] for r in runs)
     y_head = (head if head is not None else top) * 1000
+    y_toe = bottom * 1000
     v = View(
-        f"{el} - pile sheet",
-        f"{el} - reinforcement details",
+        f"{el} - elevation",
+        f"{el} - elevation",
         50,
         p["element"],
         (0.0, y_head),
-        f"the pile's axis at its head ({_f(head if head is not None else top)})",
+        f"the {'infill' if infill else 'pile'}'s axis at its {'top' if infill else 'head'} "
+        f"({_f(y_head / 1000)})",
     )
+    v.group = "piles"
     s = v.scale
-    # The cap the pile is built into, broken off at the sides.
-    soffit = y_head - st.pile_into_slab
-    cap_top = max(bar_top * 1000 + 150, soffit + 1500)
-    host = "CAPPING BEAM / DECK (SEE ITS SECTION)"
-    if conn and conn.get("host_soffit_m") is not None and conn.get("host_top_m") is not None:
-        soffit, cap_top = conn["host_soffit_m"] * 1000, conn["host_top_m"] * 1000
-        host = f"{conn['host'].upper()} (SEE ITS {'PLAN' if conn.get('host_kind') == 'slab' else 'SECTION'})"
-    w = D / 2 + 900
-    v.line("concrete", (-w, soffit), (-D / 2, soffit))
-    v.line("concrete", (D / 2, soffit), (w, soffit))
-    v.line("concrete", (-w, cap_top), (w, cap_top))
-    for sx in (-1, 1):  # break lines
-        x = sx * w
-        ym = (soffit + cap_top) / 2
-        v.line("concrete", (x, soffit), (x, ym - 150))
-        v.line("concrete", (x, ym - 150), (x + sx * 120, ym - 50))
-        v.line("concrete", (x + sx * 120, ym - 50), (x - sx * 120, ym + 50))
-        v.line("concrete", (x - sx * 120, ym + 50), (x, ym + 150))
-        v.line("concrete", (x, ym + 150), (x, cap_top))
-    v.text((-w, cap_top + 1.0 * s), host, 0.7)
-    # The pile.
-    v.line("concrete", (-D / 2, bottom * 1000), (-D / 2, soffit))
-    v.line("concrete", (D / 2, bottom * 1000), (D / 2, soffit))
-    v.line("concrete", (-D / 2, bottom * 1000), (D / 2, bottom * 1000))
+    h = TEXT_MM * s  # a label's height
+    bulge = 2.4 * s  # how far the host's break lines stand out
+
+    def wide(words: str) -> float:
+        return 0.8 * h * len(words)
+
     # Bars as seen: every bar of a ring projected on the plane of the drawing; alternate cages set in by
-    # two bar sizes so the laps show side by side.
-    marks_x = D / 2 + 4 * s
+    # two bar sizes so the laps show side by side. Worked out first: the L legs set the host's width.
+    seen: list[tuple[str, float, float, float, float | None]] = []  # layer, x, bottom, top, L leg's end
     for j, run in enumerate(runs):
         shift = (j % 2) * 2 * max((r["diameter_mm"] for r in run["rows"]), default=0)
         for row in run["rows"]:
-            xs = sorted(
-                {
-                    round(
-                        (row["radius_mm"] - shift)
-                        * math.cos(math.radians(row["first_bar_angle_deg"] + 360.0 * i / row["count"]))
-                    )
-                    for i in range(row["count"])
-                }
-            )
             leg = (row.get("leg_m") or 0.0) * 1000
             rr = row["radius_mm"] - shift
-            for x in xs:
-                yt = row["bar_top_m"] * 1000
-                v.line(bar_key(row["diameter_mm"]), (x, row["bar_bottom_m"] * 1000), (x, yt))
-                if leg and rr > 0:  # the L leg turned outwards, as seen: its length x cos of the bar's angle
-                    v.line(bar_key(row["diameter_mm"]), (x, yt), (x * (1 + leg / rr), yt))
-        # The run of each size of bar, as the office marks it: a line over its length, "26ø32 L= 8000".
-        by_d: dict[float, list[dict[str, Any]]] = {}
-        for row in run["rows"]:
-            by_d.setdefault(row["diameter_mm"], []).append(row)
-        for k, (d, rs) in enumerate(sorted(by_d.items(), reverse=True)):
-            x = marks_x + ((j % 2) * len(by_d) + k) * 7 * s
-            y0, y1 = min(r["bar_bottom_m"] for r in rs) * 1000, max(r["bar_top_m"] for r in rs) * 1000
-            v.line(bar_key(d), (x, y0), (x, y1))
-            n = sum(r["count"] for r in rs)
-            length = max(r["bar_length_m"] for r in rs) * 1000
-            v.text((x - 0.4 * s, (y0 + y1) / 2 - 8 * s), f"{n}ø{_mm(d)}", 0.7, 90)
-            legs = max((r.get("leg_m") or 0.0) for r in rs) * 1000
-            words = f"L= {_mm(length)}" + (f" (L-BAR, LEG {_mm(legs)})" if legs else "")
-            v.text((x + 2.2 * s, (y0 + y1) / 2 - 8 * s), words, 0.7, 90)
-    # The spiral: a zigzag across the cage at the pitch of each link zone.
+            for i in range(row["count"]):
+                x = round(rr * math.cos(math.radians(row["first_bar_angle_deg"] + 360.0 * i / row["count"])))
+                end = x * (1 + leg / rr) if leg and rr > 0 else None  # the leg turned outwards, as seen
+                item = (
+                    bar_key(row["diameter_mm"]),
+                    x,
+                    row["bar_bottom_m"] * 1000,
+                    row["bar_top_m"] * 1000,
+                    end,
+                )
+                if item not in seen:
+                    seen.append(item)
+    reach = max([D / 2] + [abs(e) for *_, e in seen if e is not None])
+
+    # The host the pile is built into, broken off at the sides.
+    soffit = y_head - st.pile_into_slab
+    cap_top = max(bar_top * 1000 + 150, soffit + 1500)
+    host, host_name = "CAPPING BEAM / DECK", ""
+    if conn and conn.get("host_soffit_m") is not None and conn.get("host_top_m") is not None:
+        soffit, cap_top = conn["host_soffit_m"] * 1000, conn["host_top_m"] * 1000
+        host_name = conn["host"]
+        host = f"{host_name.upper()} (SEE ITS {'PLAN' if conn.get('host_kind') == 'slab' else 'SECTION'})"
+    w = max(D / 2 + 4 * s, reach + 2 * s)
+    # A head under the host's soffit (the pile's design and its connection disagree on the levels) is drawn
+    # where the data has it: the gap shows, and the drawing says to check it.
+    gap = soffit - y_head if host_name and soffit - y_head > 25.0 else 0.0
+    warn = f"CHECK: {HEAD} {_mm(gap)} BELOW SOFFIT" if gap else ""  # over the host, on the left
+    joints_all = [j for j in p.get("construction_joints") or [] if j.get("level_m") is not None]
+    joints = [j for j in joints_all if y_toe - 1 <= j["level_m"] * 1000 <= max(y_head, soffit) + 1]
+
+    # A long pile is broken in its longest plain length (no bar end, lap, zone or joint), as the office
+    # does, so the drawing stays within 500 mm on paper (an A1 sheet with its title and caption).
+    g = 4 * s  # left between the two break lines
+    top_y = cap_top + 1.0 * s + h + (1.4 * h if warn else 0.0)
+    need = (top_y - (y_toe - 4 * s - 2 * h)) - 500 * s
+    brk: tuple[float, float] | None = None
+    if need > 0:
+        feats = {y_head, y_toe, soffit}
+        for run in runs:
+            feats |= {run["top_m"] * 1000, run["bottom_m"] * 1000}
+            feats |= {r[k] * 1000 for r in run["rows"] for k in ("bar_top_m", "bar_bottom_m")}
+        for zn in p.get("link_zones") or []:
+            feats |= {zn[k] * 1000 for k in ("top_m", "bottom_m") if zn.get(k) is not None}
+        for j in joints:
+            for x in j["additional"] + [{}]:
+                half = (x.get("length_m") or 0.0) * 500
+                feats |= {j["level_m"] * 1000 - half, j["level_m"] * 1000 + half}
+        ys = sorted(f for f in feats if y_toe <= f <= min(y_head, soffit))
+        if len(ys) > 1:
+            a, b = max(zip(ys, ys[1:], strict=False), key=lambda ab: ab[1] - ab[0])
+            cut = min(need + g, b - a - 60 * s)  # 30 mm on paper kept each side for the marks
+            if cut >= 20 * s + g:
+                brk = ((a + b - cut) / 2, (a + b + cut) / 2)
+    lo, hi = brk if brk else (0.0, 0.0)
+    drop = hi - lo - g if brk else 0.0
+
+    def Y(y: float) -> float:
+        """A level (mm, not in the break) where it is drawn: under the break, moved up."""
+        return y + drop if brk and y <= lo + 1e-6 else y
+
+    def vline(layer: str, x: float, y0: float, y1: float) -> None:
+        """A line up the pile from level y0 to y1, broken at the break."""
+        if brk and y0 < hi and y1 > lo:
+            if y1 > hi:
+                v.line(layer, (x, hi), (x, y1))
+            if y0 < lo:
+                v.line(layer, (x, y0 + drop), (x, lo + drop))
+        else:
+            v.line(layer, (x, Y(y0)), (x, Y(y1)))
+
+    def heavy(x0: float, x1: float, y: float) -> None:
+        """A heavy short line (a section mark's end), as close lines 0.8 mm deep on paper."""
+        for k in range(5):
+            dy = (k - 2) * 0.2 * s
+            v.line("dims", (x0, y + dy), (x1, y + dy))
+
+    # The host.
+    if gap:
+        v.line("concrete", (-w, soffit), (w, soffit))
+    else:
+        v.line("concrete", (-w, soffit), (-D / 2, soffit))
+        v.line("concrete", (D / 2, soffit), (w, soffit))
+    v.line("concrete", (-w, cap_top), (w, cap_top))
+    # Its break lines at mid-height, or clear of a level marked inside it.
+    inside = sorted(y for y in [y_head] + [j["level_m"] * 1000 for j in joints] if soffit < y < cap_top)
+    ym = (soffit + cap_top) / 2
+    if any(abs(y - ym) < 4.5 * s for y in inside):
+        edges = [soffit] + inside + [cap_top]
+        ym = sum(max(zip(edges, edges[1:], strict=False), key=lambda ab: ab[1] - ab[0])) / 2
+    for sx in (-1, 1):
+        x = sx * w
+        v.line("concrete", (x, soffit), (x, ym - 3 * s))
+        v.line("concrete", (x, ym - 3 * s), (x + sx * bulge, ym - 1 * s))
+        v.line("concrete", (x + sx * bulge, ym - 1 * s), (x - sx * bulge, ym + 1 * s))
+        v.line("concrete", (x - sx * bulge, ym + 1 * s), (x, ym + 3 * s))
+        v.line("concrete", (x, ym + 3 * s), (x, cap_top))
+    v.text((-w, cap_top + 1.0 * s), host)
+    # The pile, from its toe to its head (into the host, or short of it), and its bars.
+    vline("concrete", -D / 2, y_toe, y_head)
+    vline("concrete", D / 2, y_toe, y_head)
+    v.line("concrete", (-D / 2, Y(y_toe)), (D / 2, Y(y_toe)))
+    v.line("concrete", (-D / 2, y_head), (D / 2, y_head))
+    for key, x, yb, yt, end in seen:
+        vline(key, x, yb, yt)
+        if end is not None:
+            v.line(key, (x, Y(yt)), (end, Y(yt)))
+    if brk:  # the break lines across the pile
+        for yb in (hi, hi - g):
+            pts = [
+                (-D / 2 - 1.5 * s, yb),
+                (-0.6 * s, yb),
+                (-0.2 * s, yb + s),
+                (0.2 * s, yb - s),
+                (0.6 * s, yb),
+            ]
+            pts.append((D / 2 + 1.5 * s, yb))
+            for q0, q1 in zip(pts, pts[1:], strict=False):
+                v.line("concrete", q0, q1)
+    # The spiral: its front half at the pitch of each link zone, fine light lines behind the bars.
     r = D / 2 - cover - link / 2
+    zones = []
     lines = 0
     for zn in p.get("link_zones") or []:
         sp, zt, zb = zn.get("spacing_mm"), zn.get("top_m"), zn.get("bottom_m")
         if not sp or zt is None or zb is None or zt <= zb:
             continue
+        zones.append((sp, zt * 1000, zb * 1000))
         y, yb = zt * 1000, zb * 1000
         while y - sp / 2 >= yb - 1e-6 and lines < 4000:
-            v.line(bar_key(link), (-r, y), (r, y - sp / 2))
-            v.line(bar_key(link), (r, y - sp / 2), (-r, y - sp))
+            if not (brk and y > lo and y - sp / 2 < hi):
+                v.line("spiral", (-r, Y(y)), (r, Y(y - sp / 2)))
             y -= sp
-            lines += 2
-        v.leader(
-            (-r, (zt + zb) / 2 * 1000),
-            (-D / 2 - 45 * s, (zt + zb) / 2 * 1000 - 6 * s),
-            _spiral_label(link, sp),
-            0.7,
-        )
-    # Levels on the left.
-    levels = {head: "PILE HEAD", bottom: "PILE TOE"}
-    for j in p.get("construction_joints") or []:
-        if j.get("level_m") is not None:
-            levels.setdefault(j["level_m"], "CONSTRUCTION JOINT")
-    for level, what in levels.items():
-        if level is None:
-            continue
-        y = level * 1000
-        x = -w - 3 * s  # clear of the host drawn round the head
-        v.line("zones", (x - 14 * s, y), (-D / 2, y))
-        v.line("zones", (x, y), (x - 0.8 * s, y + 1.2 * s))
-        v.line("zones", (x - 0.8 * s, y + 1.2 * s), (x + 0.8 * s, y + 1.2 * s))
-        v.line("zones", (x + 0.8 * s, y + 1.2 * s), (x, y))
-        v.text((x - 14 * s, y + 0.5 * s), f"{level:+.2f}", 0.8)
-        v.text((x - 14 * s, y - 1.8 * s), what, 0.6)
-    for j in p.get("construction_joints") or []:
-        if j.get("level_m") is None:
-            continue
+            lines += 1
+
+    # Left of the pile, the heights taken (drawn mm): a label goes where nothing else is.
+    busy: list[tuple[float, float]] = [(soffit - 2 * s, top_y + 1 * s)]
+    if brk:
+        busy.append((hi - g - 1.5 * s, hi + 1.5 * s))
+
+    def free(lo_t: float, hi_t: float, down: float, up: float) -> float:
+        """The level nearest the middle of lo_t..hi_t (mm) whose drawn band (down below it, up above) meets
+        nothing and is not in the break."""
+        mid = (lo_t + hi_t) / 2
+        tries = [mid + sg * k * s for k in range(int((hi_t - lo_t) / (2 * s)) + 2) for sg in (1, -1)]
+        tries = [t for t in tries if lo_t <= t <= hi_t and not (brk and lo - s < t < hi + s)] or [mid]
+        clear = (t for t in tries if all(Y(t) + up < b0 or Y(t) - down > b1 for b0, b1 in busy))
+        return next(clear, tries[0])
+
+    # Level marks on the left, clear of the host: a filled triangle on a line to the pile, the level
+    # ("+2.06 CD") over the line and what it is under it; marks close together keep their words apart
+    # (over the line, under it, or further out).
+    levels: dict[int, list[str]] = {}
+    if head is not None:
+        levels[round(y_head)] = [HEAD]
+    levels.setdefault(round(y_toe), []).append(TOE)
+    if gap:
+        levels.setdefault(round(soffit), []).append("SOFFIT")
+    for j in joints:
+        words = levels.setdefault(round(j["level_m"] * 1000), [])
+        words.append("CONSTRUCTION JOINT")
+        for x in j["additional"]:
+            if x.get("count") and x.get("diameter_mm"):
+                words.append(
+                    f"{x['count']}ø{_mm(x['diameter_mm'])} DOWELS"
+                    + (f" L= {_mm(x['length_m'] * 1000)}" if x.get("length_m") else "")
+                )
+    marks = [(Y(lv), [f"{lv / 1000:+.2f} CD"] + ws) for lv, ws in sorted(levels.items(), reverse=True)]
+    maxw = max(wide(t) for _, ts in marks for t in ts)
+    x_t0 = -w - bulge - 1.0 * s - maxw - 1.6 * s  # the triangles' tips, the words right of them
+
+    def block(xt: float, y: float, ts: list[str], mode: str) -> tuple[list[tuple[float, float]], tuple]:
+        """Where a mark's words go (bottom lefts) and the box round them and its triangle."""
+        x, n = xt + 1.6 * s, len(ts)
+        if mode == "split":  # the level over the line, the rest under it
+            at = [(x, y + 0.5 * s)] + [(x, y - 0.5 * s - (i + 1) * h - i * 0.4 * h) for i in range(n - 1)]
+        elif mode == "above":
+            at = [(x, y + 0.5 * s + (n - 1 - i) * 1.4 * h) for i in range(n)]
+        else:
+            at = [(x, y - 0.5 * s - (i + 1) * h - i * 0.4 * h) for i in range(n)]
+        y0 = min([y - 0.3 * s] + [q[1] for q in at])
+        y1 = max([y + 1.6 * s] + [q[1] + h for q in at])
+        return at, (xt - 1.2 * s, y0, x + max(wide(t) for t in ts), y1)
+
+    def meets(a: tuple, b: tuple) -> bool:
+        return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+    def options(k: int) -> list[tuple[float, list[tuple[float, float]], tuple, tuple]]:
+        """Where mark k may go, best first: its triangle's tip, its words, their box and its line's."""
+        y, ts = marks[k]
+        x_end = -w if soffit - 1 <= y <= cap_top + 1 else -D / 2
+        up = marks[k - 1][0] - y if k else math.inf
+        dn = y - marks[k + 1][0] if k + 1 < len(marks) else math.inf
+        modes = ["split", "above", "below"]
+        if dn < (len(ts) - 1) * 1.4 * h + h + 2.5 * s:
+            modes = ["above", "split", "below"]
+        elif up < h + (len(marks[k - 1][1]) - 1) * 1.4 * h + 2.5 * s:
+            modes = ["below", "split", "above"]
+        out = []
+        for c in range(3):
+            xt = x_t0 - c * (maxw + 4 * s)
+            for m in modes:
+                at, bx = block(xt, y, ts, m)
+                out.append((xt, at, bx, (xt - 1.2 * s, y - 0.1 * s, x_end, y + 0.1 * s)))
+        return out
+
+    tries = [0]
+
+    def arrange(k: int, boxes: list[tuple], rules: list[tuple]) -> list | None:
+        """The marks from k on placed so that no words meet other words or a mark's line (searched)."""
+        if k == len(marks):
+            return []
+        for o in options(k):
+            tries[0] += 1
+            if tries[0] > 3000:
+                return None
+            if any(meets(o[2], q) for q in boxes + rules) or any(meets(o[3], q) for q in boxes):
+                continue
+            rest = arrange(k + 1, boxes + [o[2]], rules + [o[3]])
+            if rest is not None:
+                return [o] + rest
+        return None
+
+    chosen = arrange(0, [], []) or [options(k)[0] for k in range(len(marks))]
+    for (y, ts), (xt, at, bx, rule) in zip(marks, chosen, strict=True):
+        busy.append((bx[1] - 0.5 * s, bx[3] + 0.5 * s))
+        v.line("dims", (xt - 1.2 * s, y), (rule[2], y))
+        for i in range(9):  # the triangle, filled with lines
+            t = i / 8
+            v.line("dims", (xt - 0.9 * s * t, y + 1.6 * s * t), (xt + 0.9 * s * t, y + 1.6 * s * t))
+        v.line("dims", (xt, y), (xt - 0.9 * s, y + 1.6 * s))
+        v.line("dims", (xt, y), (xt + 0.9 * s, y + 1.6 * s))
+        for q, words in zip(at, ts, strict=True):
+            v.text(q, words)
+    if warn:
+        v.text((min(x_t0 - 1.2 * s, -w), cap_top + 1.0 * s + 1.4 * h), warn)
+    for j in joints:
         y = j["level_m"] * 1000
-        v.line("zones", (-D / 2, y), (D / 2, y))
+        v.line("dims", (-D / 2, Y(y)), (D / 2, Y(y)))
         for x in j["additional"]:
             rr, half = x.get("radius_mm"), x.get("length_m", 0) * 500
             if rr:
                 for sx in (-1, 1):
-                    v.line(bar_key(x["diameter_mm"]), (sx * rr, y - half), (sx * rr, y + half))
-        words = "; ".join(x["label"] for x in j["additional"]) or "no additional bars"
-        v.text((-D / 2 - 17 * s, y - 4 * s), f"CONSTRUCTION JOINT {j['level_m']:+.2f}: {words}", 0.6)
-    # Sections to the right, each at the level of its mark (moved down where they would meet).
-    x_sec = (
-        marks_x
-        + 2 * max(len({r["diameter_mm"] for r in run["rows"]}) for run in runs) * 7 * s
-        + 20 * s
-        + D / 2
-    )
-    x_sec = max(x_sec, D / 2 + 30 * s + D / 2)
-    room = D + 22 * s
-    last = None
+                    vline(bar_key(x["diameter_mm"]), sx * rr, y - half, y + half)
+    # Section marks, as the office's: a heavy short line each side of the pile, a fine one across, the
+    # name on the left; each where its cage is alone (below the laps of the cage above, under the host).
+    above = min(soffit, y_head) - 3 * s
     for j, run in enumerate(runs):
-        cut = _letter(j)
-        y_mark = min(run["top_m"] * 1000 - 0.25 * (run["top_m"] - run["bottom_m"]) * 1000, soffit - 3 * s)
-        y_c = y_mark if last is None else min(y_mark, last - room)
-        last = y_c
-        # The mark: its name on the left, a line across the pile, a thick end on the right.
-        x0 = -D / 2 - 18 * s
-        v.line("zones", (x0, y_mark), (marks_x - 1 * s, y_mark))
-        v.rect("zones", (marks_x - 1 * s, y_mark - 0.4 * s), (marks_x + 2 * s, y_mark + 0.4 * s))
-        v.line("zones", (x0 + 6 * s, y_mark), (x0 + 6 * s, y_mark + 2.5 * s))
-        v.line("zones", (x0 + 5.3 * s, y_mark + 1.5 * s), (x0 + 6 * s, y_mark + 2.5 * s))
-        v.line("zones", (x0 + 6.7 * s, y_mark + 1.5 * s), (x0 + 6 * s, y_mark + 2.5 * s))
-        v.text((x0, y_mark + 0.5 * s), f"{code}-{cut}", 1.0)
-        _pile_section(v, p, run, (x_sec, y_c), st)
-        v.title((x_sec - D / 2 - 6 * s, y_c - D / 2 - 6 * s), f"{EL} - SECTION {cut}")
-        v.text(
-            (x_sec - D / 2 - 6 * s, y_c - D / 2 - 11 * s),
-            f"{run['label']}; BARS {_f(run['top_m'])} TO {_f(run['bottom_m'])}",
-            0.6,
-        )
-    # Lengths: the pile on the left, each cage on the right of the marks.
-    v.dim((-D / 2, y_head), (-D / 2, bottom * 1000), -20 * s)
-    v.dim((-D / 2, bottom * 1000), (D / 2, bottom * 1000), -4 * s, f"ø {_mm(D)}")
-    v.title((-D / 2 - 18 * s, bottom * 1000 - 10 * s), f"{EL} - ELEVATION")
+        hi_r, lo_r = min(run["top_m"] * 1000, above), run["bottom_m"] * 1000
+        if hi_r < lo_r + 4 * s:  # all of it in laps: its middle
+            hi_r, lo_r = run["top_m"] * 1000, run["bottom_m"] * 1000
+        y = Y(free(lo_r + 2 * s, hi_r - 2 * s, h, h) if hi_r - lo_r > 4 * s else (hi_r + lo_r) / 2)
+        above = min([above] + [rw["bar_bottom_m"] * 1000 for rw in run["rows"]])
+        cut = f"{code}-{_letter(j)}"
+        v.line("dims", (-D / 2 - 0.5 * s, y), (D / 2 + 0.5 * s, y))
+        heavy(-D / 2 - 4 * s, -D / 2 - 0.5 * s, y)
+        heavy(D / 2 + 0.5 * s, D / 2 + 4 * s, y)
+        v.text((-D / 2 - 5 * s - wide(cut), y - h / 2), cut)
+        busy.append((y - h, y + h))
+    # The spiral named on the left in each zone, where nothing else is: "SPIRAL ø12" over "PITCH 150".
+    for sp, zt, zb in zones:
+        words2 = [f"SPIRAL ø{_mm(link)}", f"PITCH {_mm(sp)}"]
+        bw = max(wide(t) for t in words2)
+        hi_z, lo_z = min(zt, soffit, y_head) - 4 * s, max(zb, y_toe) + 4 * s
+        if hi_z < lo_z:
+            continue
+        down, up = 1.0 * s, 2.4 * h + 1.0 * s
+        y = free(lo_z, hi_z, down, up)
+        k = max(0, round((zt - y - sp / 8) / sp))  # the spiral line the leader points at
+        while brk and lo < zt - k * sp - sp / 8 < hi:
+            k += 1 if y < lo else -1
+        tip = (-r / 2, Y(zt - k * sp - sp / 8))
+        y = Y(y)
+        busy.append((y - down, y + up))
+        x_r = -D / 2 - 2 * s
+        v.text((x_r - bw, y + 1.4 * h), words2[0])
+        v.text((x_r - bw, y), words2[1])
+        v.line("dims", (x_r - bw, y - 0.4 * s), (x_r, y - 0.4 * s))
+        v.line("dims", (x_r, y - 0.4 * s), tip)
+    # The run of each size of bar, as the office marks it on the right: a line over its length with
+    # "26ø32" and "L= 8000" reading up beside it. Marks that would meet go further out; a line beside the
+    # host stands clear of it.
+    x0, step = D / 2 + 11.5 * s, 8.5 * s
+    host_x = w + bulge + 1.0 * s
+    cols: list[list[tuple[float, float]]] = []
+    for run in runs:
+        by_d: dict[float, list[dict[str, Any]]] = {}
+        for row in run["rows"]:
+            by_d.setdefault(row["diameter_mm"], []).append(row)
+        for d, rs in sorted(by_d.items(), reverse=True):
+            y0, y1 = min(r["bar_bottom_m"] for r in rs) * 1000, max(r["bar_top_m"] for r in rs) * 1000
+            if brk and y0 < hi and y1 > lo:
+                pieces = ([(y0 + drop, lo + drop)] if y0 < lo else []) + ([(hi, y1)] if y1 > hi else [])
+            else:
+                pieces = [(Y(y0), Y(y1))]
+            n = sum(r["count"] for r in rs)
+            length = max(r["bar_length_m"] for r in rs) * 1000
+            legs = max((r.get("leg_m") or 0.0) for r in rs) * 1000
+            count = f"{n}ø{_mm(d)}"
+            words = f"L= {_mm(length)}" + (f" (L-BAR, LEG {_mm(legs)})" if legs else "")
+            half = max(wide(count), wide(words)) / 2
+            a, b = max(pieces, key=lambda pc: pc[1] - pc[0])
+            ym = (a + b) / 2
+            if ym + half > soffit - 1.0 * s:  # the words under the host
+                ym = max(min(a + half, soffit), min(ym, soffit - 1.0 * s - half))
+            band = (min(pieces[0][0], ym - half) - 2 * s, max(pieces[-1][1], ym + half) + 2 * s)
+            beside = pieces[-1][1] > soffit - 1.0 * s
+            col = 0
+            while (beside and x0 + col * step < host_x) or (
+                col < len(cols) and any(band[1] >= b0 and band[0] <= b1 for b0, b1 in cols[col])
+            ):
+                col += 1
+            while len(cols) <= col:
+                cols.append([])
+            cols[col].append(band)
+            x = x0 + col * step
+            for pc in pieces:
+                v.line(bar_key(d), (x, pc[0]), (x, pc[1]))
+            v.text((x - 1.6 * s - h, ym - wide(count) / 2), count, 1.0, 90)
+            v.text((x - 0.6 * s, ym - wide(words) / 2), words, 1.0, 90)
+    v.dim((-D / 2, Y(y_toe)), (D / 2, Y(y_toe)), -4 * s, f"ø{_mm(D)}")
     n = p.get("count") or 1
-    v.caption += [
-        f"{n} No. ø{_mm(D)} piles, head {_f(head)}, toe {_f(toe)}, cover {_mm(cover)}",
-        "Bars drawn at their levels, laps side by side; sections are at their marks on the elevation",
-    ]
+    caption = [f"{n} No. ø{_mm(D)} {'infills' if infill else 'piles'}, cover {_mm(cover)}"]
     if conn:
-        v.caption.append(
+        caption.append(
             f"Top bars into the {conn['host']}: "
-            + ("L bars, legs turned outwards under its top bars" if conn.get("shape") == "L" else "straight")
+            + ("L bars, legs turned outwards" if conn.get("shape") == "L" else "straight")
             + (f" ({groups[0]['count']} of the piles)" if len(groups) > 1 else "")
         )
-        for g in groups[1:]:
+        for g_ in groups[1:]:
             ls = ", ".join(
-                f"{r['count']}ø{r['diameter_mm']} L={_mm(r['bar_length_m'] * 1000)}" for r in g["rows"]
+                f"{r['count']}ø{r['diameter_mm']} L={_mm(r['bar_length_m'] * 1000)}" for r in g_["rows"]
             )
-            v.caption.append(f"{g['count']} piles into the {g['host']} ({g['shape']}): top bars {ls}")
-    return [v]
+            caption.append(f"{g_['count']} piles into the {g_['host']} ({g_['shape']}): top bars {ls}")
+    if gap:
+        caption.append(
+            f"CHECK: the {HEAD.lower()} {_f(y_head / 1000)} is {_mm(gap)} below the {host_name} soffit "
+            f"{_f(soffit / 1000)}: the pile's design and its connection take different levels; set the "
+            "real soffit on the pile"
+        )
+    for j in joints_all:
+        words = "; ".join(x["label"] for x in j["additional"]) or "no additional bars"
+        off = "" if j in joints else " (not on the pile: not drawn)"
+        caption.append(f"CONSTRUCTION JOINT {j['level_m']:+.2f}: {words}{off}")
+    # Each line wrapped to the drawing's width (its frame), or its title's.
+    bx = box(v.items)
+    room = max((bx[2] - bx[0]) / s + 10, 0.8 * TEXT_MM * 1.6 * len(v.heading))
+    for line in caption:
+        v.caption += textwrap.wrap(line, max(30, int(room / (0.8 * TEXT_MM * 0.9))))
+    out = [v]
+    for j, run in enumerate(runs):
+        cut = _letter(j)
+        sv = View(f"{el} - section {cut}", f"{el} - section {cut}", 25, p["element"], None)
+        sv.group, sv.stack = "piles", True
+        _pile_section(sv, p, run, (0.0, 0.0), st)
+        sv.caption += textwrap.wrap(
+            f"{_ring_label(run['rows'])} from {_f(run['top_m'])} to {_f(run['bottom_m'])}", 40
+        )
+        out.append(sv)
+    return out
 
 
 # --- beams -------------------------------------------------------------------------------------------
@@ -2751,6 +3000,8 @@ def layer_names(settings: DrawingSettings, keys: set[str]) -> dict[str, dict[str
                 "cad_layer": settings.concrete_cad_layer,
                 "revit_line_style": settings.concrete_revit_line_style,
             }
+        elif k == "spiral":  # the pile elevations' spiral, fine lines behind the bars (any link size)
+            out[k] = {"cad_layer": "SPIRAL", "revit_line_style": "TRITON-SPIRAL"}
         elif k in ("zones", "dims"):
             out[k] = {
                 "cad_layer": settings.zones_cad_layer if k == "zones" else settings.text_cad_layer,

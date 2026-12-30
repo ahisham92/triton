@@ -40,7 +40,7 @@ def test_views_of_every_element():
     d = sample()
     assert d["format"] == FORMAT and d["units"] == "mm"
     names = [v["name"] for v in d["views"]]
-    assert names[0] == "Pile(1) - pile sheet" and "Front Beam - section" in names
+    assert names[:2] == ["Pile(1) - elevation", "Pile(1) - section A"] and "Front Beam - section" in names
     assert {
         "Deck - bottom plan M11",
         "Deck - bottom plan M22",
@@ -58,13 +58,14 @@ def test_views_of_every_element():
 
 def test_pile_sheet_sections_have_every_bar_on_its_circle():
     p = SAMPLE["piles"][0]
-    v = view(sample(), "Pile(1) - pile sheet")
-    fams = [i for i in v["items"] if i["type"] == "family"]
+    d = sample()
+    secs = [view(d, f"Pile(1) - section {c}") for c in "ABCD"[: len(p["runs"])]]
+    fams = [i for v in secs for i in v["items"] if i["type"] == "family"]
     assert len(fams) == len(p["runs"])
     assert all(f["family"] == "DET_Round_Col_RFT_Dar: Round Col-RFT" for f in fams)
-    # The sections sit to the right of the elevation, each lower than the one before.
-    assert all(f["at"][0] > p["diameter_mm"] for f in fams)
-    assert [f["at"][1] for f in fams] == sorted((f["at"][1] for f in fams), reverse=True)
+    # Each section its own view at 1:25, centred on its origin, stacked beside the elevation.
+    assert all(v["scale"] == 25 and v["stack"] for v in secs)
+    assert all(f["at"] == [0, 0] for f in fams)
     for fam, run in zip(fams, p["runs"], strict=True):
         params = {x["names"].split("|")[0]: x for x in fam["params"]}
         assert params["DAR_WIDTH"]["mm"] == p["diameter_mm"]
@@ -80,13 +81,15 @@ def test_pile_sheet_sections_have_every_bar_on_its_circle():
         assert radii == sorted({round(r["radius_mm"]) for r in run["rows"][:4]})
     first = {x["names"].split("|")[0]: x for x in fams[0]["params"]}
     assert first["DAR_STIRRUPS RFT"]["text"] == "SPIRAL ø10 PITCH 100"  # the tightest zone over the cage
-    texts = [i["text"] for i in v["items"] if i["type"] == "text"]
-    assert "PILE(1) - SECTION A" in texts and "PILE(1) - ELEVATION" in texts
+    texts = [i["text"] for i in secs[0]["items"] if i["type"] == "text"]
+    assert "PILE(1) - SECTION A" in texts
+    texts = [i["text"] for i in view(d, "Pile(1) - elevation")["items"] if i["type"] == "text"]
+    assert "PILE(1) - ELEVATION" in texts
 
 
 def test_pile_sheet_elevation_bars_at_true_levels():
     p = SAMPLE["piles"][0]
-    v = view(sample(), "Pile(1) - pile sheet")
+    v = view(sample(), "Pile(1) - elevation")
     top = p["runs"][0]["rows"][0]
     k = f"bar-{top['diameter_mm']}"
     lines = [i for i in v["items"] if i["type"] == "line" and i["layer"] == k]
@@ -332,7 +335,7 @@ def test_drawing_endpoints(tmp_path, monkeypatch):
     assert r.status_code == 200 and "Berth_1_Section_1-drawings.crm" in r.headers["content-disposition"]
     assert client.get(f"{url}/design/drawings.json").json() == r.json()
     d = r.json()
-    assert d["section"] == "Section 1" and d["views"][-1]["name"] == "Pile(1) - pile sheet"
+    assert d["section"] == "Section 1" and "Pile(1) - elevation" in [v["name"] for v in d["views"]]
     r = client.get(f"{url}/design/drawings.dxf", params={"element": "Pile(1)"})
     assert r.status_code == 200 and "Berth_1_Section_1_Pile_1_.dxf" in r.headers["content-disposition"]
     assert "-REINFORCEMENT_SECTION" in r.text
@@ -406,7 +409,7 @@ def test_pile_sheet_draws_top_bars_from_the_connection():
             "rows": rows,
         }
     ]
-    v = view(from_cages(data, DrawingSettings()), "Pile(1) - pile sheet")
+    v = view(from_cages(data, DrawingSettings()), "Pile(1) - elevation")
     k = f"bar-{rows[0]['diameter_mm']}"
     tops = [
         i for i in v["items"] if i["type"] == "line" and i["layer"] == k and i["b"][1] == pytest.approx(2952)
