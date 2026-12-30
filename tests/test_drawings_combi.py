@@ -386,11 +386,28 @@ def test_with_no_king_pile_top_level_the_infill_stops_at_the_soffit_and_says_so(
     assert spiral and max(max(i["a"][1], i["b"][1]) for i in spiral) <= 1900
     words = texts(v)
     assert {"+1.90 CD", "TOP OF TUBE", "FRONT BEAM SOFFIT"} <= set(words) and "+2.70 CD" not in words
-    assert "CHECK: KING PILE TOP LEVEL NOT SET" in words
-    check = "CHECK: no king pile top level is set, so the infill was designed up to +2.70, 800 above the"
+    # What to enter, and where: the soffit as the king pile top level on the Combi Wall element.
+    enter = ["CHECK: KING PILE TOP LEVEL NOT SET:", "ENTER +1.90 ON THE COMBI WALL ELEMENT"]
+    assert enter == [w for w in words if w in enter]  # read down
+    at = {i["text"]: i["at"][1] for i in v["items"] if i["type"] == "text" and i["text"] in enter}
+    assert at[enter[0]] > at[enter[1]]
+    check = (
+        'CHECK: the king pile top level is not set: enter +1.90 (the soffit) as the "Top level of the king'
+        ' pile" on the Combi Wall element and design it again. Without it the infill was designed up to'
+        " +2.70, 800 above the"
+    )
     assert check in " ".join(v["caption"])
     king = elevation(d)
-    assert "CHECK: KING PILE TOP LEVEL NOT SET" in texts(king) and check in " ".join(king["caption"])
+    at = {i["text"]: i["at"][1] for i in king["items"] if i["type"] == "text" and i["text"] in enter}
+    assert set(at) == set(enter) and at[enter[0]] > at[enter[1]] and check in " ".join(king["caption"])
+    # Results made before the flag was kept with the wall: the infill's design top says whether it was set.
+    from triton.design.export import _tube
+
+    kept = {"infill": {"section": {"head_level_set": True}}}
+    assert (
+        _tube(kept, {})["top_level_set"] and not _tube({**kept, "top_level_set": False}, {})["top_level_set"]
+    )
+    assert not _tube({"infill": {"section": {"head_level_set": False}}}, {})["top_level_set"]
     # Set: drawn up to it, nothing to check.
     v = next(
         x

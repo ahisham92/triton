@@ -223,6 +223,41 @@ def test_a_casing_without_its_wall_in_the_design_is_flagged_to_check():
     assert "CHECK its wall thickness" in " ".join(el["caption"])
 
 
+def test_a_crack_only_casing_is_drawn_with_its_wall_from_the_pile_input():
+    """A casing that only takes away the crack width check: its wall and grade come from the pile's input
+    kept with the design, and it is named for what it does. Nothing to check."""
+    p = cased(structural=False)
+    p["section"] |= {"casing_thickness_mm": 16.0, "casing_grade": "S355"}
+    (q,) = pile_cages("x", {"piles": [p]})["piles"]
+    assert q["casing"] == {
+        "bottom_m": -1.2,
+        "top_m": 2.0,
+        "thickness_mm": 16.0,
+        "grade": "S355",
+        "structural": False,
+    }
+    vs = views(pile_cages("x", {"piles": [p]}))
+    el = next(v for v in vs if v["name"] == "Pile(1) - elevation")
+    words = texts(el)
+    assert ["STEEL CASING", "t= 16 S355", "(CRACK WIDTH ONLY)"] == [
+        w for w in words if w in ("STEEL CASING", "t= 16 S355", "(CRACK WIDTH ONLY)")
+    ]
+    at = {i["text"]: i["at"] for i in el["items"] if i["type"] == "text" and "role" not in i}
+    assert at["STEEL CASING"][1] > at["t= 16 S355"][1] > at["(CRACK WIDTH ONLY)"][1]  # read down
+    assert not any("CHECK" in w for w in words) and "CHECK" not in " ".join(el["caption"])
+    cap = " ".join(el["caption"])
+    assert "steel casing from -1.20 to +2.00, t= 16 mm S355: no crack width check inside it" in cap
+    sec = next(v for v in vs if v["name"] == "Pile(1) - section A")
+    assert {"STEEL CASING t= 16 S355", "(CRACK WIDTH ONLY)"} <= set(texts(sec))
+    assert "CHECK" not in " ".join(texts(sec) + sec["caption"])
+    assert all(
+        i["h"] >= 2.5 * v["scale"] - 0.1
+        for v in (el, sec)
+        for i in v["items"]
+        if i["type"] == "text" and "role" not in i and ("CASING" in i["text"] or "CRACK" in i["text"])
+    )
+
+
 def test_a_section_below_the_casing_has_none():
     vs = views(pile_cages("x", {"piles": [cased()]}))
     a, b = (next(v for v in vs if v["name"] == f"Pile(1) - section {k}") for k in "AB")
@@ -407,8 +442,9 @@ def test_twin_king_piles_are_drawn_and_counted_once_and_noted():
 # --- PILE-11: inner rings' L legs, turned outwards, through the outer bars --------------------------------
 
 
-def with_legs(leg_m: float = 0.4, shape: str = "L") -> dict:
-    """The bar file of a pile whose two rings go up into the deck to one level, L legs on both rows."""
+def with_legs(leg_m: float = 0.4, shape: str = "L", lower: float = 0.0) -> dict:
+    """The bar file of a pile whose two rings go up into the deck, L legs on both rows: the inner row's
+    ``lower`` (m) under the outer's (kept with the design: no deck in these results to work it out again)."""
     p = pile_result()
     conn = {
         "host": "Deck",
@@ -417,13 +453,33 @@ def with_legs(leg_m: float = 0.4, shape: str = "L") -> dict:
         "host_soffit_m": 2.0,
         "shape": shape,
         "rows": [
-            {"count": r["count"], "diameter_mm": r["diameter"], "bar_top_m": 2.9, "anchor_top_m": 2.0}
-            | {"up_m": 0.9, "leg_m": leg_m, "short_m": 0.1, "bar_length_m": 21.9}
-            for r in p["arrangement"]["rings"]
+            {"count": r["count"], "diameter_mm": r["diameter"], "bar_top_m": 2.9 - k * lower}
+            | {"anchor_top_m": 2.0, "up_m": 0.9 - k * lower, "leg_m": leg_m + k * lower if leg_m else 0.0}
+            | {"short_m": 0.0, "bar_length_m": 21.9}
+            for k, r in enumerate(p["arrangement"]["rings"])
         ],
     }
     p["connections"] = [conn, conn]
     return pile_cages("x", {"piles": [p]})
+
+
+def test_inner_l_legs_set_lower_under_the_outer_legs_are_drawn_so_and_not_flagged():
+    """As clashes.bar_ends sets them: the Ø25 row's legs one bar and the clear gap (32 + 40 mm) under the
+    Ø32 row's, longer by as much; drawn at their level and said row by row, nothing to check."""
+    el = views(with_legs(lower=0.072))[0]
+    assert not any("L LEGS" in t for t in texts(el)) and "CHECK: as detailed" not in " ".join(el["caption"])
+    flats = {
+        (i["layer"], round(i["a"][1]))
+        for i in el["items"]
+        if i["type"] == "line" and i["layer"].startswith("bar-") and i["a"][1] == i["b"][1]
+    }
+    assert {("bar-32", 2900), ("bar-25", 2828)} <= flats and ("bar-25", 2900) not in flats
+    cap = " ".join(el["caption"])
+    assert (
+        "Top bars into the Deck: L bars, legs turned outwards; the rows further in lower, each under the legs"
+        " outside it: row 1 20ø32 leg 400 at +2.90, row 2 20ø25 leg 472 at +2.83" in cap
+    )
+    assert "20ø25" in texts(el) and "L= 21920 (L-BAR, LEG 472)" in texts(el)
 
 
 def test_inner_l_legs_in_line_with_the_outer_bars_are_flagged_to_check():
@@ -436,13 +492,13 @@ def test_inner_l_legs_in_line_with_the_outer_bars_are_flagged_to_check():
     assert min(frame["a"][1], frame["b"][1]) < note["at"][1] < max(frame["a"][1], frame["b"][1])
     cap = " ".join(el["caption"])
     assert "CHECK: as detailed, the L legs of row 2 at +2.90 run through the bars of row 1" in cap
-    assert "stagger the rings, or turn those legs inwards or lower, on the shop drawings" in cap
+    assert "stagger the rings, or turn those legs inwards, on the shop drawings" in cap
     # Straight bars into the deck: nothing to flag.
     el = views(with_legs(0.0, "straight"))[0]
     assert not any("L LEGS" in t for t in texts(el)) and "L legs" not in " ".join(el["caption"])
 
 
-def test_inner_legs_staggered_higher_or_short_of_the_outer_bars_are_not_flagged():
+def test_inner_legs_lower_staggered_higher_or_short_of_the_outer_bars_are_not_flagged():
     from triton.drawings import _legs_through
 
     def rows(leg: float = 400.0, angle: float = 0.0, top: float = 2.9, n: int = 20) -> list[dict]:
@@ -451,8 +507,10 @@ def test_inner_legs_staggered_higher_or_short_of_the_outer_bars_are_not_flagged(
         return [outer | {"first_bar_angle_deg": 0.0}, inner | {"first_bar_angle_deg": angle}]
 
     assert _legs_through(rows()) == [(2, 1, 2.9)]  # in line, at the outer bars' top
-    assert _legs_through(rows(top=2.8)) == [(2, 1, 2.8)]  # lower: through the outer bars' straight length
     assert _legs_through(rows(n=10)) == [(2, 1, 2.9)]  # every other outer bar, still in line
+    # Lower by less than one bar and the clear gap (32 + 40 mm here): still in the outer legs' way.
+    assert _legs_through(rows(top=2.85)) == [(2, 1, 2.85)]
+    assert _legs_through(rows(top=2.828)) == []  # lower by 72 mm: under the outer legs (clashes.bar_ends)
     assert _legs_through(rows(angle=9.0)) == []  # staggered half a bar spacing: between the outer bars
     assert _legs_through(rows(top=3.0)) == []  # over the outer bars and their legs
     assert _legs_through(rows(leg=30.0)) == []  # short of the outer ring
