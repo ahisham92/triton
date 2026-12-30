@@ -607,3 +607,18 @@ def test_corner_zone_takes_the_whole_wedge_and_strips_stop_square():
     deep = (owner == 0) & (depth > 18)
     assert (zone[deep & (along > along[deep].max() - 1)] == 0).all()
     assert end1 < parts[0].length - 3.0 - 5.0
+
+
+def test_a_mesh_spacing_for_the_whole_deck_holds_for_every_part():
+    """A comparison sets one mesh spacing for the deck; a part's own spacing still wins."""
+    corner = turn_workbook(berth(), -25.0, where=lambda x, y: y >= 0)
+
+    def meshes(**strips):
+        s = section(slab_strips=strips)
+        out = run_section(DesignSettings(), s, corner, only=["Deck"])["slabs"]
+        return [d["layers"]["bottom_x"]["basic"]["label"].split("@")[1].strip() for d in out]
+
+    assert meshes(Deck=SlabStrips(spacing=200)) == ["200", "200"]
+    assert meshes(Deck=SlabStrips(spacing=150)) == ["150", "150"]
+    own = {"Deck": SlabStrips(spacing=200), "Deck · Part 2": SlabStrips(spacing=150)}
+    assert meshes(**own) == ["200", "150"]

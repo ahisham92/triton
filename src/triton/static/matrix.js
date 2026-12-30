@@ -4,6 +4,7 @@
 // trials.js passes app.js's helpers in, with picker() / wirePicker() for the element choice and
 // barDiagrams(card, design) to draw an option's bars as the design page does.
 
+import { confirmBox } from "./cdt/sdk.js";
 import { newRun, paintRun, runHtml } from "./progress.js";
 
 export async function renderMatrix(out, h) {
@@ -29,12 +30,22 @@ export async function renderMatrix(out, h) {
     use: { thickness: true, crack_width_limit: true, peaks: true, decks: true, mesh: false, punching_per: false, ...(s?.use || {}) },
   });
   const list = (t) => [...new Set(String(t || "").split(/[,;\s]+/).map(Number).filter((v) => Number.isFinite(v) && v > 0))];
+  const VOID = /^(?:Ø\s*)?(\d+(?:\.\d+)?)\s*(?:@|at|\/|x|×)\s*(\d+(?:\.\d+)?)$/i;
   const voidList = (t) =>
     String(t || "")
       .split(/[,;]+/)
-      .map((x) => x.trim().match(/^(\d+(?:\.\d+)?)\s*(?:@|at|\/)\s*(\d+(?:\.\d+)?)$/))
+      .map((x) => x.trim().match(VOID))
       .filter(Boolean)
       .map((m) => ({ type: "voided", diameter: +m[1], spacing: +m[2] }));
+  // What was typed in a list that is in use but cannot be read: said, not dropped quietly.
+  const unread = () => {
+    const nums = (t) => String(t || "").split(/[,;\s]+/).filter((x) => x && !(Number(x) > 0));
+    return [
+      ...(form.use.thickness ? nums(form.thickness) : []),
+      ...(form.use.crack_width_limit ? nums(form.wk) : []),
+      ...(form.use.decks ? String(form.voids || "").split(/[,;]+/).map((x) => x.trim()).filter((x) => x && !VOID.test(x)) : []),
+    ];
+  };
   const spec = () => ({
     element: form.element,
     thickness: list(form.thickness),
@@ -93,7 +104,9 @@ export async function renderMatrix(out, h) {
     <p class="status">${n} combination${n === 1 ? "" : "s"}${n > data.max ? `: <span class="flag-bad">more than ${data.max}, check the lists</span>` : n > 36 ? ", designed in batches one after the other and collected in one table (a big matrix takes a while; you can stop and carry on later, what is done is kept)" : ""}.
       An empty list keeps the deck as it is too.
       The crack width limit is the deck's own, on both faces; every combination is designed with the whole section and without the bars you set by hand.
-      Combinations already designed from the same inputs are not designed again.${s.decks.some((d) => d.type === "voided") && !data.current?.voids ? " Voids run across the quay from 1 m behind the front beam to 1 m before the rear beam, as the Elements tab's defaults." : ""}</p>
+      Combinations already designed from the same inputs are not designed again. <strong>Use this option</strong> puts one in your design.${s.decks.some((d) => d.type === "voided") && !data.current?.voids ? " Voids run across the quay from 1 m behind the front beam to 1 m before the rear beam, as the Elements tab's defaults." : ""}</p>
+    ${unread().length ? `<p class="status flag-bad">Not read, so left out: ${esc(unread().join(", "))}. Write sizes as 650, 700 and voids as 500@700.</p>` : ""}
+    ${data.left_out?.length ? `<p class="status">Left out, as no deck can have them: ${data.left_out.map((x) => `${esc(x.label)} (${esc(x.why)})`).join("; ")}</p>` : ""}
     <div class="row"><button class="primary" id="mx-run" ${running || n > data.max ? "disabled" : ""}>Design every combination</button>
       ${running ? '<button id="mx-stop">Stop</button>' : ""}<span id="mx-status" class="status">${esc(running?.text || "")}</span></div>
     ${runHtml(running)}`;
@@ -138,7 +151,7 @@ export async function renderMatrix(out, h) {
         <td>${fmt(dk.shear?.cells_needing_links)}</td><td>${fmt(o.concrete_m3_per_m, 2)}</td><td>${fmt(o.rebar_t_per_m, 3)}</td>
         <td>${money(o.deck_cost_per_m)}</td><td><strong>${money(o.cost_per_m)}</strong></td>
         <td>${o.over_best_per_m == null ? "–" : o.over_best_per_m === 0 ? "0" : `+${fmt(o.over_best_per_m)}`}</td>
-        <td><button class="small" data-show="${esc(o.key)}">${open.includes(o.key) ? "Hide" : "Bars"}</button></td></tr>`;
+        <td><button class="small" data-show="${esc(o.key)}">${open.includes(o.key) ? "Hide" : "Bars"}</button> ${o.design_key ? `<button class="small" data-take="${esc(o.key)}">Use this option</button>` : ""}</td></tr>`;
     }).join("");
     const url = (fmtx) => `${secUrl()}/matrix/report.${fmtx}?keys=${encodeURIComponent(done.filter((o) => !ticked.has(o.key)).map((o) => o.key).join(","))}`;
     return `<div class="row" style="margin-top:14px"><h3 style="margin:0">Options</h3>
@@ -146,6 +159,7 @@ export async function renderMatrix(out, h) {
         ${done.length ? `<span>Report of the ticked options: <a class="quiet-link" href="${url("docx")}">Word</a> <a class="quiet-link" href="${url("pdf")}">PDF</a> <a class="quiet-link" href="${url("xlsx")}">Excel</a></span>` : ""}</div>
       <div class="scroll"><table class="trials">${head}${body}</table></div>
       ${done.length && !done.some(safe) ? '<p class="status flag-bad">No option has a safe deck: the grid and the report still show what each would need.</p>' : ""}
+      ${done.some((o) => o.missing_prices?.length) ? `<p class="status flag-bad">Prices missing (Project tab), so costs leave them out: ${esc([...new Set(done.flatMap((o) => o.missing_prices || []))].join(", "))}. The deck options are only costed once the deck's own prices are in.</p>` : ""}
       <div id="mx-details"></div>`;
   };
 
@@ -208,6 +222,7 @@ export async function renderMatrix(out, h) {
       else ticked.add(c.dataset.rep);
       draw();
     }));
+    out.querySelectorAll("[data-take]").forEach((b) => (b.onclick = () => !running && use(data.options.find((o) => o.key === b.dataset.take))));
     out.querySelectorAll("[data-show]").forEach((b) => (b.onclick = () => {
       const k = b.dataset.show;
       const i = open.indexOf(k);
@@ -238,16 +253,20 @@ export async function renderMatrix(out, h) {
         ${(dk.punching || []).length ? `<div class="scroll"><table><tr><th>Pile type</th><th>Heads</th><th>Utilisation (with links where needed)</th><th>Punching links</th><th>Passes</th></tr>
           ${dk.punching.map((p) => `<tr><td>${esc(p.pile)}</td><td>${fmt(p.heads)}</td><td>${fmt(p.utilisation, 2)}</td><td>${p.needs_links ? esc(p.links || "links alone cannot") : "not needed"}</td><td>${p.passed ? '<span class="flag-ok">yes</span>' : '<span class="flag-bad">no</span>'}</td></tr>`).join("")}</table></div>` : ""}
         ${(dk.ductility || []).length ? `<p class="status flag-bad">Over-reinforced: ${esc(dk.ductility.join("; "))}</p>` : ""}
-        <h4>Reinforcement along X and Y</h4><div class="row" data-kind="bardiag-pick"></div><div class="chart wide" data-kind="bardiag"><p class="status">Loading…</p></div>`;
+        <h4>Reinforcement in X and Y directions</h4><div data-parts><p class="status">Loading…</p></div>`;
       try {
         let design = cache.get(o.design_key);
         if (!design) {
           design = await api(`${secUrl()}/matrix/design/${o.design_key}`);
           cache.set(o.design_key, design);
         }
-        h.barDiagrams(card, design);
+        // A corner berth's deck is designed part by part: each part's own bars.
+        const parts = design.each_part?.length ? design.each_part : [design];
+        const box = card.querySelector("[data-parts]");
+        box.innerHTML = parts.map((p, i) => `<div data-part="${i}">${design.each_part?.length ? `<h4>${esc(p.part?.label || p.part?.name || `Part ${i + 1}`)}</h4>` : ""}<div class="row" data-kind="bardiag-pick"></div><div class="chart wide" data-kind="bardiag"></div></div>`).join("");
+        parts.forEach((p, i) => h.barDiagrams(box.querySelector(`[data-part="${i}"]`), p));
       } catch (e) {
-        card.querySelector('[data-kind="bardiag"]').innerHTML = `<p class="status">${esc(e.message)}</p>`;
+        card.querySelector("[data-parts]").innerHTML = `<p class="status">${esc(e.message)}</p>`;
       }
     }
   };
@@ -257,6 +276,23 @@ export async function renderMatrix(out, h) {
     const s = out.querySelector("#mx-status");
     if (s) s.textContent = text;
     paintRun(out, running);
+  };
+
+  // Put an option in the design: the deck's inputs become the option's and its deck the result.
+  const use = async (o) => {
+    if (!o) return;
+    const warn = safe(o) ? "" : " This deck is not safe as designed.";
+    if (!(await confirmBox(`Give ${data.element} this option (${o.label}) and take its design?${warn} Bars set by hand for the deck go${opt(o).crack_width_limit ? ", and the crack width limit is set on both faces" : ""}.`, { ok: "Use this option", danger: !safe(o) }))) return;
+    try {
+      const res = await api(`${secUrl()}/matrix/use`, { method: "POST", body: JSON.stringify({ key: o.key }) });
+      h.used(res);
+      data = await api(`${secUrl()}/matrix`);
+      draw();
+      const again_ = res.affected || [];
+      say(`${data.element} is now ${o.label}.${again_.length ? ` ${again_.join(", ")} ${again_.length === 1 ? "was" : "were"} designed with the old deck: design ${again_.length === 1 ? "it" : "them"} again on the Design tab.` : ""}`);
+    } catch (e) {
+      say(e.message);
+    }
   };
 
   const go = async () => {

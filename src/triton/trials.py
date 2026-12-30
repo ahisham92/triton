@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from . import atomic, fresh
-from .alignment import combine_parts
+from .alignment import combine_parts, part_designs
 from .costing import cost_section, model_length, slab_links
 from .design.runner import run_section
 from .furniture import positions_for
@@ -71,11 +71,21 @@ def default_sizes(element: Any, designed: dict | None = None) -> list[dict[str, 
     now = size_of(element, designed)
     if "thickness" in now:
         t = now["thickness"]
-        return [{**now, "thickness": t + d} for d in (-100, -50, 0, 50, 100) if t + d > 0]
+        steps = [{**now, "thickness": t + d} for d in (-100, -50, 0, 50, 100)]
+        return [s for s in steps if s == now or possible(element, s)]
     if "diameter" in now:
         D = now["diameter"]
         return [{"diameter": D + d} for d in (-200, 0, 200) if D + d > 0]
     return [{**now, "depth": now["depth"] + d} for d in (-200, -100, 0, 100, 200) if now["depth"] + d > 0]
+
+
+def possible(element: Any, size: dict[str, float]) -> bool:
+    """Whether Triton can design the element at this size (voids need concrete round them)."""
+    try:
+        clean_size(element, size)
+    except ValueError:
+        return False
+    return True
 
 
 SLAB_KEYS = ("thickness", "void_diameter", "void_spacing")
@@ -132,17 +142,26 @@ def with_deck(element: Any, deck: str | None) -> Any:
     return element.model_copy(update={"voids": SlabVoids()})
 
 
+def own_keys(store: dict[str, Any], name: str) -> list[str]:
+    """What is stored for an element: under its name, and under each part's of a corner berth
+    ("Deck · Part 2")."""
+    return [k for k in store if k == name or k.startswith(f"{name} · ")]
+
+
 def trial_section(section: Section, name: str, size: dict[str, float]) -> Section:
     """The section with the element at the trial size and without the bars set for its current size."""
     element = with_size(section.elements[name], size)
     update: dict[str, Any] = {"elements": {**section.elements, name: element}}
     for field in ("user_cages", "beam_cages"):
         cages = getattr(section, field)
-        if name in cages:
-            update[field] = {k: v for k, v in cages.items() if k != name}
-    if name in section.slab_strips:  # keep the stations, pick bars and mesh spacing afresh
-        strips = section.slab_strips[name].model_copy(update={"bars": {}, "spacing": None})
-        update["slab_strips"] = {**section.slab_strips, name: strips}
+        if own_keys(cages, name):
+            update[field] = {k: v for k, v in cages.items() if k not in own_keys(cages, name)}
+    if own_keys(section.slab_strips, name):  # keep the stations, pick bars and mesh spacing afresh
+        strips = {
+            k: section.slab_strips[k].model_copy(update={"bars": {}, "spacing": None})
+            for k in own_keys(section.slab_strips, name)
+        }
+        update["slab_strips"] = {**section.slab_strips, **strips}
     return section.model_copy(update=update)
 
 
@@ -175,7 +194,44 @@ def load_design(d: Path, key: str) -> dict[str, Any] | None:
         stamp = path.stat().st_mtime_ns
     except FileNotFoundError:
         return None
-    return json.loads(_read_design(str(path), stamp))
+    design = json.loads(_read_design(str(path), stamp))
+    return None if _part_only(design) else design
+
+
+def _part_only(design: dict[str, Any]) -> bool:
+    """A corner berth's design kept before every part was: it holds one part of the slab or beam (or
+    the parts already merged), so it is designed again rather than shown as the whole element."""
+    return (design.get("parts") or 1) > 1 and "each_part" not in design
+
+
+@functools.lru_cache(maxsize=4096)
+def _whole(path: str, stamp: int) -> bool:
+    return not _part_only(json.loads(_read_design(path, stamp)))
+
+
+def has_design(d: Path, key: str) -> bool:
+    """Whether a full design is stored under this key."""
+    path = d / "trials" / f"{key}.json.gz"
+    try:
+        return _whole(str(path), path.stat().st_mtime_ns)
+    except FileNotFoundError:
+        return False
+
+
+def whole_design(res: dict[str, Any], kinds: tuple[str, ...], name: str) -> dict[str, Any] | None:
+    """The element's design from a run. A corner berth's slab or beam is designed part by part: they
+    come as one entry (the worst utilisation, the steel over all of them) with every part's own design
+    in ``each_part``."""
+    merged = combine_parts(res)
+    for kind in kinds:
+        design = next((e for e in merged.get(kind) or [] if e["element"] == name), None)
+        if design is None:
+            continue
+        if (design.get("parts") or 1) > 1:
+            each = [e for e in res.get(kind) or [] if e["element"] == name]
+            design = {**design, "each_part": each}
+        return design
+    return None
 
 
 @functools.lru_cache(maxsize=256)
@@ -274,12 +330,30 @@ def _summary(kind: str, design: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _worst_crack(design: dict[str, Any]) -> str:
+    """The place in a slab where the crack width is most over its limit ("" when none is)."""
+    worst, text = 1 + 1e-9, ""
+    for part, d in part_designs(design):
+        for r in (d.get("strip_design") or {}).get("rows") or []:
+            wk, limit = r.get("wk_mm"), r.get("wk_limit_mm")
+            if wk is None or not limit or wk / limit <= worst:
+                continue
+            worst = wk / limit
+            where = [part, r.get("face"), f"reinforcement in {r['layer'][-1].upper()} direction"]
+            if r.get("station"):
+                where += [f"{r.get('strip')} strip", "{:g} to {:g} m".format(*r["station"])]
+            text = f"crack width {wk:g} mm is over {limit:g} mm ({', '.join(w for w in where if w)})."
+    return text
+
+
 def _why(kind: str, design: dict[str, Any], out: dict[str, Any]) -> str:
     """Why a trial is not safe, in a sentence or two."""
     if out["passed"]:
         return ""
     reasons = list(design.get("failure") or []) if kind == "piles" else []
     u = design.get("utilisation")
+    if kind == "slabs" and (crack := _worst_crack(design)):
+        reasons.append(crack)
     if not reasons and u is not None and u > 1 + 1e-9:
         reasons.append(f"utilisation {u:.3f} is over 1.")
     if kind == "slabs" and (design.get("shear") or {}).get("passed") is False:
@@ -317,7 +391,7 @@ def run(
         trial = trial_section(section, name, size)
         key = run_key(project, trial, name, summary)
         sk = size_key(size)
-        if sk in runs and runs[sk]["key"] == key and (d / "trials" / f"{key}.json.gz").exists():
+        if sk in runs and runs[sk]["key"] == key and has_design(d, key):
             continue
         if deadline is not None and done and time.monotonic() > deadline:
             left.append(size)
@@ -332,8 +406,7 @@ def run(
             approach=project.approach,
             furniture_at=positions_for(project, trial),
         )
-        # A corner berth's parts as one design: the worst utilisation, the steel over all of them.
-        design = next((e for e in combine_parts(res).get(kind) or [] if e["element"] == name), None)
+        design = whole_design(res, (kind,), name)
         if design is None:
             runs[sk] = {
                 "size": size,
@@ -745,9 +818,10 @@ def run_scenarios(
         key = scenario_key(vp, vs, name, summary)
         vk = variant_key(variant)
         mine = runs.setdefault(vk, {})
-        if mine.get(name) == key and (d / "trials" / f"{key}.json.gz").exists():
+        stored = has_design(d, key)
+        if mine.get(name) == key and stored:
             continue
-        if (d / "trials" / f"{key}.json.gz").exists() or _no_results(d, key):
+        if stored or _no_results(d, key):
             mine[name] = key  # the same inputs in another variant: shared
             continue
         if deadline is not None and done and time.monotonic() > deadline:
@@ -759,7 +833,7 @@ def run_scenarios(
         res = run_section(
             vp.design, vs, workbook, only=[name], approach=vp.approach, furniture_at=positions_for(vp, vs)
         )
-        design = next((e for k in DESIGN_KINDS for e in res.get(k) or [] if e["element"] == name), None)
+        design = whole_design(res, DESIGN_KINDS, name)
         if design is None:
             _mark_no_results(d, key)
         else:
@@ -1124,4 +1198,13 @@ def ideas(
                 "crack_width_limit",
                 "Only the approach slab and its ledge.",
             )
-    return out
+    return [i for i in out if _designable_change(i["change"], section)]
+
+
+def _designable_change(change: dict[str, Any], section: Section) -> bool:
+    """Whether an idea can be designed as suggested (a thinner slab still covers its voids)."""
+    try:
+        clean_variant(change, section)
+    except ValueError:
+        return False
+    return True

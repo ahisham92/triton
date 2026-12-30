@@ -610,6 +610,10 @@ def _design(
         for i in order:
             part, own, geo, key, pile_sheets, zone = pieces[i]
             choice = section.slab_strips.get(key)
+            # A mesh spacing given for the whole slab (a comparison's) holds for every part without its own.
+            overall = section.slab_strips.get(name) if key != name else None
+            if overall is not None and overall.spacing and not (choice and choice.spacing):
+                choice = (choice or SlabStrips()).model_copy(update={"spacing": overall.spacing})
             follows = None
             if shared is not None and i in whole and i != ref and not (choice and choice.stations):
                 choice = (choice or SlabStrips()).model_copy(update={"stations": shared[0]})

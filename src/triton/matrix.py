@@ -15,16 +15,17 @@ from pathlib import Path
 from typing import Any
 
 from . import atomic, trials
+from .alignment import part_designs
 from .project import Project, Section, SlabInput
 
 # Only a guard against a typing slip: the page designs any matrix in short steps (a few elements per
 # request) and the table collects them, so a big matrix just takes longer.
 MAX_OPTIONS = 400
 LAYER_NAMES = {
-    "top_x": "Top, bars along X",
-    "bottom_x": "Bottom, bars along X",
-    "top_y": "Top, bars along Y",
-    "bottom_y": "Bottom, bars along Y",
+    "top_x": "Top, reinforcement in X direction",
+    "bottom_x": "Bottom, reinforcement in X direction",
+    "top_y": "Top, reinforcement in Y direction",
+    "bottom_y": "Bottom, reinforcement in Y direction",
 }
 
 
@@ -164,9 +165,42 @@ def variant_of(o: dict[str, Any], spec: dict[str, Any], section: Section) -> dic
     }
 
 
+def _checked(spec: dict[str, Any], section: Section) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """The combinations as whole-section variants, and the ones no deck can have (voids too big for a
+    thickness) with why."""
+    good, bad = [], []
+    for o in options(spec, section):
+        v = variant_of(o, spec, section)
+        try:
+            good.append(trials.clean_variant(v, section))
+        except ValueError as e:
+            bad.append({"label": v["label"], "why": str(e)})
+    return good, bad
+
+
 def variants(spec: dict[str, Any], section: Section) -> list[dict[str, Any]]:
-    """The combinations as whole-section variants, checked like any other."""
-    return [trials.clean_variant(variant_of(o, spec, section), section) for o in options(spec, section)]
+    """The combinations as whole-section variants, checked like any other. One that no deck can have is
+    left out (see ``left_out``) and the others go ahead; with none left, its reason is the error."""
+    good, bad = _checked(spec, section)
+    if bad and not good:
+        raise ValueError(bad[0]["why"])
+    return good
+
+
+def left_out(spec: dict[str, Any], section: Section) -> list[dict[str, str]]:
+    """The combinations that are not designed, each with why."""
+    return _checked(spec, section)[1]
+
+
+def use_section(section: Section, variant: dict[str, Any], name: str) -> Section:
+    """The section with only the deck changed to an option's: its thickness, crack width limits, pile
+    faces, voids, mesh spacing and punching design. The bars set by hand for the deck go (the option
+    picked its own); the other elements keep everything."""
+    vs = trials.variant_section(section, variant)
+    update: dict[str, Any] = {"elements": {**section.elements, name: vs.elements[name]}}
+    if keys := trials.own_keys(vs.slab_strips, name):
+        update["slab_strips"] = {**section.slab_strips, **{k: vs.slab_strips[k] for k in keys}}
+    return section.model_copy(update=update)
 
 
 def load_spec(d: Path) -> dict[str, Any] | None:
@@ -230,7 +264,16 @@ def _util(row: dict[str, Any]) -> float:
 
 
 def governing(design: dict[str, Any]) -> list[dict[str, Any]]:
-    """Per face and direction, the station (or zone) that governs: its bars, moment and checks."""
+    """Per face and direction, the station (or zone) that governs: its bars, moment and checks. On a
+    corner berth, for each part of the deck."""
+    return [
+        {**g, "name": f"{part}: {g['name']}" if part else g["name"]}
+        for part, d in part_designs(design)
+        for g in _governing(d)
+    ]
+
+
+def _governing(design: dict[str, Any]) -> list[dict[str, Any]]:
     rows = (design.get("strip_design") or {}).get("rows") or []
     out = []
     for layer, name in LAYER_NAMES.items():
@@ -264,7 +307,29 @@ def governing(design: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def punching(design: dict[str, Any]) -> list[dict[str, Any]]:
-    """Each pile type's punching: whether links are needed and how many perimeters."""
+    """Each pile type's punching: whether links are needed and how many perimeters. On a corner berth,
+    for each part of the deck."""
+    return [
+        {**p, "pile": f"{p['pile']}, {part}" if part else p["pile"]}
+        for part, d in part_designs(design)
+        for p in _punching(d)
+    ]
+
+
+def _meshes(design: dict[str, Any]) -> dict[str, str | None]:
+    """The mesh of each face and direction; a corner berth's parts can each have their own."""
+    out: dict[str, str | None] = {}
+    for k in LAYER_NAMES:
+        by_part = [
+            (part, ((d.get("layers") or {}).get(k) or {}).get("basic", {}).get("label"))
+            for part, d in part_designs(design)
+        ]
+        same = len({label for _, label in by_part}) == 1
+        out[k] = by_part[0][1] if same else "; ".join(f"{part}: {label or 'none'}" for part, label in by_part)
+    return out
+
+
+def _punching(design: dict[str, Any]) -> list[dict[str, Any]]:
     types = [t for t in design.get("punching_types") or [] if t.get("unified")]
     if not types:
         types = design.get("punching") or []
@@ -301,9 +366,7 @@ def deck_summary(design: dict[str, Any]) -> dict[str, Any]:
         **s,
         "thickness_mm": design.get("thickness_mm"),
         "voided": bool(design.get("voids")),
-        "meshes": {
-            k: ((design.get("layers") or {}).get(k) or {}).get("basic", {}).get("label") for k in LAYER_NAMES
-        },
+        "meshes": _meshes(design),
         "governing": governing(design),
         "shear": {
             "utilisation": sh.get("utilisation"),
@@ -320,7 +383,9 @@ def deck_summary(design: dict[str, Any]) -> dict[str, Any]:
         "punching": punch,
         "punching_needed": any(p["needs_links"] for p in punch),
         "ductility": [
-            f"{q.get('where')}: {'; '.join(q.get('warnings') or [])}" for q in design.get("ductility") or []
+            f"{part + ', ' if part else ''}{q.get('where')}: {'; '.join(q.get('warnings') or [])}"
+            for part, d in part_designs(design)
+            for q in d.get("ductility") or []
         ],
     }
 
@@ -359,6 +424,10 @@ def view(
         row["others_unsafe"] = [n for n in col.get("unsafe") or [] if n != name]
         rows.append(row)
     # The cheapest option whose deck is safe, and each option against it.
+    # Without the deck's own prices the totals say nothing about the options: none is the cheapest.
+    for r in rows:
+        if r.get("deck_cost_per_m") is None:
+            r["cost_per_m"] = None
     priced = [r for r in rows[1:] if r.get("cost_per_m") is not None and (r.get("deck") or {}).get("passed")]
     best = min(priced, key=lambda r: r["cost_per_m"], default=None)
     for r in rows:
@@ -381,6 +450,7 @@ def view(
         "spacings": project.design.reinforcement.slab_spacings,
         "punching": trials.PUNCHING,
         "count": len(options(spec, section)),
+        "left_out": left_out(spec, section),
         "max": MAX_OPTIONS,
         "peaks": trials.PEAKS,
         "decks": trials.DECKS,

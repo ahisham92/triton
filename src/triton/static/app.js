@@ -4962,7 +4962,7 @@ function layerBuilder(d, r, f) {
     // Drawn as they sit in the slab: the bottom mesh at the bottom with its layers above it, the top
     // mesh at the top with its layers below it.
     const stack = f === "bottom" ? [...inner.reverse(), first] : [first, ...inner];
-    box.innerHTML = `<div class="lb-head"><b>${f === "bottom" ? "Bottom" : "Top"} face</b>, bars along ${along ? "Y" : "X"}, cover ${fmt(cover)} mm. Layers L1, L2… go ${inward} the mesh, inside the slab.</div>
+    box.innerHTML = `<div class="lb-head"><b>${f === "bottom" ? "Bottom" : "Top"} face</b>, reinforcement in ${along ? "Y" : "X"} direction, cover ${fmt(cover)} mm. Layers L1, L2… go ${inward} the mesh, inside the slab.</div>
       ${stack.join("")}
       ${whole ? '<div class="status">The mesh runs over the whole deck: changing it here changes it everywhere, and the zones are worked out again on it.</div>' : `<button class="quiet" data-ladd>Add L${spec.length}</button> <span class="status">A new mesh here changes it over the whole deck.</span>`}`;
     box.querySelector("[data-mesh]").onchange = (e) => {
@@ -5358,7 +5358,7 @@ function barDiagrams(card, d) {
     const all = ["top", "bottom"].flatMap((f) => segs[f].map((s, i) => ({ f, s, i }))).filter((g) => g.s.layers?.length);
     all.sort((p, q) => (p.f === q.f ? p.s.a - q.s.a || p.s.lane - q.s.lane : p.f === "top" ? -1 : 1));
     const heaviest = all.reduce((b, g) => (!b || g.s.layers.length > b.s.layers.length ? g : b), null);
-    const cutTitle = (g) => `${g.f === "top" ? "Top" : "Bottom"} bars along ${v.dir.toUpperCase()}, ${g.s.what}, ${fmt(g.s.a, 2)} to ${fmt(g.s.b, 2)} m`;
+    const cutTitle = (g) => `${g.f === "top" ? "Top" : "Bottom"} reinforcement in ${v.dir.toUpperCase()} direction, ${g.s.what}, ${fmt(g.s.a, 2)} to ${fmt(g.s.b, 2)} m`;
     secEl.innerHTML = all.length
       ? `<div class="chart-title">Cuts through each group of additional bars (${all.length}), 1 m wide:</div>` +
         all.map((g) => `<details class="bar-cut" data-cut="${g.f}:${g.i}"${g === heaviest ? " open" : ""}><summary>${esc(cutTitle(g))}: ${esc(layerLines(g.s.layers, false).join(" · ") || shortBars(g.s.text))}</summary>${barSection(g.s.layers, g.f, d.thickness_mm, cutTitle(g))}</details>`).join("")
@@ -5565,7 +5565,7 @@ function slabCard(d) {
     ${d.strip_design ? `<h3 style="margin-top:18px">Moments across the deck and the stations</h3>
       <div class="chart wide" data-kind="stations"></div><div data-kind="station-ctl"></div>
       ${stripTable(d)}
-      <h3 style="margin-top:18px">Reinforcement along X and Y</h3>
+      <h3 style="margin-top:18px">Reinforcement in X and Y directions</h3>
       <div class="row" data-kind="bardiag-pick"></div><div class="chart wide" data-kind="bardiag"></div>
       <h3 style="margin-top:18px">Moments in plan: where the deck is in tension</h3>
       <div class="row" data-kind="mplan-pick"></div><div class="chart wide" data-kind="mplan"></div>

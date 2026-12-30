@@ -142,7 +142,7 @@ def deck_design(kg=100.0, passed=True):
 def test_each_option_says_where_it_governs_and_if_punching_needs_links():
     d = matrix.deck_summary(deck_design())
     (g,) = d["governing"]
-    assert g["name"] == "Bottom, bars along X" and g["where"] == "column strip, 1 to 5.5 m"
+    assert g["name"] == "Bottom, reinforcement in X direction" and g["where"] == "column strip, 1 to 5.5 m"
     assert g["utilisation"] == pytest.approx(0.95)  # the crack width governs
     assert g["mesh"] == "Ø25 @ 150"
     assert d["punching_needed"] and d["punching"][0]["links"].startswith("3 perimeters")
@@ -266,3 +266,130 @@ def test_the_first_step_shows_at_once(tmp_path, monkeypatch):
     with _Progress("trials-a-b") as tell:
         tell(0.1, "Designing Deck")
         assert json.loads(_progress_path("trials-a-b").read_text())["step"] == "Designing Deck"
+
+
+def corner_run(name="Deck", fail=2):
+    """A corner berth's deck as the design gives it: two parts, the second one failing."""
+    parts = []
+    for i in (1, 2):
+        d = deck_design(100.0 * i, passed=i != fail)
+        d |= {"parts": 2, "key": f"{name} · Part {i}", "part": {"index": i - 1, "name": f"Part {i}"}}
+        d |= {"utilisation": 1.83 if i == fail else 1.0}
+        d["shear"] = {"utilisation": 0.2 * i, "passed": True, "cells_needing_links": 10 * i, "links": []}
+        parts.append(d)
+    return {"slabs": parts}
+
+
+@pytest.fixture
+def corner(tmp_path, monkeypatch):
+    """A project with a corner deck, its matrix run through the API."""
+    from fastapi.testclient import TestClient
+
+    from triton import api
+
+    monkeypatch.setenv("TRITON_DATA_DIR", str(tmp_path))
+    ran = []
+
+    def fake(settings, section, workbook, progress=None, only=None, **_):
+        (name,) = only
+        ran.append(name)
+        if name == "Deck":
+            return corner_run()
+        return {"piles": [{**results()["piles"][0], "element": name, "utilisation": 0.9, "passed": True}]}
+
+    monkeypatch.setattr(trials, "run_section", fake)
+    monkeypatch.setattr(api, "_workbook", lambda *a: object())
+    c = TestClient(api.app)
+    p = c.post("/api/projects", json={"element_names": ["Deck", "Pile(1)"]}).json()
+    base = f"/api/projects/{p['id']}/sections/{p['sections'][0]['id']}"
+    return c, base, p, ran
+
+
+MIX = {
+    "element": "Deck",
+    "thickness": [600, 750],
+    "crack_width_limit": [0.3],
+    "peaks": ["ring_mean"],
+    "decks": [{"type": "voided", "diameter": 500, "spacing": 700}],
+}
+
+
+def test_a_corner_deck_is_compared_with_every_part(corner):
+    """The second part fails: the option is not safe, whatever the first one gives."""
+    c, base, _, ran = corner
+    r = c.post(f"{base}/matrix", json={"spec": {**MIX, "decks": [], "thickness": [700]}}).json()
+    (o,) = [o for o in r["options"] if not o["base"]]
+    assert o["deck"]["passed"] is False and o["deck"]["utilisation"] == 1.83
+    assert "Deck" in next(x for x in r["options"] if x["base"])["unsafe"]
+    assert o["deck"]["shear"]["cells_needing_links"] == 30
+    assert {g["name"].split(":")[0] for g in o["deck"]["governing"]} == {"Part 1", "Part 2"}
+    assert {p["pile"] for p in o["deck"]["punching"]} == {"Pile(1), Part 1", "Pile(1), Part 2"}
+    assert len(c.get(f"{base}/matrix/design/{o['design_key']}").json()["each_part"]) == 2
+    for fmt in ("docx", "pdf", "xlsx"):
+        assert c.get(f"{base}/matrix/report.{fmt}").status_code == 200
+    # Nothing changed: nothing is designed again.
+    n = len(ran)
+    c.post(f"{base}/matrix", json={})
+    assert len(ran) == n
+
+
+def test_a_corner_design_kept_before_every_part_was_is_designed_again(tmp_path):
+    merged = trials.whole_design(corner_run(), ("slabs",), "Deck")
+    trials._save_design(tmp_path, "new", merged)
+    trials._save_design(tmp_path, "old", corner_run()["slabs"][0])
+    trials._save_design(tmp_path, "straight", deck_design())
+    assert [trials.has_design(tmp_path, k) for k in ("new", "old", "straight", "none")] == [
+        True,
+        False,
+        True,
+        False,
+    ]
+    assert trials.load_design(tmp_path, "old") is None
+
+
+def test_an_impossible_option_is_left_out_and_the_rest_run(corner):
+    c, base, _, _ = corner
+    r = c.post(f"{base}/matrix", json={"spec": MIX})
+    assert r.status_code == 200, r.text
+    v = r.json()
+    assert [o["label"] for o in v["options"] if not o["base"]] == [
+        "750 mm, voids Ø500 @ 700, wk 0.3, ring mean"
+    ]
+    assert len(v["left_out"]) == 1 and "too little concrete" in v["left_out"][0]["why"]
+
+
+def test_an_option_is_put_in_the_design(corner):
+    c, base, p, _ = corner
+    v = c.post(f"{base}/matrix", json={"spec": {**MIX, "mesh": [200], "punching_per": ["head"]}}).json()
+    o = next(o for o in v["options"] if not o["base"])
+    assert c.post(f"{base}/matrix/use", json={"key": "nope"}).status_code == 404
+    r = c.post(f"{base}/matrix/use", json={"key": o["key"]})
+    assert r.status_code == 200, r.text
+    s = r.json()["project"]["sections"][0]
+    deck = s["elements"]["Deck"]
+    assert deck["thickness"] == 750 and deck["peaks"] == "ring_mean" and deck["punching_per"] == "head"
+    assert deck["crack_width_limit"] == deck["crack_width_limit_bottom"] == 0.3
+    assert deck["voids"]["diameter"] == 500 and s["slab_strips"]["Deck"]["spacing"] == 200
+    assert s["locked"] and s["elements"]["Pile(1)"] == p["sections"][0]["elements"]["Pile(1)"]
+    got = c.get(f"{base}/design").json()
+    # Both parts of the deck are results, each with its own bars, and up to date.
+    assert [d["key"] for d in got["slabs"]] == ["Deck · Part 1", "Deck · Part 2"]
+    assert "Deck" not in got["stale"] and "each_part" not in got["slabs"][0]
+
+
+def test_an_option_from_changed_inputs_is_not_put_in_the_design(corner):
+    c, base, p, _ = corner
+    v = c.post(f"{base}/matrix", json={"spec": MIX}).json()
+    key = next(o for o in v["options"] if not o["base"])["key"]
+    now = c.get(f"/api/projects/{p['id']}").json()
+    now["sections"][0]["elements"]["Deck"]["cover_top"] = 65
+    assert c.put(f"/api/projects/{p['id']}", json=now).status_code == 200
+    assert c.post(f"{base}/matrix/use", json={"key": key}).status_code == 409
+
+
+def test_no_option_is_the_cheapest_without_the_decks_prices(corner):
+    c, base, p, _ = corner
+    v = c.post(f"{base}/matrix", json={"spec": MIX}).json()
+    assert all(
+        o["deck_cost_per_m"] is None and o["cost_per_m"] is None and not o["best"] for o in v["options"]
+    )

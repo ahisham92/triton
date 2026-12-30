@@ -161,7 +161,11 @@ class ReinforcementSettings(_Model):
         description="Slab additional bars take as many layers as the design needs, up to mid-depth.",
     )
     objective: Literal["min_steel", "min_cost"] = Field(
-        "min_steel", title="Choose arrangement by", description="Least steel ratio or lowest cost"
+        "min_steel",
+        title="Choose pile cages by",
+        description="Least steel, or lowest cost: the steel and the placing of its bars at the two rates "
+        "below, so fewer, bigger bars can win. With no placing cost it is the same as least steel. Beams "
+        "and slabs always take the least steel.",
     )
     rebar_cost_per_tonne: float = Field(0.0, title="Reinforcement cost per tonne", ge=0)
     cost_per_bar_placed: float = Field(0.0, title="Placing cost per bar (per m)", ge=0)
@@ -514,7 +518,10 @@ class DesignSettings(_Model):
         "peaks in the connection; bending is taken at its faces and shear at d (or 2d) from them.",
     )
     shear_check_distance: Literal["d", "2d"] = Field(
-        "d", title="Shear checked at", description="Distance from the support face"
+        "d",
+        title="Shear checked at (beams)",
+        description="Distance from the support face. Slabs are always checked from 2d off the pile faces: "
+        "nearer than that, punching governs.",
     )
     results_into_connection: float = _mm(
         "Results taken into the slab or beam above",
@@ -1343,31 +1350,43 @@ class SlabInput(_ConcreteSection):
     )
     layout_bottom_x: Literal["mesh_and_additional", "mesh_only"] = Field(
         "mesh_and_additional",
-        title="Bottom along X",
+        title="Bottom, reinforcement in X direction",
         description="A mesh with additional bars, or a mesh only.",
     )
     layout_bottom_y: Literal["mesh_and_additional", "mesh_only"] = Field(
         "mesh_and_additional",
-        title="Bottom along Y",
+        title="Bottom, reinforcement in Y direction",
         description="A mesh with additional bars, or a mesh only.",
     )
     layout_top_x: Literal["mesh_and_additional", "mesh_only"] = Field(
-        "mesh_and_additional", title="Top along X", description="A mesh with additional bars, or a mesh only."
+        "mesh_and_additional",
+        title="Top, reinforcement in X direction",
+        description="A mesh with additional bars, or a mesh only.",
     )
     layout_top_y: Literal["mesh_and_additional", "mesh_only"] = Field(
-        "mesh_and_additional", title="Top along Y", description="A mesh with additional bars, or a mesh only."
+        "mesh_and_additional",
+        title="Top, reinforcement in Y direction",
+        description="A mesh with additional bars, or a mesh only.",
     )
     mesh_bottom_x: SlabMesh | None = Field(
-        None, title="Basic mesh, bottom along X", description="Empty: the mesh with the least steel."
+        None,
+        title="Basic mesh, bottom, reinforcement in X direction",
+        description="Empty: the mesh with the least steel.",
     )
     mesh_bottom_y: SlabMesh | None = Field(
-        None, title="Basic mesh, bottom along Y", description="Empty: the mesh with the least steel."
+        None,
+        title="Basic mesh, bottom, reinforcement in Y direction",
+        description="Empty: the mesh with the least steel.",
     )
     mesh_top_x: SlabMesh | None = Field(
-        None, title="Basic mesh, top along X", description="Empty: the mesh with the least steel."
+        None,
+        title="Basic mesh, top, reinforcement in X direction",
+        description="Empty: the mesh with the least steel.",
     )
     mesh_top_y: SlabMesh | None = Field(
-        None, title="Basic mesh, top along Y", description="Empty: the mesh with the least steel."
+        None,
+        title="Basic mesh, top, reinforcement in Y direction",
+        description="Empty: the mesh with the least steel.",
     )
     punching_thickness: float | None = _mm(
         "Thickness for punching",
@@ -1961,11 +1980,11 @@ class DrawingSettings(_Model):
     )
     additional_bars_x_family: str = Field(
         "RFT_ADD_MODIFIED: RFT_ADD_TOP HL",
-        title="Revit family, slab additional bars along X",
+        title="Revit family, slab additional bars in X direction",
         description="On the slab plans, one per zone and bar set (X to the right on the plan).",
     )
     additional_bars_y_family: str = Field(
-        "RFT_ADD_MODIFIED: RFT_ADD_TOP VL", title="Revit family, slab additional bars along Y"
+        "RFT_ADD_MODIFIED: RFT_ADD_TOP VL", title="Revit family, slab additional bars in Y direction"
     )
     lap_factor: float = Field(
         45.0,
