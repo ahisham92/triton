@@ -429,13 +429,19 @@ def _casing(p: dict[str, Any]) -> dict[str, Any] | None:
     if not levels or len(levels) != 2:
         return None
     tube = ((p.get("casing") or {}).get("tube") or {}).get("section") or {}
-    return {
+    out = {
         "bottom_m": min(levels),
         "top_m": max(levels),
         "thickness_mm": tube.get("thickness_mm") or sec.get("casing_thickness_mm"),
         "grade": tube.get("grade") or sec.get("casing_grade"),
         "structural": bool(p.get("casing")),
     }
+    # A casing set to run on above the pile head (say to the model's plate, over the pile's design face) is
+    # cut at the head: nothing of the pile is left above it to case, only the deck or beam over it.
+    head = sec.get("head_level_m")
+    if head is not None and out["top_m"] > head + 1e-3 and out["bottom_m"] < head:
+        out["set_top_m"], out["top_m"] = out["top_m"], float(head)
+    return out
 
 
 def _tube_sheet_levels(t: dict[str, Any]) -> list[tuple[str, float, float]]:

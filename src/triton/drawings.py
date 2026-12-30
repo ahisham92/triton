@@ -1412,6 +1412,8 @@ def _casing_words(cas: dict[str, Any], short: bool = False) -> str:
     give the wall: made before the design kept it)."""
     t, grade = cas.get("thickness_mm"), cas.get("grade") or ""
     words = f"Permanent steel casing from {_f(cas['bottom_m'])} to {_f(cas['top_m'])}"
+    if cas.get("set_top_m") is not None and not short:  # set higher: cut at the pile head
+        words += " (cut at the pile head)"
     if not t:
         if short:
             return words + ", wall: CHECK"

@@ -216,6 +216,21 @@ def test_the_casing_is_drawn_marked_and_named_on_the_elevation_and_the_sections_
     )
 
 
+def test_a_casing_set_above_the_pile_head_is_cut_at_the_head():
+    """A casing set to run on above the head (to the model's plate, over the pile's design face) is drawn
+    and named up to the head only: nothing of the pile is left above it to case."""
+    p = cased(structural=False)
+    p["section"] |= {"casing_m": [-1.2, 2.6], "casing_thickness_mm": 6.0, "casing_grade": "S355"}
+    (q,) = pile_cages("x", {"piles": [p]})["piles"]
+    assert q["casing"]["top_m"] == 2.0 and q["casing"]["set_top_m"] == 2.6
+    el = next(v for v in views(pile_cages("x", {"piles": [p]})) if v["name"] == "Pile(1) - elevation")
+    assert "steel casing from -1.20 to +2.00 (cut at the pile head)" in " ".join(el["caption"])
+    assert "+2.60 CD" not in texts(el)
+    lines = [i for i in el["items"] if i["type"] == "line" and i["layer"] == "concrete"]
+    walls = [i for i in lines if i["a"][0] == i["b"][0] and abs(i["a"][0]) == 625]  # its wall, 0.5 mm out
+    assert max(max(i["a"][1], i["b"][1]) for i in walls) == pytest.approx(2000)
+
+
 def test_a_casing_without_its_wall_in_the_design_is_flagged_to_check():
     vs = views(pile_cages("x", {"piles": [cased(structural=False)]}))
     el = next(v for v in vs if v["name"] == "Pile(1) - elevation")
