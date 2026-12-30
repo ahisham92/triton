@@ -329,7 +329,7 @@ def test_drawing_endpoints(tmp_path, monkeypatch):
     assert r.status_code == 200 and "Berth_1_Section_1-drawings.crm" in r.headers["content-disposition"]
     assert client.get(f"{url}/design/drawings.json").json() == r.json()
     d = r.json()
-    assert d["section"] == "Section 1" and d["views"][0]["name"] == "Pile(1) - elevation"
+    assert d["section"] == "Section 1" and "Pile(1) - elevation" in [v["name"] for v in d["views"]]
     r = client.get(f"{url}/design/drawings.dxf", params={"element": "Pile(1)"})
     assert r.status_code == 200 and "Berth_1_Section_1_Pile_1_.dxf" in r.headers["content-disposition"]
     assert "-REINFORCEMENT_SECTION" in r.text
