@@ -114,6 +114,7 @@ def curtail(
     head_couplers: bool = False,
     max_cages: int | None = None,
     length_step: float = LENGTH_STEP,
+    aim: float = 1.0,
 ) -> dict:
     """Runs from the head down, the head one with ``top_cage``.
 
@@ -121,7 +122,7 @@ def curtail(
     by the user, or the strongest there is), and the zones below are still designed.
     ``head_couplers``: the head cage is spliced with couplers, whatever the project's splices.
     ``max_cages`` and ``length_step`` (m): fewer cages and coarser run lengths, for a quicker search
-    (Standard design).
+    (Standard design). ``aim``: the utilisation every zone stays within.
     """
     pr = settings.piles
     # The design may run up to a face inside the slab (see ``design_top``); the bars run on into the
@@ -146,7 +147,7 @@ def curtail(
             np.maximum.at(crack, qp_band, crack_utilisation(pile, c, settings, qp))
         worst = np.maximum(strength, crack)
         band_util[c] = (strength, crack)
-        ok[c] = np.concatenate([[0], np.cumsum(worst > 1.0 + 1e-9)])  # failing bands before each index
+        ok[c] = np.concatenate([[0], np.cumsum(worst > aim + 1e-9)])  # failing bands before each index
     cages = _prune(cages, ok)
     if max_cages is not None and len(cages) > max_cages:
         cages = _spread(cages, top_cage, max_cages)

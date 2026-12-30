@@ -258,6 +258,7 @@ export async function renderTrials(host, h) {
         ${scen.berth_length_m ? line(`Whole ${fmt(scen.berth_length_m)} m berth`, (c) => saving(c.saving, c)) : ""}
         ${line("Concrete m³/m", (c) => fmt(c.concrete_m3_per_m, 2))}
         ${line("Reinforcement t/m", (c) => fmt(c.rebar_t_per_m, 3))}
+        ${cols.some((c) => c.carbon_t_per_m != null) ? line("Embodied carbon tCO₂e/m", (c) => fmt(c.carbon_t_per_m, 2)) : ""}
         ${line("Structural steel t/m", (c) => fmt(c.steel_t_per_m, 3))}
         ${line("Safe elements", (c) => `${c.safe_count} of ${c.safe_count + c.unsafe.length}${c.unsafe.length ? `<div class="hint flag-bad">Not safe: ${esc(c.unsafe.join(", "))}</div>` : ""}`)}
         <tr><th colspan="${cols.length + 1}" style="padding-top:14px">Each element: utilisation · cost per m</th></tr>

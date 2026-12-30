@@ -651,13 +651,14 @@ def strip_mrd(
 
 
 def strips_with_other_face(
-    rows: list[dict], tension_layers, mrd_of, cw_adsec, h: float, limits
+    rows: list[dict], tension_layers, mrd_of, cw_adsec, h: float, limits, aim: float = 1.0
 ) -> dict[str, str]:
     """MRd and crack widths of each station and strip again with the other face's own bars there (the
     strip's bars were sized with its minimum steel), as AdSec takes the whole cage.
 
     Returns {strip key: additional bars} for the strips that fail this check and pass it with more bars:
-    the least steel that does. Bars the user set are never changed."""
+    the least steel that does (``aim``: the utilisation to stay within). Bars the user set
+    are never changed."""
     more: dict[str, str] = {}
     by = {(r["layer"], tuple(r["station"]), r["strip"]): r for r in rows}
     for r in rows:
@@ -700,19 +701,27 @@ def strips_with_other_face(
                             t[0][0], limits[face], t[1][0], t[2][0], x if np.isfinite(x) else 0.0, hh
                         ),
                     }
-        if r["user_set"] or ((r["wk_mm"] or 0) <= limits[face] + 1e-9 and (r["ratio"] or 0) <= 1 + 1e-6):
+        if r["user_set"] or (
+            (r["wk_mm"] or 0) <= aim * limits[face] + 1e-9 and (r["ratio"] or 0) <= aim + 1e-6
+        ):
             continue
-        for text, o, d_o in c["heavier"]:
-            if r["M_kNm_per_m"] > mrd_of(o, d_o, c["n"], face, direction, False, other, hh=hh) + 1e-6:
-                continue
-            if c["qp"] is not None:
-                qm, qn, _, qv = c["qp"]
-                if np.asarray(qv, bool).any():
-                    break  # voided there: its crack width is not checked again above
-                if cw_adsec(qm, qn, o, d_o, face, direction, other, hh=hh).max() > limits[face] + 1e-9:
-                    continue
-            more[r["key"]] = text
-            break
+
+        def passes(o, d_o, goal, c=c, r=r, face=face, direction=direction, other=other, hh=hh) -> bool:
+            if r["M_kNm_per_m"] > goal * mrd_of(o, d_o, c["n"], face, direction, False, other, hh=hh) + 1e-6:
+                return False
+            if c["qp"] is None:
+                return True
+            qm, qn, _, qv = c["qp"]
+            if np.asarray(qv, bool).any():
+                return False  # voided there: its crack width is not checked again above
+            return cw_adsec(qm, qn, o, d_o, face, direction, other, hh=hh).max() <= goal * limits[face] + 1e-9
+
+        failing = (r["wk_mm"] or 0) > limits[face] + 1e-9 or (r["ratio"] or 0) > 1 + 1e-6
+        for goal in [aim] if aim >= 1 or not failing else [aim, 1.0]:
+            text = next((t for t, o, d_o in c["heavier"] if passes(o, d_o, goal)), None)
+            if text is not None:
+                more[r["key"]] = text
+                break
     for r in rows:
         r.pop("_calc", None)
     return more
@@ -2081,6 +2090,7 @@ def design_slab(
     uls = slab_loads(sheets, axes, sag, qp=False)
     qp = slab_loads(sheets, axes, sag, qp=True)
     uls, crane_rows = add_crane(uls, slab)
+    aim = slab.target_utilisation  # the utilisation the bars stay within, below 1.0 for spare capacity
     options = bar_options(settings)
     meshes = {}
     for layer in LAYERS:
@@ -2483,10 +2493,12 @@ def design_slab(
             ar = np.array([o[0] for o in opts])
             d_opt = np.array([opt_depth(o, f, face, direction) for o, f in zip(opts, dphi, strict=True)])
             eff = ar * np.minimum(d_opt / d, 1.0)
+            need = cell["req"].to_numpy()[:, None]
             strength = eff[None, :] >= cell["req"].to_numpy()[:, None] - 1e-6
             ok = strength.copy()
+            within = aim * eff[None, :] >= need - 1e-6  # with the spare capacity asked for
             if wq is not None:
-                crack_ok = np.ones_like(ok)
+                crack_ok, crack_aim = np.ones_like(ok), np.ones_like(ok)
                 for oi, o in enumerate(opts):
                     if lstrips:
                         for k, (qm, qn, _, qv) in qgroups.items():
@@ -2496,10 +2508,14 @@ def design_slab(
                             w = cw(qm, qn, o, d_opt[oi] + hh - h, face, direction, qv, hh=hh)
                             if w.max() > limits[face] + 1e-9:
                                 crack_ok[members[k], oi] = False
+                            if w.max() > aim * limits[face] + 1e-9:
+                                crack_aim[members[k], oi] = False
                         continue
                     w = cw(wq[layer], nq, o, d_opt[oi], face, direction, vm_q)
                     crack_ok[pos[(w > limits[face] + 1e-9) & (pos >= 0)], oi] = False
+                    crack_aim[pos[(w > aim * limits[face] + 1e-9) & (pos >= 0)], oi] = False
                 ok &= crack_ok
+                within &= crack_aim
             if design_rest and direction == rest_dir:
                 rest = np.array(
                     [
@@ -2510,7 +2526,12 @@ def design_slab(
                 )
             else:
                 rest = np.ones(len(opts), bool)
-            return eff, strength, ok & rest[None, :], rest
+            ok &= rest[None, :]
+            if aim < 1:
+                # Where no bars keep the spare capacity, the ones that pass at 1.0.
+                within &= rest[None, :]
+                ok = np.where(within.any(axis=1)[:, None], within, ok)
+            return eff, strength, ok, rest
 
         eff, strength_ok, ok, mesh_rest = assess(options, [o[1] for o in options])
         first = lambda m: np.where(m.any(axis=1), m.argmax(axis=1), m.shape[1] - 1)  # noqa: E731
@@ -2727,7 +2748,7 @@ def design_slab(
                     crack_u[hit] = np.fmax(crack_u[hit], vals[hit])
         # What sets the bars of a group of cells: the lightest bars for strength alone and with the
         # crack widths, against the bars given.
-        s_first = first(eff_all[None, :n_std] >= req_eff[:, None] - 1e-6)
+        s_first = first(aim * eff_all[None, :n_std] >= req_eff[:, None] - 1e-6)
         a_first = first(ok_all[:, :n_std])
         min_only = req_eff <= a_min + 1e-6
 
@@ -3034,7 +3055,7 @@ def design_slab(
                 "crack": crack_u,
             }
         )
-    more = strips_with_other_face(strip_rows, tension_layers, mrd_of, cw_adsec, h, limits)
+    more = strips_with_other_face(strip_rows, tension_layers, mrd_of, cw_adsec, h, limits, aim)
     if more and passes < OTHER_FACE_PASSES:
         # Designed again with those bars, so shear, punching, laps and the steel count them too. Bars
         # added to one face change the other face's check, hence more than one pass.
@@ -3569,6 +3590,21 @@ def design_slab(
             + " and all column (field) strips are designed together "
             f"at {len(frame['bounds']) - 1} stations measured from the {frame['from']}. The bars along "
             f"{frame['across']} are one design over the whole deck, with zones only where it needs more."
+        )
+    if aim < 1 and lay_u > 1 + 1e-6:
+        # Fails somewhere whatever the spare capacity: the design at 1.0, which fails by the least.
+        out = design_slab(name, slab.model_copy(update={"target_utilisation": 1.0}), *asked[2:])
+        out["notes"].append(
+            f"The bars cannot keep to the utilisation of {aim:g} asked for: some places do not pass at 1.0. "
+            "Designed to 1.0 instead, with no spare capacity kept."
+        )
+        return out
+    if aim < 1:
+        notes.append(
+            f"Bars chosen for a utilisation of at most {aim:g} (bending and crack width)."
+            if lay_u <= aim + 5e-3
+            else f"Bars chosen for a utilisation of at most {aim:g} (bending and crack width), but it "
+            f"reaches {lay_u:.2f} where bars you set, or the heaviest bars, cannot keep to it."
         )
     passed = (
         shear["passed"]

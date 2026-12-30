@@ -628,7 +628,19 @@ def design_pile(
         qp = crack_candidates(qp, pile.diameter)
     check = _Checker(pile, settings, loads, qp)
     strength = _Checker(pile, settings, loads)
-    passing = [a for fam in families if (a := _fewest(fam, check))]
+    # The utilisation to stay within, below 1.0 for spare capacity; a cage set by the user is checked as is.
+    aim = pile.target_utilisation if cage is None else 1.0
+    passing = [a for fam in families if (a := _fewest(fam, check, aim))]
+    if not passing and aim < 1:
+        passing = [a for fam in families if (a := _fewest(fam, check))]
+        if passing:
+            notes.append(
+                f"No cage stays within the utilisation of {aim:g} asked for: designed to 1.0 instead, with "
+                "no spare capacity kept."
+            )
+        aim = 1.0
+    elif aim < 1:
+        notes.append(f"Main bars chosen for a utilisation of at most {aim:g} (N–M and crack width).")
 
     key = _sort_key(settings)
     passed = bool(passing) and not breaches
@@ -695,6 +707,7 @@ def design_pile(
             area_min,
             qp,
             head_may_fail=not passed,
+            aim=aim,
             head_couplers=head_couplers,
             max_cages=STANDARD_ZONE_CAGES if standard else None,
             **({"length_step": STANDARD_ZONE_STEP} if standard else {}),
@@ -897,14 +910,14 @@ def _allow(ratio: float) -> float:
     return min(8.0, math.ceil(100 * ratio * 2 - 1e-6) / 2)
 
 
-def _fewest(fam: list[Arrangement], check) -> Arrangement | None:
-    """The cage of a family (in order of bar count) with the fewest bars that passes ``check``."""
-    if check(fam[-1]) > 1.0:
+def _fewest(fam: list[Arrangement], check, aim: float = 1.0) -> Arrangement | None:
+    """The cage of a family (in order of bar count) with the fewest bars whose ``check`` is within ``aim``."""
+    if check(fam[-1]) > aim:
         return None
     lo, hi = 0, len(fam) - 1  # fam[hi] passes
     while lo < hi:
         mid = (lo + hi) // 2
-        if check(fam[mid]) <= 1.0:
+        if check(fam[mid]) <= aim:
             hi = mid
         else:
             lo = mid + 1

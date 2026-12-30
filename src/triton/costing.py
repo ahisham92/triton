@@ -19,7 +19,16 @@ from .alignment import combine_parts
 from .design.combi import part_name
 from .furniture_inputs import costing_left_out
 from .materials import STEEL_DENSITY
-from .project import CombiWallInput, ElementCosting, PileInput, Prices, Project, Section, SheetPileInput
+from .project import (
+    CarbonFactors,
+    CombiWallInput,
+    ElementCosting,
+    PileInput,
+    Prices,
+    Project,
+    Section,
+    SheetPileInput,
+)
 
 
 def _money(x: float | None) -> float | None:
@@ -135,6 +144,24 @@ def _how(row: _Row, c: ElementCosting, what: str) -> str:
     if row.spacing:
         return f"{row.count} {what} at {row.spacing:.2f} m" + ("" if c.spacing else " (model spacing)")
     return f"{row.count} {what} (as in the model)"
+
+
+def embodied_carbon(factors: CarbonFactors, totals: dict[str, Any]) -> dict[str, Any] | None:
+    """Tonnes of CO2e of the quantities, by material (None while no factor is given), and the
+    materials used that have no factor."""
+    rows = [
+        ("concrete", totals["concrete_m3"], factors.concrete),
+        ("reinforcement", totals["rebar_t"], factors.rebar),
+        ("structural steel", totals["steel_t"], factors.steel),
+    ]
+    if all(f is None for _, _, f in rows):
+        return None
+    parts = {name: round(q * f / 1000, 1) for name, q, f in rows if f is not None}
+    return {
+        "parts": parts,
+        "total_t": round(sum(q * f for _, q, f in rows if f is not None) / 1000, 1),
+        "missing": [name for name, q, f in rows if f is None and q],
+    }
 
 
 def slab_links(slab: dict[str, Any]) -> dict[str, float]:
@@ -509,6 +536,16 @@ def cost_section(
     }
     per_m = {k: round(v / berth, 3) for k, v in totals.items() if k in ("concrete_m3", "rebar_t", "steel_t")}
     per_m["cost"] = _money(total / berth)
+    carbon = embodied_carbon(prices.carbon, totals)
+    if carbon:
+        totals["carbon_t"] = carbon["total_t"]
+        per_m["carbon_t"] = round(carbon["total_t"] / berth, 3)
+        if carbon["missing"]:
+            notes.append(
+                "Embodied carbon leaves out "
+                + ", ".join(carbon["missing"])
+                + ": no factor on the Project tab."
+            )
     missing = sorted(
         {
             m
@@ -533,6 +570,7 @@ def cost_section(
         "rows": out_rows,
         "totals": totals,
         "per_m": per_m,
+        "carbon": carbon,
         "notes": notes,
         "run_at": results.get("run_at"),
         "changed": results.get("changed"),

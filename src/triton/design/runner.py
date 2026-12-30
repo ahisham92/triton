@@ -155,6 +155,15 @@ def section_alignment(
     return section_parts(section.alignment, sheets, along_axis(section))
 
 
+def with_main_bars(settings: DesignSettings, element: Any) -> DesignSettings:
+    """The design settings with the element's own main bar sizes, when it has them."""
+    own = getattr(element, "main_bars", None)
+    if not own:
+        return settings
+    bars = settings.reinforcement.model_copy(update={"bar_diameters": sorted(set(own))})
+    return settings.model_copy(update={"reinforcement": bars})
+
+
 def run_section(
     settings: DesignSettings,
     section: Section,
@@ -311,7 +320,9 @@ def _design(
         positions = _positions(raw.get(name, {}))
         count = element.count or len(positions) or 1
         if isinstance(element, CombiWallInput):
-            wall = design_combi_wall(name, element, settings, own, section.user_cages.get(name), standard)
+            wall = design_combi_wall(
+                name, element, with_main_bars(settings, element), own, section.user_cages.get(name), standard
+            )
             wall["notes"][:0] = notes
             wall["peaks"] = peaks
             # The infill's moments are its share of the Plaxis ones, the share of the peak's zone.
@@ -334,7 +345,9 @@ def _design(
                 )
             walls.append(wall)
             continue
-        d = design_pile(name, element, settings, own, section.user_cages.get(name), standard)
+        d = design_pile(
+            name, element, with_main_bars(settings, element), own, section.user_cages.get(name), standard
+        )
         d.notes[:0] = notes
         out = d.to_dict()
         out["peaks"] = peaks
@@ -549,7 +562,7 @@ def _design(
             b = design_beam(
                 name,
                 placed,
-                settings,
+                with_main_bars(settings, element),
                 own,
                 geo,
                 section.elements,
@@ -625,7 +638,7 @@ def _design(
             d = design_slab_meshes(
                 name,
                 element_in_part(placed, part),
-                settings,
+                with_main_bars(settings, element),
                 own,
                 geo,
                 section.elements,
