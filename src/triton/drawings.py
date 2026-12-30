@@ -708,6 +708,7 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
     else:
         conn = None
     bar_top = max((r["bar_top_m"] for run in runs for r in run["rows"]), default=head)
+    through = _legs_through(runs[0]["rows"]) if runs else []  # inner L legs through outer bars, as detailed
     tops = [r["top_m"] for r in runs] + [head, bar_top]
     top = max(t for t in tops if t is not None)
     bottom = toe if toe is not None else min(r["bottom_m"] for r in runs)
@@ -778,7 +779,7 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
     # A long pile is broken in its longest plain length (no bar end, lap, zone or joint), as the office
     # does, so the drawing stays within 500 mm on paper (an A1 sheet with its title and caption).
     g = 4 * s  # left between the two break lines
-    top_y = cap_top + 1.0 * s + h + (1.4 * h if warn else 0.0)
+    top_y = cap_top + 1.0 * s + h + (1.4 * h if warn else 0.0) + (1.4 * h if through else 0.0)
     need = (top_y - (y_toe - 4 * s - 2 * h)) - 500 * s
     brk: tuple[float, float] | None = None
     if need > 0:
@@ -991,6 +992,9 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
             v.text(q, words)
     if warn:
         v.text((min(x_t0 - 1.2 * s, -w), cap_top + 1.0 * s + 1.4 * h), warn)
+    if through:  # over the host (and the head's warning)
+        y = cap_top + 1.0 * s + 1.4 * h * (2 if warn else 1)
+        v.text((min(x_t0 - 1.2 * s, -w), y), "CHECK: L LEGS RUN THROUGH OUTER BARS - SEE NOTE BELOW", 1.0)
     for j in joints:
         y = j["level_m"] * 1000
         v.line("dims", (-D / 2, Y(y)), (D / 2, Y(y)))
@@ -1116,6 +1120,15 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
         words = "; ".join(x["label"] for x in j["additional"]) or "no additional bars"
         off = "" if j in joints else " (not on the pile: not drawn)"
         caption.append(f"CONSTRUCTION JOINT {j['level_m']:+.2f}: {words}{off}")
+    if through:
+        caption.append(
+            "CHECK: as detailed, "
+            + "; ".join(
+                f"the L legs of row {a} at {_f(z)} run through the bars of row {b}" for a, b, z in through
+            )
+            + " (rings in line, legs turned outwards at one level): stagger the rings, or turn those legs"
+            " inwards or lower, on the shop drawings"
+        )
     if cas:
         caption.append(_casing_words(cas))
     twin = [_twin_words(p, i) for i, q in enumerate(p.get("positions") or []) if q.get("twins")]
@@ -1139,6 +1152,35 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
             _casing_section(sv, cas, D)
             sv.caption += textwrap.wrap(_casing_words(cas, short=True), 40)
         out.append(sv)
+    return out
+
+
+def _legs_through(rows: list[dict[str, Any]]) -> list[tuple[int, int, float]]:
+    """Where the L legs of a top run, turned outwards, run through the bars of a row outside them: (the
+    inner row, the outer row, both counted from 1 outside, the leg's level m). A leg runs through an outer
+    bar when it is no higher than that bar's top (and its leg) and in line with it, closer than their two
+    radii round the outer ring."""
+    out = []
+    for j, a in enumerate(rows):
+        leg = (a.get("leg_m") or 0.0) * 1000
+        if leg <= 0 or not a.get("count"):
+            continue
+        for i, b in enumerate(rows):
+            r_a, r_b = a["radius_mm"], b["radius_mm"]
+            touch = (a["diameter_mm"] + b["diameter_mm"]) / 2
+            if i == j or not b.get("count") or r_b <= r_a or r_a + leg < r_b - touch:
+                continue
+            if a["bar_top_m"] * 1000 > b["bar_top_m"] * 1000 + touch:
+                continue  # over the outer bars' tops and legs
+            step, a0 = 360.0 / b["count"], a.get("first_bar_angle_deg") or 0.0
+            b0 = b.get("first_bar_angle_deg") or 0.0
+            near = min(
+                abs((a0 + 360.0 * k / a["count"] - b0 + step / 2) % step - step / 2)
+                for k in range(a["count"])
+            )
+            if math.radians(near) * r_b < touch:
+                out.append((j + 1, i + 1, a["bar_top_m"]))
+                break
     return out
 
 
@@ -5136,8 +5178,8 @@ def _layers_of(items: list[dict[str, Any]]) -> set[str]:
 
 def _flagged(views: list[View], e: dict[str, Any] | None, what: str = "") -> list[View]:
     """The views of an element whose design did not pass or lacks bars (``design.export``'s ``passed`` and
-    ``failing``), drawn as designed, with a CHECK note over each drawing (wrapped to its width) and why in
-    the caption (in full under the first view, the others pointing to it)."""
+    ``failing``), drawn as designed, with a CHECK note over each drawing (wrapped to its width): why in
+    full in the first view's caption, the others' notes pointing to it."""
     import textwrap
 
     if not e or not views or (e.get("passed") is not False and not e.get("failing")):
@@ -5147,23 +5189,24 @@ def _flagged(views: list[View], e: dict[str, Any] | None, what: str = "") -> lis
     state = " ".join(
         f"{what} {'design not passed' if e.get('passed') is False else 'design incomplete'}".split()
     )
-    note = f"CHECK: {state}{over} - see note below".upper()
     why = "; ".join(str(x).rstrip(". ") for x in e.get("failing") or []) or "see the design report"
     full = f"CHECK: {state}{over}: {why}. Drawn as designed: to be resolved before construction"
-    for k, v in enumerate(views):
+    for v in views:
         if v._done:  # framed already (a beam elevation, sized to its sheet): framed again with the note
             v.items, v._done = [i for i in v.items if "role" not in i], False
-        if not v.items:
-            continue
+    drawn = [v for v in views if v.items]
+    for k, v in enumerate(drawn):
         s = v.scale
         x0, _, x1, y1 = box(v.items)
         width = (x1 - x0) / s  # on paper (mm)
+        where = "below" if k == 0 else f"under {drawn[0].heading.replace(': ', ' - ')}"
+        note = f"CHECK: {state}{over} - see note {where}".upper()
         lines = textwrap.wrap(note, max(24, int(width / (CHAR_W * TEXT_MM))))
         for i, words in enumerate(lines):
             v.text((x0, y1 + 2 * s + (len(lines) - 1 - i) * 1.4 * TEXT_MM * s), words, 1.0)
-        line = full if k == 0 else f"CHECK: {state}{over}: see the note under {views[0].name}"
-        room = max(width + 10, 0.8 * TEXT_MM * 1.6 * len(v.heading))
-        v.caption += textwrap.wrap(line, max(30, int(room / (0.8 * TEXT_MM * 0.9))))
+        if k == 0:
+            room = max(width + 10, 0.8 * TEXT_MM * 1.6 * len(v.heading))
+            v.caption += textwrap.wrap(full, max(30, int(room / (0.8 * TEXT_MM * 0.9))))
     return views
 
 

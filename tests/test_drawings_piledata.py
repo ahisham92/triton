@@ -270,7 +270,10 @@ def test_a_pile_that_did_not_pass_is_drawn_with_a_check_note_and_why():
     cap = " ".join(el["caption"])
     assert "CHECK: design not passed, utilisation 1.05" in cap and "strongest one reaches 1.05" in cap
     assert "QP crack" in cap
-    assert any("see the note under Pile(1) - elevation" in c for c in [" ".join(a["caption"])])
+    assert "SEE NOTE BELOW" in " ".join(t["text"] for t in checks(el))
+    for v in (a, b):  # the sections point to the elevation's note, with nothing more in their captions
+        assert "SEE NOTE UNDER PILE(1) - ELEVATION" in " ".join(t["text"] for t in checks(v))
+        assert not any("CHECK" in c for c in v["caption"])
 
 
 def test_a_pile_that_passed_has_no_check():
@@ -395,3 +398,58 @@ def test_twin_king_piles_are_drawn_and_counted_once_and_noted():
     dims = [i["text"] for v in beam for i in v["items"] if i["type"] == "dim"]
     assert "10" not in dims
     assert any("KP-02 (a twin 10 mm away)" in c for v in beam for c in v["caption"])
+
+
+# --- PILE-11: inner rings' L legs, turned outwards, through the outer bars --------------------------------
+
+
+def with_legs(leg_m: float = 0.4, shape: str = "L") -> dict:
+    """The bar file of a pile whose two rings go up into the deck to one level, L legs on both rows."""
+    p = pile_result()
+    conn = {
+        "host": "Deck",
+        "host_kind": "slab",
+        "host_top_m": 3.0,
+        "host_soffit_m": 2.0,
+        "shape": shape,
+        "rows": [
+            {"count": r["count"], "diameter_mm": r["diameter"], "bar_top_m": 2.9, "anchor_top_m": 2.0}
+            | {"up_m": 0.9, "leg_m": leg_m, "short_m": 0.1, "bar_length_m": 21.9}
+            for r in p["arrangement"]["rings"]
+        ],
+    }
+    p["connections"] = [conn, conn]
+    return pile_cages("x", {"piles": [p]})
+
+
+def test_inner_l_legs_in_line_with_the_outer_bars_are_flagged_to_check():
+    el = views(with_legs())[0]
+    assert el["name"] == "Pile(1) - elevation"
+    (note,) = [i for i in el["items"] if i["type"] == "text" and i["text"].startswith("CHECK: L LEGS")]
+    assert note["text"] == "CHECK: L LEGS RUN THROUGH OUTER BARS - SEE NOTE BELOW"
+    assert note["h"] >= 2.5 * el["scale"] - 0.1  # 2.5 mm on paper at least
+    frame = next(i for i in el["items"] if i.get("role") == "frame")
+    assert min(frame["a"][1], frame["b"][1]) < note["at"][1] < max(frame["a"][1], frame["b"][1])
+    cap = " ".join(el["caption"])
+    assert "CHECK: as detailed, the L legs of row 2 at +2.90 run through the bars of row 1" in cap
+    assert "stagger the rings, or turn those legs inwards or lower, on the shop drawings" in cap
+    # Straight bars into the deck: nothing to flag.
+    el = views(with_legs(0.0, "straight"))[0]
+    assert not any("L LEGS" in t for t in texts(el)) and "L legs" not in " ".join(el["caption"])
+
+
+def test_inner_legs_staggered_higher_or_short_of_the_outer_bars_are_not_flagged():
+    from triton.drawings import _legs_through
+
+    def rows(leg: float = 400.0, angle: float = 0.0, top: float = 2.9, n: int = 20) -> list[dict]:
+        outer = {"count": 20, "diameter_mm": 32.0, "radius_mm": 499.0, "bar_top_m": 2.9, "leg_m": 0.4}
+        inner = {"count": n, "diameter_mm": 25.0, "radius_mm": 430.5, "bar_top_m": top, "leg_m": leg / 1000}
+        return [outer | {"first_bar_angle_deg": 0.0}, inner | {"first_bar_angle_deg": angle}]
+
+    assert _legs_through(rows()) == [(2, 1, 2.9)]  # in line, at the outer bars' top
+    assert _legs_through(rows(top=2.8)) == [(2, 1, 2.8)]  # lower: through the outer bars' straight length
+    assert _legs_through(rows(n=10)) == [(2, 1, 2.9)]  # every other outer bar, still in line
+    assert _legs_through(rows(angle=9.0)) == []  # staggered half a bar spacing: between the outer bars
+    assert _legs_through(rows(top=3.0)) == []  # over the outer bars and their legs
+    assert _legs_through(rows(leg=30.0)) == []  # short of the outer ring
+    assert _legs_through(rows(leg=0.0)) == []  # straight
