@@ -123,10 +123,47 @@ def test_a_pick_of_the_deck_alone_goes_by_the_whole_sections_piles():
 
 
 @pytest.mark.parametrize(
+    "found",
+    [
+        {"punching": [{"pile": "Pile(1)", "passed": True, "utilisation": 0.6}]},
+        # "Punching for" leaving every head out, or piles with no results to check punching with.
+        {"notes": ["1 pile heads inside the slab: results inside them are left out."]},
+    ],
+)
+def test_a_deck_whose_design_found_pile_heads_fails_on_shear_with_no_piles_in_the_results(found):
+    # The Deck designed alone in a section whose workbook has the piles: its design found them and left
+    # out the shear near them, so a failing shear check is a real failure.
+    c = check_of(section(deck(**found)))
+    assert c["passed"] is False and c["not_checked"] == []
+    assert c["failing"] == ["shear check not passed (utilisation 1.81)"]
+    out = deck_views(section(deck(**found)))
+    assert notes(out[0]) == ["CHECK: DESIGN NOT PASSED - SEE NOTE BELOW"]
+    assert all(notes(v) and "NOT CHECKED" not in " ".join(notes(v)) for v in out)
+
+
+def test_the_deck_designed_alone_with_the_piles_in_its_workbook_is_checked():
+    # The slab design's own record of the pile heads it found, with no pile designed and no punching
+    # checked ("Punching for" another pile): its failing shear check is a failure.
+    from test_slabs import deck_workbook
+
+    from triton.design.runner import run_section
+    from triton.project import DesignSettings, PileInput, Section, SlabInput
+
+    slab = SlabInput(thickness=800, crack_width_limit=0.3, crack_width_limit_bottom=0.3, punching_piles=["P"])
+    els = {"Deck": slab, "Pile(1)": PileInput(head_level=2.7)}
+    res = run_section(DesignSettings(), Section(elements=els, end_trim=0.0), deck_workbook(), only=["Deck"])
+    (d,) = res["slabs"]
+    assert not res.get("piles") and d["punching"] == []
+    d["shear"]["passed"], d["passed"] = False, False
+    c = check_of({**res, "slabs": [d]})
+    assert c["passed"] is False and c["not_checked"] == []
+    assert any(x.startswith("shear check not passed") for x in c["failing"])
+
+
+@pytest.mark.parametrize(
     "other, why",
     [
         ({"utilisation": 1.05}, None),  # the bars
-        ({"punching": [{"pile": "Pile(1)", "passed": False, "utilisation": 1.2}]}, None),
         ({"restraint": {"check": "design", "layers": {"top_x": {"passed": False}}}}, None),
         ({"openings": {"manholes": [{"name": "Manhole 1", "passed": False}], "channels": []}}, None),
         ({"failure": ["Manhole 1 fails with the bars drawn (Openings tab)."]}, "Manhole 1 fails"),
@@ -145,6 +182,18 @@ def test_a_deck_failing_on_shear_and_another_check_with_no_piles_still_fails_on_
     assert all(notes(v)[0].startswith("CHECK: DESIGN NOT PASSED") for v in out)
     cap = " ".join(first["caption"])
     assert "CHECK: design not passed" in cap and "shear check" not in cap
+
+
+def test_a_restraint_reported_not_designed_for_is_no_failure():
+    # "Report only": the restraint crack width is shown but chooses no bars and counts in no pass.
+    d = deck(restraint={"check": "report", "layers": {"top_x": {"passed": False, "wk": 0.4, "limit": 0.3}}})
+    c = check_of(section(d))
+    assert c == {"passed": None, "utilisation": 0.988, "failing": [], "not_checked": c["not_checked"]}
+    assert c["not_checked"] == [{"check": "shear", "why": NO_PILES_SHEAR}]
+    out = deck_views(section(d))
+    first, links = out[0], next(v for v in out if v["name"] == "Deck - shear links")
+    assert notes(first) == [NOT_CHECKED] and notes(links) == [NOT_CHECKED]
+    assert not any("not passed" in x for v in out for x in v["caption"])
 
 
 def test_a_deck_checked_as_drawn_leaves_its_shear_findings_out_of_the_failure():

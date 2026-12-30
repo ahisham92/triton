@@ -45,9 +45,10 @@ Each pile, king pile tube, beam, slab and approach slab says whether its design
 passed (``passed``, ``utilisation``) and, where it did not or lacks bars, why
 (``failing``): the drawings flag it on its views. A slab also lists the checks
 its design could not make (``not_checked``: the check and why): when the
-section's results hold no piles, the shear within 2d of the pile faces cannot
-be left out, so a deck's failing shear check is not made rather than failed
-(``passed`` None unless another check failed).
+section's results hold no piles and the deck's design found no pile heads, the
+shear within 2d of the pile faces cannot be left out, so a deck's failing shear
+check is not made rather than failed (``passed`` None unless another check
+failed).
 
 Coordinates stay in the Plaxis model system; the script maps them to the
 Revit project base point.
@@ -516,13 +517,19 @@ NO_PILES_SHEAR = (
 )
 
 
+# The slab design's note when it found pile heads under the slab (from the workbook's geometry, whatever
+# was designed) and so left out the results inside them and the shear within 2d of their faces.
+PILE_HEADS_LEFT_OUT = "pile heads inside the slab: results inside them are left out"
+
+
 def _slab_check(d: dict[str, Any], piles: bool) -> dict[str, Any]:
     """``_check`` of a slab, with the checks its design could not make (``not_checked``). With no piles in
-    the section's results the design cannot leave out the shear within 2d of the pile faces (punching
-    governs there), so the peaks at the pile heads count: a failing shear check is then not made rather
-    than failed, and the slab fails only where another check does (``passed`` None where none does)."""
+    the section's results and none found by the slab's own design, the design cannot leave out the shear
+    within 2d of the pile faces (punching governs there), so the peaks at the pile heads count: a failing
+    shear check is then not made rather than failed, and the slab fails only where another check does
+    (``passed`` None where none does)."""
     shear = d.get("shear") if isinstance(d.get("shear"), dict) else {}
-    if piles or shear.get("passed") is not False:
+    if piles or _found_pile_heads(d) or shear.get("passed") is not False:
         return {**_check(d), "not_checked": []}
     from .drawn import sentences
 
@@ -538,19 +545,27 @@ def _slab_check(d: dict[str, Any], piles: bool) -> dict[str, Any]:
     return {**out, "not_checked": [{"check": "shear", "why": NO_PILES_SHEAR}]}
 
 
+def _found_pile_heads(d: dict[str, Any]) -> bool:
+    """Whether a slab's own design found pile heads under it, so left out the shear near them: it checked
+    punching at some, or its notes say it left out the results inside them (also where the slab setting
+    "Punching for" leaves every head out, or the piles have no results to check punching with)."""
+    return bool(d.get("punching")) or any(PILE_HEADS_LEFT_OUT in str(n) for n in d.get("notes") or [])
+
+
 def _fails_besides_shear(d: dict[str, Any]) -> bool:
     """Whether a slab's design fails on a check other than the shear: its own reasons, its bending and
-    crack width (the utilisation, which counts no shear in a designed slab), punching, restraint
-    cracking or an opening."""
+    crack width (the utilisation, which counts no shear in a designed slab), restraint cracking where the
+    design counts it (slab setting "Design", not "Report only") or an opening. Punching cannot fail here:
+    a slab that checked it found pile heads (``_found_pile_heads``)."""
     if d.get("failure") or d.get("utilisation") is None:
         return True
     if d.get("drawn"):  # checked as drawn: every failure is one of its findings (``failure``)
         return False
-    restraint = ((d.get("restraint") or {}).get("layers") or {}).values()
+    rs = d.get("restraint") or {}
+    restraint = (rs.get("layers") or {}).values() if rs.get("check", "design") == "design" else []
     openings = (d.get("openings") or {}).get("manholes", []) + (d.get("openings") or {}).get("channels", [])
     return (
         d["utilisation"] > 1
-        or any(p.get("passed") is False for p in d.get("punching") or [])
         or any(r.get("passed") is False for r in restraint)
         or any(o.get("passed") is False for o in openings)
     )

@@ -6565,8 +6565,9 @@ def _flagged(views: list[View], e: dict[str, Any] | None, what: str = "") -> lis
     """The views of an element whose design did not pass or lacks bars (``design.export``'s ``passed`` and
     ``failing``), drawn as designed, with a CHECK note over each drawing (wrapped to its width): why in
     full in the first view's caption, the others' notes pointing to it. A check the design could not make
-    (``not_checked``: a deck's shear when its section's results hold no piles) is no failure: its note, in
-    full, goes over the first drawing and over the drawing of what it checks (``View.shows``)."""
+    (``not_checked``: a deck's shear when its section's results hold no piles and its design found none)
+    is no failure: its note, in full, goes over the first drawing and over the drawing of what it checks
+    (``View.shows``)."""
     import textwrap
 
     failed = bool(e) and (e.get("passed") is False or bool(e.get("failing")))
