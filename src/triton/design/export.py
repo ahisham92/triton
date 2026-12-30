@@ -10,7 +10,8 @@ have to repeat any design logic:
   the angle of the first bar (degrees, anticlockwise from the model X axis;
   the other bars follow at equal steps) and the top and bottom level of the
   bars, including the lap below the run. The top run's ``bar_top_m`` is where
-  the anchorage the design asks would reach;
+  the anchorage the design asks would reach; no bar runs lower than the cover
+  above the toe, and the rings sit inside the links the shear design chose;
 * how the top bars really end at each position (``positions[i].connection``):
   the slab or beam over the head in the model, "L" or "straight", and per row
   the real ``bar_top_m``, the L leg (``leg_m``, outwards under the top bars),
@@ -77,6 +78,12 @@ def pile_cages(
         else:
             tube = None
         runs = c.get("runs") or [_single_run(p)]
+        # The design places the rings for the link size it was given; the shear design may choose a larger
+        # one, so the rings move in by the difference and keep the cover to the links. The bars stop the
+        # cover short of the toe (the design's runs reach it, or up to one 50 mm step below it).
+        inward = link - p["section"]["link_diameter_mm"]
+        toe = p["section"].get("toe_level_m")
+        end = None if toe is None else round(toe + p["section"]["cover_mm"] / 1000, 3)
         piles.append(
             {
                 "element": p["element"],
@@ -94,7 +101,7 @@ def pile_cages(
                 "link_zones": [
                     {
                         "top_m": z.get("top"),
-                        "bottom_m": z.get("bottom"),
+                        "bottom_m": _above_end(z.get("bottom"), end, z.get("top")),
                         "spacing_mm": z.get("spacing_mm"),
                         "label": z.get("link"),
                     }
@@ -104,22 +111,22 @@ def pile_cages(
                 "runs": [
                     {
                         "top_m": r["top"],
-                        "bottom_m": r["bottom"],
+                        "bottom_m": r["bottom"] if toe is None else round(max(r["bottom"], toe), 3),
                         "label": r["cage"]["label"],
                         # Inner link rings (same size and pitch as the outer links), one per inner row.
                         "inner_link_hoops_mm": [
-                            round(2 * (ring["radius"] + ring["diameter"] / 2 + link / 2), 1)
+                            round(2 * (ring["radius"] - inward + ring["diameter"] / 2 + link / 2), 1)
                             for ring in r["cage"]["rings"][1:]
                         ],
                         "rows": [
                             {
                                 "count": ring["count"],
                                 "diameter_mm": ring["diameter"],
-                                "radius_mm": ring["radius"],
+                                "radius_mm": ring["radius"] - inward,
                                 "first_bar_angle_deg": 0.0,
                                 "bar_top_m": round(r["top"] + above, 3),
-                                "bar_bottom_m": round(r["bottom"] - lap, 3),
-                                "bar_length_m": length,
+                                "bar_bottom_m": _above_end(round(r["bottom"] - lap, 3), end),
+                                "bar_length_m": _cut_length(length, round(r["bottom"] - lap, 3), end),
                             }
                             for ring, lap, length, above in zip(
                                 r["cage"]["rings"],
@@ -327,10 +334,34 @@ def _connections(out: dict[str, Any], results: dict[str, Any], stored: dict[tupl
         stored = {k: stored.get(k) or v for k, v in found.items()}
     for p in out["piles"]:
         conns = stored.get((p["element"], p["part"])) or []
+        # The real lengths from this file's top run (a run down to the toe stops the cover short of it).
+        top = p["runs"][0]["rows"] if p["runs"] else []
+        conns = [_lengths_from(c, top) for c in conns]
         for pos, c in zip(p["positions"], conns, strict=False):
             if c is not None:  # nothing over the head: no key
                 pos["connection"] = c
         p["connections"] = connection_groups(conns)
+
+
+def _lengths_from(c: dict[str, Any] | None, rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """A connection with each row's bar length ("L=") from the top run's ``rows``, less what a straight
+    bar stops short of its anchorage (as ``clashes.pile_connections`` works it out)."""
+    if c is None or [(r["count"], r["diameter_mm"]) for r in c.get("rows") or []] != [
+        (r["count"], r["diameter_mm"]) for r in rows
+    ]:
+        return c
+    return {
+        **c,
+        "rows": [
+            {
+                **cr,
+                "bar_length_m": cr.get("bar_length_m")
+                if r.get("bar_length_m") is None
+                else round(r["bar_length_m"] - (cr.get("short_m") or 0.0), 2),
+            }
+            for cr, r in zip(c["rows"], rows, strict=True)
+        ],
+    }
 
 
 def _approach(a: dict[str, Any]) -> dict[str, Any]:
@@ -672,6 +703,21 @@ def _voids(v: dict[str, Any] | None) -> dict[str, Any] | None:
         "to_m": v["run"][1],
         "positions_m": v["positions"],
     }
+
+
+def _above_end(level: float | None, end: float | None, top: float | None = None) -> float | None:
+    """A level (m) no lower than the bars' end ``end`` (the toe and its cover); a zone whose ``top`` is not
+    above the end stays as it is."""
+    if level is None or end is None or (top is not None and top <= end):
+        return level
+    return round(max(level, end), 3)
+
+
+def _cut_length(length: float | None, bottom: float, end: float | None) -> float | None:
+    """A bar's length (m) once its bottom (m) is raised to ``end``: to the cm below, so it stays clear."""
+    if length is None or end is None or bottom >= end:
+        return length
+    return math.floor(round((length - (end - bottom)) * 100, 6)) / 100
 
 
 def _single_run(p: dict[str, Any]) -> dict[str, Any]:
