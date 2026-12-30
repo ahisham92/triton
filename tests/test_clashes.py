@@ -266,6 +266,23 @@ def test_each_pile_keeps_its_connection_and_real_bar_lengths(designed):
     assert pile_cages("x", results)["piles"][0]["connections"] == d["connections"]
 
 
+def test_kept_connections_from_other_settings_are_worked_out_again(designed):
+    """The bar file keeps each pile's connection from the design, unless it names another element or
+    other levels over the head than the section's Clashes settings give now (kept before they changed)."""
+    from copy import deepcopy
+
+    from triton.design.export import pile_cages
+
+    _, _, results = designed
+    r = deepcopy(results)
+    mid = ClashSettings(plate_level="mid")
+    C.apply_connections(r, mid)
+    kept = r["piles"][0]["connections"][0]
+    assert pile_cages("x", r, clashes=mid)["piles"][0]["positions"][0]["connection"] == kept
+    now = pile_cages("x", r, clashes=ClashSettings())["piles"][0]["positions"][0]["connection"]
+    assert now["host_top_m"] == pytest.approx(kept["host_top_m"] - 0.4)  # the 800 deck's top at its plate
+
+
 def test_the_front_beam_is_checked_against_the_water():
     from triton.project import WaterLevel
 
@@ -274,7 +291,7 @@ def test_the_front_beam_is_checked_against_the_water():
     project = Project(sections=[section])
     beam = {"element": "Front Beam", "kind": "front_beam", "level_m": 2.7, "depth_mm": 1600.0}
     rear = {**beam, "element": "Rear Beam", "kind": "rear_beam"}
-    rule = ClashSettings()
+    rule = ClashSettings(plate_level="mid")  # the plates at mid-depth: the soffit 0.8 m under the level
 
     def check(level):
         return C.water_check(project, section, rule, {"beams": [{**beam, "level_m": level}, rear]})
@@ -287,3 +304,74 @@ def test_the_front_beam_is_checked_against_the_water():
     assert wet["severity"] == "critical" and "cofferdam" in wet["text"]
     section.furniture.protrusion = False
     assert len(check(2.7)) == 1
+
+
+def test_a_corner_part_finds_the_deck_or_beam_over_each_pile_in_its_own_axes():
+    """A corner berth's slabs and beams are given in their part's own axes (``frame``): Part 2 turned 90°
+    about the corner. Each pile is turned into a part's axes before the box test, and where the two parts'
+    boxes overlap past the corner it is the part's on whose side of the corner (x + y = 0) it stands."""
+
+    def frame(n: int, deg: float) -> dict:
+        return {"part": f"Part {n}", "rotation_deg": deg, "pivot_m": [0.0, 0.0], "run_m": [None, None]}
+
+    def beam(n: int, deg: float) -> dict:
+        return {
+            "element": f"Front Beam · Part {n}",
+            "frame": frame(n, deg),
+            "along": "Y",
+            "start_m": -20.0 if n == 1 else -1.0,
+            "end_m": 1.0 if n == 1 else 20.0,
+            "centre_m": 0.0,
+            "width_mm": 2000.0,
+            "depth_mm": 2000.0,
+            "level_m": 3.5,
+        }
+
+    def deck(n: int, deg: float) -> dict:
+        y = [-20.0, 8.0] if n == 1 else [-8.0, 20.0]
+        return {
+            "element": f"Deck · Part {n}",
+            "frame": frame(n, deg),
+            "box_m": {"X": [-12.0, -1.0], "Y": y},
+            "thickness_mm": 700.0,
+            "level_m": 3.5,
+        }
+
+    # Part 1 runs up Y to the corner (0, 0); Part 2 on along X: its own (x, y) is the plan's (-y, x).
+    at = [
+        ("Front Beam · Part 1", (0.0, -10.0)),
+        ("Front Beam · Part 2", (10.0, 0.0)),  # own axes (0, 10)
+        ("Deck · Part 2", (10.0, 6.0)),  # own axes (-6, 10)
+        ("Deck · Part 2", (-3.0, 6.0)),  # in both decks' boxes, past the corner on Part 2's side
+        ("Deck · Part 1", (-6.0, 3.0)),  # in both, on Part 1's side
+        (None, (10.0, -6.0)),  # seaward of Part 2's front beam
+    ]
+    rows = [{"count": 20, "diameter_mm": 25.0, "radius_mm": 500.0, "bar_top_m": 3.2, "bar_length_m": 9.0}]
+    drawing = {
+        "beams": [beam(1, 0.0), beam(2, 90.0)],
+        "slabs": [deck(1, 0.0), deck(2, 90.0)],
+        "piles": [
+            {
+                "element": "Pile(1)",
+                "part": "pile",
+                "diameter_mm": 1200.0,
+                "head_level_m": 1.6,
+                "runs": [{"top_m": 1.6, "rows": rows}],
+                "positions": [{"x": x, "y": y} for _, (x, y) in at],
+            }
+        ],
+    }
+    punching = {"x": -6.0, "y": 10.0, "d_mm": 600.0, "link_radii_mm": [800.0], "asw_mm2_per_perimeter": 400.0}
+    results = {"slabs": [{"element": "Deck · Part 2", "punching": [punching]}]}
+    rule = ClashSettings()
+    hosts = C._hosts(rule, drawing, results)
+    found = [(h.element if h else None) for h in (C.host_at(hosts, x, y) for _, (x, y) in at)]
+    assert found == [name for name, _ in at]
+    conns = C.pile_connections(rule, drawing, results)[("Pile(1)", "pile")]
+    assert [c and c["host"] for c in conns] == found
+    beam_conn = conns[1]
+    assert beam_conn["host_soffit_m"] == 1.5 and beam_conn["shape"] == "straight"
+    # The heads (the Clashes tab) are in the element's own axes, as its bars and its punching results are.
+    heads, _ = C.heads(rule, DesignSettings(), drawing, results)
+    head = next(h for h in heads if h.host.element == "Deck · Part 2" and h.index == 2)
+    assert (head.x, head.y) == pytest.approx((-6.0, 10.0)) and head.punch_info is not None
