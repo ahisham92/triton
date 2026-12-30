@@ -10,7 +10,8 @@ have to repeat any design logic:
   the angle of the first bar (degrees, anticlockwise from the model X axis;
   the other bars follow at equal steps) and the top and bottom level of the
   bars, including the lap below the run. The top run's ``bar_top_m`` is where
-  the anchorage the design asks would reach;
+  the anchorage the design asks would reach; no bar runs lower than the cover
+  above the toe, and the rings sit inside the links the shear design chose;
 * how the top bars really end at each position (``positions[i].connection``):
   the slab or beam over the head in the model, "L" or "straight", and per row
   the real ``bar_top_m``, the L leg (``leg_m``, outwards under the top bars),
@@ -21,7 +22,9 @@ have to repeat any design logic:
 A combi wall's infill also carries its king pile (``tube``): the steel tube as
 rolled, its toe level, the corrosion zones down it with their losses, the
 infill bottom, the king pile spacing and the sheet piles between the king
-piles. A value the results do not give is None.
+piles. A value the results do not give is None. A pile with a permanent steel
+casing carries it (``casing``): its levels and, for a casing designed with the
+pile, its wall and grade.
 
 Beams (``beams``): the straight cage between the beam's ends along global X or
 Y, each longitudinal bar at its place in the section (y across from the
@@ -35,6 +38,10 @@ down the wall, both faces' vertical bars, the horizontal bars and the links, and
 Slabs (``slabs``): per face and direction, the basic mesh and each zone of
 added bars (a plan rectangle), layer by layer with the distance of each layer
 from its face (mm), and the shear link zones.
+
+Each pile, king pile tube, beam, slab and approach slab says whether its design
+passed (``passed``, ``utilisation``) and, where it did not or lacks bars, why
+(``failing``): the drawings flag it on its views.
 
 Coordinates stay in the Plaxis model system; the script maps them to the
 Revit project base point.
@@ -73,10 +80,16 @@ def pile_cages(
         if a is None:
             continue
         if part == "infill" and p["element"] in walls:
-            tube = _tube(walls[p["element"]], results)
+            tube = {**_tube(walls[p["element"]], results), **_check(walls[p["element"]].get("tube"))}
         else:
             tube = None
         runs = c.get("runs") or [_single_run(p)]
+        # The design places the rings for the link size it was given; the shear design may choose a larger
+        # one, so the rings move in by the difference and keep the cover to the links. The bars stop the
+        # cover short of the toe (the design's runs reach it, or up to one 50 mm step below it).
+        inward = link - p["section"]["link_diameter_mm"]
+        toe = p["section"].get("toe_level_m")
+        end = None if toe is None else round(toe + p["section"]["cover_mm"] / 1000, 3)
         piles.append(
             {
                 "element": p["element"],
@@ -94,32 +107,33 @@ def pile_cages(
                 "link_zones": [
                     {
                         "top_m": z.get("top"),
-                        "bottom_m": z.get("bottom"),
+                        "bottom_m": _above_end(z.get("bottom"), end, z.get("top")),
                         "spacing_mm": z.get("spacing_mm"),
                         "label": z.get("link"),
                     }
                     for z in (p.get("shear") or {}).get("zones") or []
                 ],
                 "user_set": bool(p.get("user_set")),
+                **_check(p),
                 "runs": [
                     {
                         "top_m": r["top"],
-                        "bottom_m": r["bottom"],
+                        "bottom_m": r["bottom"] if toe is None else round(max(r["bottom"], toe), 3),
                         "label": r["cage"]["label"],
                         # Inner link rings (same size and pitch as the outer links), one per inner row.
                         "inner_link_hoops_mm": [
-                            round(2 * (ring["radius"] + ring["diameter"] / 2 + link / 2), 1)
+                            round(2 * (ring["radius"] - inward + ring["diameter"] / 2 + link / 2), 1)
                             for ring in r["cage"]["rings"][1:]
                         ],
                         "rows": [
                             {
                                 "count": ring["count"],
                                 "diameter_mm": ring["diameter"],
-                                "radius_mm": ring["radius"],
+                                "radius_mm": ring["radius"] - inward,
                                 "first_bar_angle_deg": 0.0,
                                 "bar_top_m": round(r["top"] + above, 3),
-                                "bar_bottom_m": round(r["bottom"] - lap, 3),
-                                "bar_length_m": length,
+                                "bar_bottom_m": _above_end(round(r["bottom"] - lap, 3), end),
+                                "bar_length_m": _cut_length(length, round(r["bottom"] - lap, 3), end),
                             }
                             for ring, lap, length, above in zip(
                                 r["cage"]["rings"],
@@ -136,6 +150,9 @@ def pile_cages(
         )
         if tube:
             piles[-1]["tube"] = tube
+        casing = _casing(p) if part == "pile" else None  # an infill's casing is its tube
+        if casing:
+            piles[-1]["casing"] = casing
     out = {
         "format": FORMAT,
         "project": project_name,
@@ -273,6 +290,23 @@ def _tube(w: dict[str, Any], results: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _casing(p: dict[str, Any]) -> dict[str, Any] | None:
+    """A pile's permanent steel casing for the drawings: its bottom and top levels (m) and, when it is
+    designed with the pile (``structural``), its wall thickness and grade; None where the results do not
+    give them (a casing that only takes away the crack width check keeps no thickness in the results)."""
+    levels = (p.get("section") or {}).get("casing_m")
+    if not levels or len(levels) != 2:
+        return None
+    sec = ((p.get("casing") or {}).get("tube") or {}).get("section") or {}
+    return {
+        "bottom_m": min(levels),
+        "top_m": max(levels),
+        "thickness_mm": sec.get("thickness_mm"),
+        "grade": sec.get("grade"),
+        "structural": bool(p.get("casing")),
+    }
+
+
 def _tube_sheet_levels(t: dict[str, Any]) -> list[tuple[str, float, float]]:
     """(name, top, bottom) of each column of the office king pile sheet, from its Levels row ("+2.7 to
     -0.5"); the names without "(filled)" / "(steel only)", or "" where the column is named by its levels."""
@@ -340,10 +374,34 @@ def _connections(out: dict[str, Any], results: dict[str, Any], stored: dict[tupl
     stored = {k: stored[k] if stored.get(k) and over(stored[k]) == over(v) else v for k, v in found.items()}
     for p in out["piles"]:
         conns = stored.get((p["element"], p["part"])) or []
+        # The real lengths from this file's top run (a run down to the toe stops the cover short of it).
+        top = p["runs"][0]["rows"] if p["runs"] else []
+        conns = [_lengths_from(c, top) for c in conns]
         for pos, c in zip(p["positions"], conns, strict=False):
             if c is not None:  # nothing over the head: no key
                 pos["connection"] = c
         p["connections"] = connection_groups(conns)
+
+
+def _lengths_from(c: dict[str, Any] | None, rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """A connection with each row's bar length ("L=") from the top run's ``rows``, less what a straight
+    bar stops short of its anchorage (as ``clashes.pile_connections`` works it out)."""
+    if c is None or [(r["count"], r["diameter_mm"]) for r in c.get("rows") or []] != [
+        (r["count"], r["diameter_mm"]) for r in rows
+    ]:
+        return c
+    return {
+        **c,
+        "rows": [
+            {
+                **cr,
+                "bar_length_m": cr.get("bar_length_m")
+                if r.get("bar_length_m") is None
+                else round(r["bar_length_m"] - (cr.get("short_m") or 0.0), 2),
+            }
+            for cr, r in zip(c["rows"], rows, strict=True)
+        ],
+    }
 
 
 def _approach(a: dict[str, Any]) -> dict[str, Any]:
@@ -356,6 +414,7 @@ def _approach(a: dict[str, Any]) -> dict[str, Any]:
         "cover_top_mm": a.get("cover_top_mm"),
         "cover_bottom_mm": a.get("cover_bottom_mm"),
         "joint_mm": a.get("joint_mm"),
+        **_check(a),
         "bottom": {k: (a["bending"].get("bottom") or {}).get(k) for k in ("bars", "phi", "spacing_mm")},
         "top": {k: (a["bending"].get("top") or {}).get(k) for k in ("bars", "phi", "spacing_mm")},
         "distribution": {f: (a.get("distribution") or {}).get(f, {}).get("bars") for f in ("bottom", "top")},
@@ -379,6 +438,33 @@ def _approach(a: dict[str, Any]) -> dict[str, Any]:
             "links": (led.get("links") or {}).get("bars"),
             "hanger": (led.get("hanger") or {}).get("bars"),
         },
+    }
+
+
+def _check(d: dict[str, Any] | None, lacking: list[str] | None = None) -> dict[str, Any]:
+    """Whether an element's design passed (``passed``, ``utilisation``) and, where it did not or lacks bars,
+    why in plain words (``failing``: the design's own reasons, else each check that did not pass, else
+    the governing one where the result names it), so the drawings say so on its views."""
+    d = d or {}
+    why = [str(x) for x in d.get("failure") or [] if x]
+    if d.get("passed") is False and not why:
+        for k, v in d.items():
+            if isinstance(v, dict) and v.get("passed") is False:
+                u = v.get("utilisation")
+                notes = [str(n) for n in v.get("notes") or [] if n]
+                why.append(
+                    f"{k.replace('_', ' ')} check not passed"
+                    + (f" (utilisation {u:.2f})" if isinstance(u, (int, float)) else "")
+                    + (f": {notes[0]}" if notes else "")
+                )
+    g = d.get("governing") if isinstance(d.get("governing"), dict) else {}
+    if d.get("passed") is False and not why and g.get("check"):
+        z = g.get("z")
+        why.append(f"governing: {g['check']}" + (f" at {z:+.2f} m" if isinstance(z, (int, float)) else ""))
+    return {
+        "passed": d.get("passed"),
+        "utilisation": d.get("utilisation"),
+        "failing": why + list(lacking or []),
     }
 
 
@@ -460,6 +546,7 @@ def _beam(b: dict[str, Any]) -> dict[str, Any]:
             if face in ("top", "bottom") and isinstance(t, dict)
         },
         "rooms": [_room(rm) for rm in b.get("rooms") or [] if rm.get("section")],
+        **_check(b, [] if link else ["no links in the design results, none drawn"]),
     }
 
 
@@ -539,6 +626,7 @@ def _slab(d: dict[str, Any]) -> dict[str, Any]:
         "box_m": d.get("box"),
         "voids": _voids(d.get("voids")),
         "construction_joints": joints_for_drawing(d),
+        **_check(d),
         "faces": faces,
         "links": [
             {
@@ -685,6 +773,21 @@ def _voids(v: dict[str, Any] | None) -> dict[str, Any] | None:
         "to_m": v["run"][1],
         "positions_m": v["positions"],
     }
+
+
+def _above_end(level: float | None, end: float | None, top: float | None = None) -> float | None:
+    """A level (m) no lower than the bars' end ``end`` (the toe and its cover); a zone whose ``top`` is not
+    above the end stays as it is."""
+    if level is None or end is None or (top is not None and top <= end):
+        return level
+    return round(max(level, end), 3)
+
+
+def _cut_length(length: float | None, bottom: float, end: float | None) -> float | None:
+    """A bar's length (m) once its bottom (m) is raised to ``end``: to the cm below, so it stays clear."""
+    if length is None or end is None or bottom >= end:
+        return length
+    return math.floor(round((length - (end - bottom)) * 100, 6)) / 100
 
 
 def _single_run(p: dict[str, Any]) -> dict[str, Any]:
