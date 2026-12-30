@@ -281,9 +281,9 @@ def slab_bars(design: dict[str, Any], view: str = "along") -> bytes | None:
         return ((layers.get(f"{f}_{direction}") or {}).get("basic") or {}).get("label") or "–"
 
     title = (
-        f"Bars along {sd['along']} ({m_along})"
+        f"Reinforcement in {sd['along']} direction ({m_along})"
         if is_along
-        else f"Bars along {across_axis} ({across.get('moment', '')})"
+        else f"Reinforcement in {across_axis} direction ({across.get('moment', '')})"
     )
     d.text((L, 20), title, fill=INK, font=f_)
     d.text(

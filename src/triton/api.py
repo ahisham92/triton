@@ -53,7 +53,7 @@ from . import films as films_mod
 from . import furniture as furniture_mod
 from . import moved as moved_piles
 from . import runner as runner_mod
-from .alignment import plan_geometry
+from .alignment import part_designs, plan_geometry
 from .clashes import Clashes, _clean, apply_connections, assumptions, find_clashes
 from .costing import cost_project
 from .design import standard as standard_mod
@@ -2082,15 +2082,30 @@ def _use_trial(project_id: str, section_id: str, body: TrialPick) -> dict:
     design = trials.load_design(d, key)
     if design is None:
         raise HTTPException(409, "Run this trial again first: its inputs changed since it ran.")
+    return _take_design(project_id, section_id, project, trial, body.element, design, summary)
+
+
+def _take_design(
+    project_id: str,
+    section_id: str,
+    project: Project,
+    trial: Section,
+    name: str,
+    design: dict,
+    summary: dict | None,
+) -> dict:
+    """Save the section with an element as a comparison designed it, and that design as its result."""
     project.sections = [trial if s.id == section_id else s for s in project.sections]
-    kind = trials.kind_of(element)
+    kind = trials.kind_of(trial.elements[name])
     old = store().load_results(project_id, section_id)
-    results = _merge(old, {kind: [design]}, [body.element], trial, fresh.names(project, trial))
+    # A corner berth's parts go back as they were designed, each with its own bars.
+    designs = [part for _, part in part_designs(design)]
+    results = _merge(old, {kind: designs}, [name], trial, fresh.names(project, trial))
     now = fresh.fingerprint(project, trial, summary)
     earlier = (fresh._by_element(old, fresh.names(project, trial)) or {}) if old else {}
     results["element_inputs"] = {
         **earlier,
-        **fresh.element_inputs(now, fresh.names(project, trial), [body.element], fresh.supports(trial)),
+        **fresh.element_inputs(now, fresh.names(project, trial), [name], fresh.supports(trial)),
     }
     results["inputs"] = now
     if not results.get("run_at"):
@@ -2104,7 +2119,7 @@ def _use_trial(project_id: str, section_id: str, body: TrialPick) -> dict:
     affected = [
         n
         for n, e in trial.elements.items()
-        if n != body.element
+        if n != name
         and trials.kind_of(e) in others
         and any(r["element"] == n for r in results.get(trials.kind_of(e)) or [])
     ]
@@ -2244,6 +2259,38 @@ def matrix_design(project_id: str, section_id: str, key: str) -> dict:
     if design is None:
         raise HTTPException(404, "That option is not designed (or its inputs changed): design it again.")
     return design
+
+
+class MatrixPick(BaseModel):
+    key: str = Field(description="The option to take, as the matrix lists it.")
+
+
+@app.post(SECTION + "/matrix/use")
+def use_matrix_option(project_id: str, section_id: str, body: MatrixPick) -> dict:
+    """Give the deck an option's thickness, crack width limits, pile faces, voids, mesh and punching
+    design, and take the option's deck as its result. The other elements stay as they are."""
+    with store().project_lock(project_id), store().section_lock(project_id, section_id):
+        project = _get(project_id)
+        section = _section(project, section_id)
+        d = store()._dir(project_id, section_id)
+        summary = store().workbook_summary(project_id, section_id)
+        data = trials.load_scenarios(d, "matrix")
+        name = (data.get("spec") or {}).get("element")
+        variant = next((v for v in data.get("variants") or [] if trials.variant_key(v) == body.key), None)
+        if variant is None or not isinstance(section.elements.get(name), SlabInput):
+            raise HTTPException(404, "That option is not in the matrix any more.")
+        key = trials.scenario_key(
+            trials.variant_project(project, variant), trials.variant_section(section, variant), name, summary
+        )
+        design = trials.load_design(d, key)
+        if design is None:
+            raise HTTPException(409, "Design this option again first: its inputs changed since it ran.")
+        before = trials.size_of(section.elements[name])
+        trial = matrix.use_section(section, variant, name)
+        out = _take_design(project_id, section_id, project, trial, name, design, summary)
+        if trials.size_of(trial.elements[name]) == before:
+            out["affected"] = []  # the beams see the deck's size only
+        return {**out, "element": name}
 
 
 @app.get(SECTION + "/matrix/report.{fmt}")

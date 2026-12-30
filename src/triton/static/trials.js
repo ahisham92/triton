@@ -22,7 +22,7 @@ const MATRIX = "*matrix*"; // the option matrix of a deck (matrix.js)
 export async function renderTrials(host, h) {
   const { api, again, esc, fmt, secUrl, ROOT } = h;
   host.innerHTML = `<p class="sub">Pick an element. A deck opens on its option matrix: thickness, crack width, pile-face method, deck type, mesh and punching compared together (tick the ones you want). Beams and piles are tried at several sizes. Each option shows its reinforcement, links and cost per metre of berth.
-      Trials never change the design; <strong>Use this size</strong> does. Costs use the unit prices on the Project tab and the berth
+      Trials never change the design; <strong>Use this size</strong> or <strong>Use this option</strong> does. Costs use the unit prices on the Project tab and the berth
       length and spacings on the <a href="${h.costingHash}">Costing tab</a>.</p>
     <div id="tr-out"></div>`;
   const out = host.querySelector("#tr-out");
@@ -187,7 +187,8 @@ export async function renderTrials(host, h) {
       const c = el.current;
       const k = el.kind === "slabs" ? "thickness" : el.kind === "piles" ? "diameter" : "depth";
       const steps = el.kind === "slabs" ? [-100, -50, 0, 50, 100] : el.kind === "piles" ? [-200, 0, 200] : [-200, -100, 0, 100, 200];
-      sizes = steps.map((d) => ({ ...c, [k]: c[k] + d })).filter((s) => s[k] > 0);
+      // A voided slab needs 100 mm of concrete round its voids: thinner ones cannot be designed.
+      sizes = steps.map((d) => ({ ...c, [k]: c[k] + d })).filter((s) => s[k] > 0 && !(s.void_diameter >= s.thickness - 100));
       draw();
     };
     out.querySelector("#tr-run").onclick = () => !running && run(el);

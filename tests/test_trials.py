@@ -261,3 +261,45 @@ def test_value_engineering_ideas_and_mixes(tmp_path, monkeypatch):
     assert (
         trials.scenarios_view(p, s, None, {}, tmp_path)["variants"][1]["label"] == "wk 0.3 mm"
     )  # its own list
+
+
+def test_suggested_sizes_of_a_voided_slab_can_all_be_designed():
+    """A 700 mm deck with Ø500 voids cannot be 600 mm: neither the sizes nor the ideas offer it."""
+    from triton.project import SlabVoids
+
+    p = project()
+    s = p.sections[0]
+    e = SlabInput(thickness=700, voids=SlabVoids(diameter=500, spacing=700))
+    s.elements = {"Deck": e}
+    sizes = trials.default_sizes(e)
+    assert [x["thickness"] for x in sizes] == [650, 700, 750, 800]
+    for size in sizes:
+        trials.clean_size(e, size)
+    for idea in trials.ideas(s):
+        trials.clean_variant(idea["change"], s)
+    assert not any(
+        i["change"].get("elements", {}).get("Deck", {}).get("void_diameter") for i in trials.ideas(s)
+    )
+
+
+def test_a_corner_trial_leaves_out_the_bars_set_for_each_part():
+    p = project()
+    s = p.sections[0]
+    s.elements = {"Deck": SlabInput(thickness=700)}
+    part = SlabStrips(stations=[4.0], bars={"top_x|1|4|column": "Ø16 @ 150 in L1"}, spacing=150)
+    s.slab_strips = {"Deck · Part 2": part}
+    got = trials.trial_section(s, "Deck", {"thickness": 750}).slab_strips["Deck · Part 2"]
+    assert got.bars == {} and got.spacing is None and got.stations == [4.0]
+
+
+def test_an_unsafe_slab_says_where_its_crack_width_is_over():
+    row = {"layer": "top_x", "face": "top", "strip": "column", "station": [21.0, 23.2]}
+    d = slab(
+        passed=False,
+        utilisation=1.83,
+        strip_design={"rows": [{**row, "wk_mm": 0.366, "wk_limit_mm": 0.2}]},
+    )
+    why = trials._summary("slabs", d)["why"]
+    assert why == (
+        "Crack width 0.366 mm is over 0.2 mm (top, reinforcement in X direction, column strip, 21 to 23.2 m)."
+    )

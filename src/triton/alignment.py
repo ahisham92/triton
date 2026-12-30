@@ -803,15 +803,34 @@ def combine_parts(results: dict[str, Any]) -> dict[str, Any]:
                 m["punching"] = [*(m.get("punching") or []), *d["punching"]]
             if isinstance(d.get("punching_types"), list):
                 m["punching_types"] = [*(m.get("punching_types") or []), *d["punching_types"]]
-            if isinstance(d.get("shear"), dict) and isinstance(d["shear"].get("links"), list):
-                sm = dict(m.get("shear") or {})
-                sm["links"] = [*(sm.get("links") or []), *d["shear"]["links"]]
-                m["shear"] = sm
+            if isinstance(d.get("shear"), dict):
+                m["shear"] = _combine_shear(m.get("shear") or {}, d["shear"])
             if d.get("utilisation") is not None:
                 m["utilisation"] = max(m.get("utilisation") or 0.0, d["utilisation"])
             m["passed"] = bool(m.get("passed")) and bool(d.get("passed"))
         out[kind] = merged
     return out
+
+
+def _combine_shear(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
+    """Two parts' shear as one: the worse part's check (its links, governing point), every part's link
+    zones and the cells that need links counted together."""
+    out = dict(b if (b.get("utilisation") or 0) > (a.get("utilisation") or 0) else a)
+    if isinstance(a.get("links"), list) or isinstance(b.get("links"), list):
+        out["links"] = [*(a.get("links") or []), *(b.get("links") or [])]
+    if a.get("cells_needing_links") is not None or b.get("cells_needing_links") is not None:
+        out["cells_needing_links"] = (a.get("cells_needing_links") or 0) + (b.get("cells_needing_links") or 0)
+    if a.get("passed") is False or b.get("passed") is False:
+        out["passed"] = False
+    return out
+
+
+def part_designs(design: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """Each part of a stored design with its name ("" for a straight berth: the design itself)."""
+    each = design.get("each_part")
+    if not each:
+        return [("", design)]
+    return [((p.get("part") or {}).get("name") or f"Part {i}", p) for i, p in enumerate(each, start=1)]
 
 
 def named_parts(results: dict[str, Any]) -> dict[str, Any]:

@@ -78,10 +78,10 @@ MESH_SLACK = 0.05  # a lighter basic mesh is kept if the whole slab's steel is a
 LAYER_PREMIUM = 0.25  # extra weight per layer of bars under the first: fewer layers where the steel allows
 LAYERS = ("bottom_x", "bottom_y", "top_x", "top_y")
 LAYER_TEXT = {
-    "bottom_x": "bottom bars along X",
-    "bottom_y": "bottom bars along Y",
-    "top_x": "top bars along X",
-    "top_y": "top bars along Y",
+    "bottom_x": "bottom reinforcement in X direction",
+    "bottom_y": "bottom reinforcement in Y direction",
+    "top_x": "top reinforcement in X direction",
+    "top_y": "top reinforcement in Y direction",
 }
 
 
@@ -3189,9 +3189,8 @@ def design_slab(
         shear = {
             "zones": len(links),
             "link_spacing_mm": {"x": sx_mesh, "y": sy_mesh},
-            "method": "EN 1992-1-1 6.2 per metre, v = √(Vx² + Vy²) with the axial force in its direction, at "
-            + settings.shear_check_distance
-            + " from the pile faces; "
+            "method": "EN 1992-1-1 6.2 per metre, v = √(Vx² + Vy²) with the axial force in its direction, "
+            "from 2d off the pile faces (nearer, punching governs); "
             + (
                 "VRd,c reduced by 0.15σcp in tension"
                 if slab.shear_in_tension == "ec2"

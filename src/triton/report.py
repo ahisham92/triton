@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import clock
-from .alignment import named_parts
+from .alignment import named_parts, part_designs
 from .design import standard
 from .design.combi import failing_parts, part_name
 from .design.combi import parts as combi_parts
@@ -448,13 +448,16 @@ def build_matrix_report(project: Project, section: Section, view: dict, designs:
                 ),
             ]
         )
-        for view_ in ("along", "across"):
-            png = slab_bars(design, view_)
+        views = [(part, d, v) for part, d in part_designs(design) for v in ("along", "across")]
+        for letter, (part, d, view_) in zip("abcdefghijklmnop", views, strict=False):
+            png = slab_bars(d, view_)
             if png:
+                along = (d.get("strip_design") or {}).get("along") or "X"
+                way = along if view_ == "along" else ("Y" if along == "X" else "X")
                 r.image(
                     png,
-                    f"Figure 2.{n}{'a' if view_ == 'along' else 'b'}: {o['label']}, bars along "
-                    f"{'the strips' if view_ == 'along' else 'the quay'}",
+                    f"Figure 2.{n}{letter}: {o['label']}{f', {part}' if part else ''}, "
+                    f"reinforcement in {way} direction",
                 )
         gov = dk.get("governing") or []
         if gov:
@@ -784,7 +787,10 @@ def _criteria(r: Report, s: DesignSettings, section: Section, res: dict) -> None
                 if s.plate_positive_moment == "auto"
                 else f"positive = {s.plate_positive_moment}",
             ),
-            ("Shear checked at", f"{s.shear_check_distance} from the support face"),
+            (
+                "Shear checked at",
+                f"{s.shear_check_distance} from the support face in beams; 2d from the pile faces in slabs",
+            ),
             (
                 "Beam bending and shear",
                 "peak × beam width" if s.beam_actions == "peak_width" else "integrated over the model width",
@@ -1108,16 +1114,17 @@ def _slab_summary(r: Report, s: dict) -> None:
     r.caption(f"Table 3-2: Summary of design results for {s['element']} ({s.get('thickness_mm', 0):g} mm)")
     r.table(["Slab", "Mesh", "Additional bars", "Crack width (mm)", "Utilisation"], rows)
     r.note(
-        "M11 is the moment about the slab's local 1 axis (bars along X), M22 about the 2 axis (bars along Y). "
+        "M11 is the moment about the slab's local 1 axis (reinforcement in X direction), "
+        "M22 about the 2 axis (reinforcement in Y direction). "
         "Crack widths are those of restrained temperature and shrinkage on the mesh."
     )
 
 
 MOMENT = {
-    "bottom_x": "M11 bottom (bars along X)",
-    "top_x": "M11 top (bars along X)",
-    "bottom_y": "M22 bottom (bars along Y)",
-    "top_y": "M22 top (bars along Y)",
+    "bottom_x": "M11 bottom (reinforcement in X direction)",
+    "top_x": "M11 top (reinforcement in X direction)",
+    "bottom_y": "M22 bottom (reinforcement in Y direction)",
+    "top_y": "M22 top (reinforcement in Y direction)",
 }
 
 
