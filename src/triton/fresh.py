@@ -108,6 +108,7 @@ PLATE_CHECK_RULE = (
 )
 JOINT_CHECK_RULE = "independent check: every pile at a joint, the largest shear shown, torsion in beam joints"
 WALL_CHECK_RULE = "independent check: horizontal bars and shared nodes counted in the result"
+SLAB_LEVELS_RULE = "X and Y layers lie on one another, never at the same depth"
 MATCHING_RULE = "N, V, M and T checked together act at one place in one combination"
 SPW_SHARED_NODE_RULE = (
     "sheet pile walls: a node shared by two plates keeps each plate's result; a lone node's moment slope "
@@ -224,6 +225,8 @@ def fingerprint(project: Project, section: Section, workbook: dict[str, Any] | N
             # The Y bars' depth from the X bars they lie on, not their own size (2026-12-30): decks designed
             # before ask for a redesign.
             value = [value, SLAB_Y_DEPTH_RULE]
+            # Additional X and Y layers at depths that overlapped (2026-12-30): one redesign.
+            value = [value, SLAB_LEVELS_RULE]
         if isinstance(element, PileInput):
             # Link pitches of 100, 150 or 200 mm only, and the size with the least link steel
             # (Ahmed, 2026-09-27): piles designed before ask for a redesign.
