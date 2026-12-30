@@ -6,10 +6,15 @@ from __future__ import annotations
 import copy
 import json
 import math
+import re
 from pathlib import Path
 
 from triton.design.export import _frame
 from triton.drawings import (
+    TEXT_MM,
+    _part_slabs,
+    _past,
+    _side,
     clip_polygon,
     clip_segment,
     corner_planes,
@@ -27,6 +32,7 @@ SAMPLE = json.loads((Path(__file__).parent / "data" / "sample_cages.json").read_
 F1 = {"part": "Part 1", "rotation_deg": 30.0, "pivot_m": [0.0, 0.0], "run_m": [[-10.0, -17.32], [0.0, 0.0]]}
 F2 = {"part": "Part 2", "rotation_deg": 90.0, "pivot_m": [0.0, 0.0], "run_m": [[0.0, 0.0], [20.0, 0.0]]}
 ALONG = {"Part 1": [-18.0, -14.0, -10.0, -6.0, -2.0], "Part 2": [2.0, 6.0, 10.0, 14.0, 18.0]}
+MARK = re.compile(r"^[BT][XY]\d{2}$")  # a bar set's mark, as the bar marks table writes it
 
 
 def corner() -> dict:
@@ -186,3 +192,76 @@ def test_a_straight_berth_draws_as_before():
     data = copy.deepcopy(SAMPLE)
     v = from_cages(data, DrawingSettings())["views"]
     assert not any("own axes" in c for x in v for c in x.get("caption") or [])
+
+
+def test_a_corner_parts_slab_plans_stop_at_the_corner_line():
+    data = corner()
+    st = DrawingSettings()
+    part2 = next(d for d in _part_slabs(data, st) if d["element"] == "Deck · Part 2")
+    (c,) = part2["corner"]
+    assert c["beyond"] == "Part 1"
+
+    def past(p: list[float]) -> float:  # how far (mm) a point on the sheet lies past the corner's line
+        return _past((-p[1], p[0]), [c["plane"]])  # the sheet (u, w) is the part's (X, Y) = (-w, u)
+
+    vs = views(data)
+    for name in ("bottom plan M11", "top plan M11", "bottom plan M22", "top plan M22"):
+        v = vs[f"Deck · Part 2 - {name}"]
+        items = flat(v["items"])
+        # The slab's outline stops at the line, dash-dot there, and named: the slab goes on into Part 1.
+        edges = [i for i in items if i["type"] in ("line", "rect") and i["layer"] == "concrete"]
+        assert edges and all(past(p) < 1.0 for i in edges for p in (i["a"], i["b"])), name
+        assert any(
+            i["type"] == "line"
+            and i["layer"] == "zones"
+            and max(abs(_side((-p[1], p[0]), c["plane"])) for p in (i["a"], i["b"])) < 2.0
+            for i in items
+        ), name
+        (t,) = [t for t in items if t["type"] == "text" and t["text"] == "CORNER: PART 1 PAST THIS LINE"]
+        assert t["h"] >= TEXT_MM * 1.0 * v["scale"] - 1e-6  # 2.5 mm on paper
+        # The bars that cross it run 45ø past it, no further; none left wholly past it.
+        for i in items:
+            if i["type"] == "line" and i["layer"].startswith("bar-"):
+                lap = 45 * float(i["layer"][4:])
+                assert min(past(i["a"]), past(i["b"])) < 1.0, (name, i)
+                assert max(past(i["a"]), past(i["b"])) <= lap + 100 + 300, (name, i)  # (+ half a spacing)
+        assert any("stops at the line halving the turn to Part 1" in x for x in v["caption"])
+    # The corner end is no free edge: the bars in Y direction stop at the cover at Part 2's far end only.
+    for name in ("bottom plan M22", "top plan M22"):
+        caption = " ".join(vs[f"Deck · Part 2 - {name}"]["caption"])
+        assert "free edge (Y +20.00 m)" in caption
+        caption = " ".join(vs[f"Deck · Part 1 - {name}"]["caption"])
+        assert "free edge (Y -20.00 m)" in caption
+
+
+def test_bar_marks_number_on_from_one_part_to_the_next():
+    vs = views()
+    marks = {}
+    for part in ("Part 1", "Part 2"):
+        table = vs[f"Deck · {part} - bar marks"]
+        marks[part] = {
+            t["text"] for t in flat(table["items"]) if t["type"] == "text" and MARK.match(t["text"])
+        }
+        assert marks[part]
+        for name in ("bottom plan M11", "top plan M11", "bottom plan M22", "top plan M22"):
+            v = vs[f"Deck · {part} - {name}"]
+            for f in [i for i in v["items"] if i["type"] == "family"]:
+                comments = next(p["text"] for p in f["params"] if p["names"].startswith("Comments"))
+                assert comments[:4] in marks[part], (part, name, comments)
+    assert not marks["Part 1"] & marks["Part 2"]
+    for key in ("BX", "BY", "TX", "TY"):
+        one = [int(m[2:]) for m in marks["Part 1"] if m.startswith(key)]
+        two = [int(m[2:]) for m in marks["Part 2"] if m.startswith(key)]
+        if one and two:
+            assert min(two) == max(one) + 1, key
+
+
+def test_a_corner_parts_cuts_are_on_its_own_pile_lines():
+    data = corner()
+    # A pile of Part 1 near the corner, under Part 2's box (which runs past the corner) but past its line;
+    # Part 2 short, so that pile's line would be the nearest the middle of the box.
+    gx, gy = turn(F1, -4.0, -1.0, back=True)
+    data["piles"][0]["positions"].append({"x": round(gx, 4), "y": round(gy, 4)})
+    data["slabs"][1]["box_m"]["Y"] = [-6.0, 4.0]
+    v = views(data)["Deck · Part 2 - slab reinforcement at piles strip"]
+    assert v["caption"][0].startswith("Cut in X direction on the pile line Y +2.00 m")
