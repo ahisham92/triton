@@ -244,3 +244,22 @@ def test_api_saves_and_locks_it(tmp_path, monkeypatch):
     assert saved.status_code == 200 and saved.json()["approach"]["thickness"] == 400
     schema = c.get("/api/schema/project").json()
     assert "approach" in schema["properties"]
+
+
+def test_later_beam_options_at_their_defaults_keep_the_approach_slab_current():
+    p = Project()
+    s = p.sections[0]
+    s.elements = {"Rear Beam": BeamInput(kind="rear_beam", width=2000, depth=2000)}
+    p.approach = ApproachSlabInput()
+    rear = s.elements["Rear Beam"].model_dump(mode="json")
+    for key in ("target_utilisation", "link_utilisation", "main_bars"):
+        rear.pop(key)
+    # The hash approach slabs had before these beam options existed.
+    assert fresh.fingerprint(p, s, None)[fresh.APPROACH] == fresh._hash(
+        [p.approach.model_dump(mode="json"), rear]
+    )
+    # Set away from their defaults, they count.
+    s.elements["Rear Beam"].link_utilisation = 0.9
+    assert fresh.fingerprint(p, s, None)[fresh.APPROACH] != fresh._hash(
+        [p.approach.model_dump(mode="json"), rear]
+    )
