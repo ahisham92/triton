@@ -429,7 +429,7 @@ def _beam(b: dict[str, Any]) -> dict[str, Any]:
         "user_set": bool(b.get("user_set")),
         "construction_joints": joints_for_drawing(b),
         "label": cage.get("label"),
-        "bars": [{"y_mm": y, "z_mm": z, "diameter_mm": phi} for y, z, phi in cage.get("bars") or []],
+        "bars": _beam_bars(cage),
         "links": {
             "diameter_mm": link.get("phi"),
             "legs": link.get("legs"),
@@ -448,6 +448,24 @@ def _beam(b: dict[str, Any]) -> dict[str, Any]:
         },
         "rooms": [_room(rm) for rm in b.get("rooms") or [] if rm.get("section")],
     }
+
+
+def _beam_bars(cage: dict[str, Any]) -> list[dict[str, Any]]:
+    """The cage's longitudinal bars (y across, z up from the beam's centre, mm), each with its face ("top",
+    "bottom" or "side") as the design lists them (beams.cage_bars: the top rows, the bottom rows, then the
+    two side columns), so the drawings count an additional layer with its face, not by where it sits. No
+    face where the cage's counts do not account for its bars that way (the drawings then go by z)."""
+    bars = [{"y_mm": y, "z_mm": z, "diameter_mm": phi} for y, z, phi in cage.get("bars") or []]
+    n_top = int((cage.get("top") or {}).get("count") or 0)
+    n_bottom = int((cage.get("bottom") or {}).get("count") or 0)
+    n_side = 2 * int((cage.get("side") or {}).get("count") or 0)
+    faces = ["top"] * n_top + ["bottom"] * n_bottom + ["side"] * n_side
+    if len(faces) != len(bars) or any(
+        (f == "top" and b["z_mm"] <= 0) or (f == "bottom" and b["z_mm"] >= 0)
+        for f, b in zip(faces, bars, strict=True)
+    ):
+        return bars
+    return [{**b, "face": f} for f, b in zip(faces, bars, strict=True)]
 
 
 def _room(rm: dict[str, Any]) -> dict[str, Any]:
