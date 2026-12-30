@@ -194,3 +194,60 @@ def test_a_deck_in_stations_is_pinned_station_by_station():
         "Bottom reinforcement in Y direction, utilisation 0.50",
         "Station 0.00 to 4.00, shear: utilisation 0.15",
     ]
+
+
+def test_each_governing_load_says_where_it_came_from(section):
+    client, url = section
+    assert client.post(f"{url}/design").status_code == 200
+    res = client.get(f"{url}/design").json()
+    pile = next(p for p in res["piles"] if p["element"] == "Pile(1)")
+    g, rows = pile["governing"], pile["where"]
+    bend = next(w for w in rows if w["check"].startswith("Bending with N"))
+    assert bend["combination"] == g["combination"] and bend["z"] == g["z"]
+    assert bend["factor"] == 1.0 and bend["width_mm"] is None
+    from triton.report import where_rows
+
+    assert any(r[1].startswith("Bending with N") for r in where_rows(res))
+
+
+def test_issued_loads_are_found_as_typed_or_once_scaled(section):
+    client, url = section
+    # pile_sheet: M_3 is the node number + 5 (node 1 has 6).
+    actions = client.get(
+        f"{url}/actions", params={"element": "Pile(1)", "case": "PT-B-Apron", "action": "M_3"}
+    ).json()
+    assert actions["values"]
+    out = client.post(
+        f"{url}/issued-check",
+        json={"element": "Pile(1)", "rows": [{"combination": "PT-B-Apron", "M_3": 6.0}]},
+    ).json()["rows"][0]
+    assert out["as_typed"]["misfit_pct"] == 0 and out["as_typed"]["values"] == {"M_3": 6.0}
+    assert out["verdict"].startswith("found")
+    assert client.post(f"{url}/issued-check", json={"element": "Nothing", "rows": []}).status_code == 404
+
+
+def test_a_per_metre_value_left_unmultiplied_shows_its_factor():
+    import pandas as pd
+
+    from triton.issued import check
+
+    class S:
+        def __init__(self, f):
+            self.frame = f
+
+    f = pd.DataFrame(
+        {
+            "Node": [1, 2, 3],
+            "X": [0.0, 1.0, 2.0],
+            "Y": 0.0,
+            "Z": 3.5,
+            "N_1": [10.0, 40.0, 5.0],
+            "M_11": [100.0, 300.0, 50.0],
+            "M_22": [20.0, 90.0, 7.0],
+        }
+    )
+    typed = {"N_1": 180.0, "M_11": 1350.0, "M_22": 405.0}  # node 2 times 4.5 m
+    out = check({"C": S(f)}, [typed])[0]
+    assert out["as_typed"]["misfit_pct"] > 50
+    assert out["scaled"]["node"] == 2 and out["scaled"]["factor"] == 4.5
+    assert "scaled by 4.5" in out["verdict"]

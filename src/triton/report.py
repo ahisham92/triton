@@ -157,6 +157,7 @@ def build_report(project: Project, section: Section, results: dict, detail: str 
         _approach_summary(r, a)
     _construction_joints(r, results, project.design.construction_joints.model_dump(mode="json"))
     _deflections(r, results.get("deflections"))
+    _where(r, results)
     if detail == "detailed":
         r.h(1, "Appendix A. Calculations of each element")
         for p in results.get("piles", []):
@@ -1479,6 +1480,50 @@ def _displacements(r: Report, section: Section) -> None:
     )
     r.caption("Table 3-7: Displacements")
     r.table(["What", "Combination or phase", "Displacement (mm)", "Limit (mm)", "Check", "Source"], rows)
+
+
+WHERE_KINDS = ("piles", "combi_walls", "beams", "slabs", "sheet_pile_walls", "diaphragm_walls")
+
+
+def where_rows(results: dict) -> list[list[Any]]:
+    """One row per governing check (the AdSec sets left out): where its load was taken, so each can be
+    traced to the Plaxis result it came from."""
+    rows = []
+    for kind in WHERE_KINDS:
+        for d in results.get(kind) or []:
+            for w in d.get("where") or []:
+                if w["check"].startswith(("AdSec set", "Concrete infill: AdSec set")):
+                    continue
+                f = w.get("factor")
+                rows.append(
+                    [
+                        d.get("element"),
+                        w["check"],
+                        (w.get("combination") or "–") + (f" (× {f:g})" if f and abs(f - 1) > 1e-9 else ""),
+                        w["forces"].split(": ", 1)[-1],
+                        f"{w['x']:.2f}",
+                        f"{w['y']:.2f}",
+                        f"{w['z']:.2f}",
+                        "–" if w.get("width_mm") is None else f"{w['width_mm']:,} mm",
+                    ]
+                )
+    return rows
+
+
+def _where(r: Report, res: dict) -> None:
+    rows = where_rows(res)
+    if not rows:
+        return
+    r.h(2, "3.9 Where each governing load comes from")
+    r.p(
+        "Each governing load with the place it was taken from in the Plaxis results (X, Y, Z of the node, in "
+        "the model's axes), its combination and the multiplier on that combination's sheet. For a beam, the "
+        "width is the plate width its per-metre results were integrated over (results per metre × width). "
+        "Every pile of an element, every king pile of a combi wall and every point of a wall or beam is "
+        "checked; the row names the one that governs."
+    )
+    r.caption("Table 3-10: Where each governing load comes from")
+    r.table(["Element", "Check", "Combination", "Forces", "X (m)", "Y (m)", "Z (m)", "Width"], rows)
 
 
 def _joint_extra(j: dict) -> str:

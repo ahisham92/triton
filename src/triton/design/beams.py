@@ -1441,6 +1441,9 @@ def design_beam(
         "element": name,
         "kind": beam.kind,
         "width_mm": g.b,
+        "model_width_mm": round(
+            lay.width * 1000
+        ),  # the plate width the per-metre results are integrated over
         "depth_mm": g.h,
         "cover_mm": g.cover,
         "concrete": beam.concrete,

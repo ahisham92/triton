@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable, Collection
 from dataclasses import replace
@@ -725,3 +726,15 @@ def _design(
         approach_slabs.append(approach_design)
     if missing:
         skipped.append(f"Load multiplier sheets not in the workbook: {', '.join(missing)}.")
+    _where(found_so_far, sheets, section.load_factors)
+
+
+def _where(found: dict[str, Any], sheets: dict[str, Any], factors: list[Any]) -> None:
+    """Where each governing load came from (governing3d.where). Display only: a failure here never stops
+    a design."""
+    from ..governing3d import where
+
+    try:
+        where(found, sheets, factors)
+    except Exception:  # noqa: BLE001
+        logging.getLogger(__name__).exception("could not place the governing loads")
