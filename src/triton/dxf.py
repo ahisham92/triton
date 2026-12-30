@@ -77,7 +77,7 @@ def to_dxf(data: dict[str, Any]) -> str:
         elif k == "zones":
             colours[layers[k]] = 9
         else:
-            colours.setdefault(layers[k], 7)
+            colours.setdefault(layers[k], int(v.get("cad_colour") or 7))
     out: list[str] = []
     _pairs(out, (0, "SECTION"), (2, "HEADER"), (9, "$ACADVER"), (1, "AC1009"))
     _pairs(out, (0, "ENDSEC"))
