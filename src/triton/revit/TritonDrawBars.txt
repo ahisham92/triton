@@ -6,9 +6,9 @@
 //  Asks for a Triton drawings file (.crm: Triton, Design tab > Drawings >
 //  Revit), lists its drawings, and draws the ones you tick as detail items:
 //
-//    * all in ONE new drafting view for the run (the default), each drawing
-//      in its frame with its caption under it and a base point (BP) to copy
-//      it from, a row per element; or
+//    * in new drafting views for the run (the default): one for each scale
+//      of the drawings ticked, each drawing in its frame with its caption
+//      under it and a base point (BP) to copy it from, a row per element; or
 //    * each in its own drafting view "Triton - <section> - <drawing>". A view
 //      that is already there is emptied and drawn again, so views placed on
 //      sheets stay on them; or
@@ -22,6 +22,9 @@
 //  cannot be placed, is drawn with lines and dots instead. Dimensions are
 //  Revit dimensions. The summary at the end lists what was missing and, for
 //  a parameter it could not find, the parameters the family does have.
+//  Text is in a text type for its height on paper (made from the text type
+//  named, "<type> - Triton 2.5 mm"); a view gets its drawings' scale. An
+//  item Revit will not make is left out and listed; the rest is drawn.
 // ===========================================================================
 
 Autodesk.Revit.DB.Document theDoc = doc;
@@ -241,7 +244,7 @@ if (!cancelled)
     form.Controls.Add(none);
 
     var oneView = new System.Windows.Forms.RadioButton();
-    oneView.Text = "One new drafting view for this run, every drawing in its frame";
+    oneView.Text = "New drafting views for this run (one for each scale), every drawing in its frame";
     oneView.SetBounds(12, 490, 536, 22);
     oneView.Checked = true;
     form.Controls.Add(oneView);
@@ -352,6 +355,15 @@ if (!cancelled)
             byte[] rgb = colours.ContainsKey(d) ? colours[d] : new byte[] { 0, 0, 0 };
             sub.LineColor = new Autodesk.Revit.DB.Color(rgb[0], rgb[1], rgb[2]);
             sub.SetLineWeight(key.StartsWith("bar-") ? 3 : 1, Autodesk.Revit.DB.GraphicsStyleType.Projection);
+            // Grid and hidden lines: the first of the line patterns named ("Center|Dash dot") the project has.
+            foreach (string pat in layerName(key, "revit_line_pattern").Split('|'))
+            {
+                var lp = pat.Trim().Length == 0 ? null
+                    : Autodesk.Revit.DB.LinePatternElement.GetLinePatternElementByName(theDoc, pat.Trim());
+                if (lp == null) continue;
+                sub.SetLinePatternId(lp.Id, Autodesk.Revit.DB.GraphicsStyleType.Projection);
+                break;
+            }
             subs[name] = sub;
             made.Add(name);
         }
@@ -840,15 +852,74 @@ if (!cancelled)
         if (dimType == null) missing.Add(dimTypeName);
     }
     int dims = 0, families = 0, fallbacks = 0;
+    int leftOut = 0;   // items Revit would not make: left out, the reasons in the summary
 
-    // A Revit dimension between two short detail lines square to it; false if Revit refuses.
+    // Text types by height on paper. Triton gives each text its height on the drawing (mm at the
+    // drawing's scale); in a view at 1:n that is h/n mm on paper. A type for each height, made from
+    // the text type above the first time it is needed ("<type> - Triton 2.5 mm").
+    var textTypes = new System.Collections.Generic.Dictionary<string, Autodesk.Revit.DB.ElementId>();
+    var textTypesMade = new System.Collections.Generic.List<string>();
+    System.Func<double, Autodesk.Revit.DB.ElementId> textTypeFor = delegate (double paperMm)
+    {
+        double mm = System.Math.Max(0.5, System.Math.Round(paperMm * 20.0) / 20.0);   // to 0.05 mm
+        string size = mm.ToString("0.##", inv);
+        Autodesk.Revit.DB.ElementId id;
+        if (textTypes.TryGetValue(size, out id)) return id;
+        id = textType;
+        try
+        {
+            var baseType = theDoc.GetElement(textType) as Autodesk.Revit.DB.TextNoteType;
+            Autodesk.Revit.DB.Parameter baseSize = baseType == null ? null
+                : baseType.get_Parameter(Autodesk.Revit.DB.BuiltInParameter.TEXT_SIZE);
+            if (baseSize != null && System.Math.Abs(baseSize.AsDouble() * FT - mm) > 0.01)
+            {
+                string name = baseType.Name + " - Triton " + size + " mm";
+                Autodesk.Revit.DB.TextNoteType sized = null;
+                foreach (Autodesk.Revit.DB.Element e in new Autodesk.Revit.DB.FilteredElementCollector(theDoc)
+                    .OfClass(typeof(Autodesk.Revit.DB.TextNoteType)))
+                    if (e.Name == name) { sized = e as Autodesk.Revit.DB.TextNoteType; break; }
+                if (sized == null)
+                {
+                    sized = baseType.Duplicate(name) as Autodesk.Revit.DB.TextNoteType;
+                    sized.get_Parameter(Autodesk.Revit.DB.BuiltInParameter.TEXT_SIZE).Set(mm / FT);
+                    textTypesMade.Add(name);
+                }
+                id = sized.Id;
+            }
+        }
+        catch (System.Exception ex)
+        {
+            note("Text " + size + " mm high: no text type of that size (" + ex.Message + "), the text type above used");
+        }
+        textTypes[size] = id;
+        return id;
+    };
+
+    // A Revit dimension between two short detail lines square to it; false if Revit refuses, or
+    // where the drawing's words are not the length (a length drawn broken): its lines and words then.
+    // Words round the length ("ø1200", "13200 (OF 29551)") are the dimension's prefix and suffix.
     System.Func<Autodesk.Revit.DB.View, object, bool> drawDim = delegate (Autodesk.Revit.DB.View view, object it)
     {
         double ax = coord(it, "a", 0), ay = coord(it, "a", 1), bx = coord(it, "b", 0), by = coord(it, "b", 1);
         double off = num(it, "off"), len = System.Math.Sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay));
         if (len < 1.0 || System.Math.Abs(off) < 1.0) return false;
+        object asLines = get(it, "as_lines");
+        if (asLines is bool && (bool)asLines) return false;
+        string words = str(it, "text"), pre = str(it, "prefix"), suf = str(it, "suffix");
+        if (words.Trim().Length > 0)
+        {
+            string mid = "";
+            if (words.Length >= pre.Length + suf.Length && words.StartsWith(pre, System.StringComparison.Ordinal)
+                && words.EndsWith(suf, System.StringComparison.Ordinal))
+                mid = words.Substring(pre.Length, words.Length - pre.Length - suf.Length);
+            double shown;
+            if (!double.TryParse(mid, System.Globalization.NumberStyles.Float, inv, out shown)
+                || System.Math.Abs(shown - len) > 1.0)
+                return false;   // Revit would show the length, not the words
+        }
         double ux = (bx - ax) / len, uy = (by - ay) / len, nx = -uy, ny = ux;
         var witnesses = new System.Collections.Generic.List<Autodesk.Revit.DB.ElementId>();
+        Autodesk.Revit.DB.Dimension dim = null;
         try
         {
             var refs = new Autodesk.Revit.DB.ReferenceArray();
@@ -861,14 +932,17 @@ if (!cancelled)
                 refs.Append(w.GeometryCurve.Reference);
             }
             var line = Autodesk.Revit.DB.Line.CreateBound(pt(ax + nx * off, ay + ny * off), pt(bx + nx * off, by + ny * off));
-            var dim = theDoc.Create.NewDimension(view, line, refs);
+            dim = theDoc.Create.NewDimension(view, line, refs);
             if (dim == null) throw new System.InvalidOperationException("no dimension");
             if (dimType != null) dim.DimensionType = dimType;
+            if (pre.Length > 0) dim.Prefix = pre;
+            if (suf.Length > 0) dim.Suffix = suf;
             dims++;
             return true;
         }
         catch (System.Exception)
         {
+            if (dim != null) try { theDoc.Delete(dim.Id); } catch { }
             if (witnesses.Count > 0) try { theDoc.Delete(witnesses); } catch { }
             return false;
         }
@@ -880,53 +954,67 @@ if (!cancelled)
         foreach (object it in items)
         {
             string type = str(it, "type"), key = str(it, "layer");
-            if (type == "family")
+            try
             {
-                if (placeFamily(view, it))
+                if (type == "family")
                 {
-                    families++;
-                    placedList.Add(new object[] { lastPlaced, view.Id, it, dx, dy });
+                    if (placeFamily(view, it))
+                    {
+                        families++;
+                        placedList.Add(new object[] { lastPlaced, view.Id, it, dx, dy });
+                    }
+                    else { fallbacks++; drawItems(view, list(it, "fallback")); }
                 }
-                else { fallbacks++; drawItems(view, list(it, "fallback")); }
-            }
-            else if (type == "dim")
-            {
-                if (!drawDim(view, it)) drawItems(view, list(it, "fallback"));
-            }
-            else if (type == "line")
-                drawLine(view, key, pt(coord(it, "a", 0), coord(it, "a", 1)), pt(coord(it, "b", 0), coord(it, "b", 1)));
-            else if (type == "rect")
-            {
-                double ax = coord(it, "a", 0), ay = coord(it, "a", 1), bx = coord(it, "b", 0), by = coord(it, "b", 1);
-                drawLine(view, key, pt(ax, ay), pt(bx, ay));
-                drawLine(view, key, pt(bx, ay), pt(bx, by));
-                drawLine(view, key, pt(bx, by), pt(ax, by));
-                drawLine(view, key, pt(ax, by), pt(ax, ay));
-            }
-            else if (type == "circle")
-                drawCircle(view, key, pt(coord(it, "c", 0), coord(it, "c", 1)), num(it, "r"));
-            else if (type == "bar")
-                drawBar(view, key, pt(coord(it, "c", 0), coord(it, "c", 1)), num(it, "d"));
-            else if (type == "text")
-            {
-                // Triton gives the text's bottom left; a text note is placed by its top left.
-                double rot = get(it, "rot") != null ? num(it, "rot") * System.Math.PI / 180.0 : 0.0;
-                double th = num(it, "h");
-                Autodesk.Revit.DB.XYZ tl = pt(coord(it, "at", 0) - th * System.Math.Sin(rot),
-                    coord(it, "at", 1) + th * System.Math.Cos(rot));
-                if (rot == 0.0)
-                    Autodesk.Revit.DB.TextNote.Create(theDoc, view.Id, tl, str(it, "text"), textType);
-                else
+                else if (type == "dim")
                 {
-                    Autodesk.Revit.DB.TextNoteOptions opts = new Autodesk.Revit.DB.TextNoteOptions(textType);
-                    opts.Rotation = rot;
-                    opts.HorizontalAlignment = Autodesk.Revit.DB.HorizontalTextAlignment.Left;
-                    Autodesk.Revit.DB.TextNote.Create(theDoc, view.Id, tl, str(it, "text"), opts);
+                    if (!drawDim(view, it)) drawItems(view, list(it, "fallback"));
                 }
-                texts++;
+                else if (type == "line")
+                    drawLine(view, key, pt(coord(it, "a", 0), coord(it, "a", 1)), pt(coord(it, "b", 0), coord(it, "b", 1)));
+                else if (type == "rect")
+                {
+                    double ax = coord(it, "a", 0), ay = coord(it, "a", 1), bx = coord(it, "b", 0), by = coord(it, "b", 1);
+                    drawLine(view, key, pt(ax, ay), pt(bx, ay));
+                    drawLine(view, key, pt(bx, ay), pt(bx, by));
+                    drawLine(view, key, pt(bx, by), pt(ax, by));
+                    drawLine(view, key, pt(ax, by), pt(ax, ay));
+                }
+                else if (type == "circle")
+                    drawCircle(view, key, pt(coord(it, "c", 0), coord(it, "c", 1)), num(it, "r"));
+                else if (type == "bar")
+                    drawBar(view, key, pt(coord(it, "c", 0), coord(it, "c", 1)), num(it, "d"));
+                else if (type == "text")
+                {
+                    // No empty text: Revit makes no empty text note.
+                    string words = str(it, "text");
+                    if (words.Trim().Length == 0) continue;
+                    // Triton gives the text's bottom left; a text note is placed by its top left. Its
+                    // type: the one for its height on paper in this view (h on the drawing, 1:n).
+                    double rot = get(it, "rot") != null ? num(it, "rot") * System.Math.PI / 180.0 : 0.0;
+                    double th = num(it, "h");
+                    Autodesk.Revit.DB.ElementId sizedType = textTypeFor(th / System.Math.Max(1, view.Scale));
+                    Autodesk.Revit.DB.XYZ tl = pt(coord(it, "at", 0) - th * System.Math.Sin(rot),
+                        coord(it, "at", 1) + th * System.Math.Cos(rot));
+                    if (rot == 0.0)
+                        Autodesk.Revit.DB.TextNote.Create(theDoc, view.Id, tl, words, sizedType);
+                    else
+                    {
+                        Autodesk.Revit.DB.TextNoteOptions opts = new Autodesk.Revit.DB.TextNoteOptions(sizedType);
+                        opts.Rotation = rot;
+                        opts.HorizontalAlignment = Autodesk.Revit.DB.HorizontalTextAlignment.Left;
+                        Autodesk.Revit.DB.TextNote.Create(theDoc, view.Id, tl, words, opts);
+                    }
+                    texts++;
+                }
+                else if (get(it, "fallback") != null)
+                    drawItems(view, list(it, "fallback"));
             }
-            else if (get(it, "fallback") != null)
-                drawItems(view, list(it, "fallback"));
+            catch (System.Exception ex)
+            {
+                // One item Revit will not make: left out and listed, the rest of the drawing still drawn.
+                leftOut++;
+                note("Left out: a " + type + " Revit would not make (" + ex.Message + ")");
+            }
         }
     };
     System.Action<Autodesk.Revit.DB.View, object> drawView = delegate (Autodesk.Revit.DB.View view, object v)
@@ -969,6 +1057,7 @@ if (!cancelled)
                     || x is Autodesk.Revit.DB.FamilyInstance || x is Autodesk.Revit.DB.FilledRegion)
                     ids.Add(x.Id);
             if (ids.Count > 0) theDoc.Delete(ids);
+            old.Scale = System.Math.Max(1, (int)num(v, "scale"));   // the drawing's scale, as a new view's
             redrawn++;
             return old;
         }
@@ -1100,18 +1189,30 @@ if (!cancelled)
     failTexts.Clear();
     try
     {
-        if (intoActive || intoOne)
+        if (intoOne)
         {
-            Autodesk.Revit.DB.View target = active;
-            if (intoOne)
+            // A new drafting view for each scale of the drawings ticked, so each drawing keeps its
+            // scale: its text, dimensions and office families come out at their sizes on paper.
+            var names = new System.Collections.Generic.SortedSet<string>();
+            foreach (object v in chosen) names.Add(str(v, "element"));
+            string what = names.Count == 1 ? string.Join("", names) : names.Count <= 3 ? string.Join(", ", names) : "All";
+            var byScale = new System.Collections.Generic.SortedDictionary<int, System.Collections.Generic.List<int>>();
+            for (int i = 0; i < chosen.Count; i++)
             {
-                var names = new System.Collections.Generic.SortedSet<string>();
-                foreach (object v in chosen) names.Add(str(v, "element"));
-                string what = names.Count == 1 ? string.Join("", names) : names.Count <= 3 ? string.Join(", ", names) : "All";
+                int oneScale = (int)num(chosen[i], "scale");
+                if (oneScale < 1) oneScale = (int)num(data, "view_scale");
+                if (oneScale < 1) oneScale = 50;
+                if (!byScale.ContainsKey(oneScale)) byScale[oneScale] = new System.Collections.Generic.List<int>();
+                byScale[oneScale].Add(i);
+            }
+            string stamp = System.DateTime.Now.ToString("yyyy-MM-dd HH.mm", inv);
+            foreach (System.Collections.Generic.KeyValuePair<int, System.Collections.Generic.List<int>> atScale in byScale)
+            {
                 var parts = new System.Collections.Generic.List<string> { prefix };
                 if (!string.IsNullOrWhiteSpace(str(data, "section"))) parts.Add(str(data, "section"));
                 parts.Add(what);
-                parts.Add(System.DateTime.Now.ToString("yyyy-MM-dd HH.mm", inv));
+                if (byScale.Count > 1) parts.Add("1 to " + atScale.Key.ToString(inv));
+                parts.Add(stamp);
                 string name = clean(string.Join(" - ", parts.ToArray()));
                 var view = Autodesk.Revit.DB.ViewDrafting.Create(theDoc, draftingType());
                 for (int k = 1; k <= 20; k++)
@@ -1119,25 +1220,36 @@ if (!cancelled)
                     try { view.Name = k == 1 ? name : name + " (" + k + ")"; break; }
                     catch (Autodesk.Revit.Exceptions.ArgumentException) { }
                 }
-                int scale = (int)num(data, "view_scale");
-                view.Scale = scale > 0 ? scale : 50;
+                view.Scale = atScale.Key;
                 newViews++;
-                target = view;
-                firstView = view;
-                firstViewName = view.Name;
+                if (firstView == null) firstView = view;
+                firstViewName += (firstViewName.Length > 0 ? ", " : "") + view.Name;
                 origin = Autodesk.Revit.DB.XYZ.Zero;
+                // This scale's drawings where the run lays them out, their top left at the view's origin.
+                double atLeft = double.MaxValue, atTop = double.MinValue;
+                foreach (int i in atScale.Value)
+                {
+                    atLeft = System.Math.Min(atLeft, coord(chosen[i], "box", 0) + offsets[i][0]);
+                    atTop = System.Math.Max(atTop, coord(chosen[i], "box", 3) + offsets[i][1]);
+                }
+                foreach (int i in atScale.Value)
+                {
+                    dx = offsets[i][0] - atLeft;
+                    dy = offsets[i][1] - atTop;
+                    drawView(view, chosen[i]);
+                }
             }
-            else
-            {
-                origin = corner;
-                right = active.RightDirection;
-                up = active.UpDirection;
-            }
+        }
+        else if (intoActive)
+        {
+            origin = corner;
+            right = active.RightDirection;
+            up = active.UpDirection;
             for (int i = 0; i < chosen.Count; i++)
             {
                 dx = offsets[i][0] - left;
                 dy = offsets[i][1] - topY;
-                drawView(target, chosen[i]);
+                drawView(active, chosen[i]);
             }
         }
         else
@@ -1202,11 +1314,17 @@ if (!cancelled)
         done.MainInstruction = intoActive
             ? string.Format(inv, "{0} Triton drawing(s) drawn in {1}.", chosen.Count, active.Name)
             : intoOne
-                ? string.Format(inv, "{0} Triton drawing(s) drawn in the new drafting view {1}.", chosen.Count, firstViewName)
+                ? string.Format(inv, newViews > 1
+                    ? "{0} Triton drawing(s) drawn in {2} new drafting views, one for each scale: {1}."
+                    : "{0} Triton drawing(s) drawn in the new drafting view {1}.", chosen.Count, firstViewName, newViews)
                 : string.Format(inv, "{0} drafting view(s) made, {1} drawn again.", newViews, redrawn);
         var content = new System.Text.StringBuilder();
         content.AppendLine(string.Format(inv, "{0} lines, {1} cut bars, {2} texts, {3} dimensions, {4} office families ({5} drawn with lines instead).",
             lines, bars, texts, dims, families, fallbacks));
+        if (leftOut > 0)
+            content.AppendLine(string.Format(inv, "\n{0} item(s) Revit would not make were left out (why: below).", leftOut));
+        if (textTypesMade.Count > 0)
+            content.AppendLine("\nText types made, one for each height on paper: " + string.Join(", ", textTypesMade.ToArray()));
         if (familyReport != "")
             content.AppendLine("\nIf a family does not come out right, send Triton this file: " + familyReport);
         if (turned > 0)

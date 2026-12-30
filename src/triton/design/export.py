@@ -10,13 +10,21 @@ have to repeat any design logic:
   the angle of the first bar (degrees, anticlockwise from the model X axis;
   the other bars follow at equal steps) and the top and bottom level of the
   bars, including the lap below the run. The top run's ``bar_top_m`` is where
-  the anchorage the design asks would reach;
+  the anchorage the design asks would reach; no bar runs lower than the cover
+  above the toe, and the rings sit inside the links the shear design chose;
 * how the top bars really end at each position (``positions[i].connection``):
   the slab or beam over the head in the model, "L" or "straight", and per row
   the real ``bar_top_m``, the L leg (``leg_m``, outwards under the top bars),
   what a straight bar into a beam lacks of the anchorage (``short_m``) and the
   real top-run bar length (``bar_length_m``, the "L="). ``connections`` groups
   the positions that share one.
+
+A combi wall's infill also carries its king pile (``tube``): the steel tube as
+rolled, its toe level, the corrosion zones down it with their losses, the
+infill bottom, the king pile spacing and the sheet piles between the king
+piles. A value the results do not give is None. A pile with a permanent steel
+casing carries it (``casing``): its levels and, for a casing designed with the
+pile, its wall and grade.
 
 Beams (``beams``): the straight cage between the beam's ends along global X or
 Y, each longitudinal bar at its place in the section (y across from the
@@ -31,12 +39,18 @@ Slabs (``slabs``): per face and direction, the basic mesh and each zone of
 added bars (a plan rectangle), layer by layer with the distance of each layer
 from its face (mm), and the shear link zones.
 
+Each pile, king pile tube, beam, slab and approach slab says whether its design
+passed (``passed``, ``utilisation``) and, where it did not or lacks bars, why
+(``failing``): the drawings flag it on its views.
+
 Coordinates stay in the Plaxis model system; the script maps them to the
 Revit project base point.
 """
 
 from __future__ import annotations
 
+import math
+import re
 from typing import Any
 
 from ..alignment import named_parts
@@ -44,19 +58,38 @@ from ..alignment import named_parts
 FORMAT = "triton.pile-cages/1"
 
 
-def pile_cages(project_name: str, results: dict[str, Any], section: str = "") -> dict[str, Any]:
+def pile_cages(
+    project_name: str, results: dict[str, Any], section: str = "", clashes: Any = None
+) -> dict[str, Any]:
+    """The bar file. ``clashes``: the section's Clashes settings (where the Plaxis plates sit in the deck
+    and beams, tops given by element), the defaults without them."""
+    from ..project import ClashSettings
+    from .construction_joints import beam_top
+
+    rule = clashes if clashes is not None else ClashSettings()
     results = named_parts(results)  # a corner berth's parts by their own names
     piles = []
     cages = [(p, "pile") for p in results.get("piles", [])]
     cages += [(w["infill"], "infill") for w in results.get("combi_walls", [])]
     stored = {(p["element"], part): p.get("connections") for p, part in cages}
+    walls = {w["element"]: w for w in results.get("combi_walls", [])}
     for p, part in cages:
         c = p.get("curtailment") or {}
         link = (p.get("shear") or {}).get("link_diameter_mm") or p["section"]["link_diameter_mm"]
         a = p.get("arrangement")
         if a is None:
             continue
+        if part == "infill" and p["element"] in walls:
+            tube = {**_tube(walls[p["element"]], results), **_check(walls[p["element"]].get("tube"))}
+        else:
+            tube = None
         runs = c.get("runs") or [_single_run(p)]
+        # The design places the rings for the link size it was given; the shear design may choose a larger
+        # one, so the rings move in by the difference and keep the cover to the links. The bars stop the
+        # cover short of the toe (the design's runs reach it, or up to one 50 mm step below it).
+        inward = link - p["section"]["link_diameter_mm"]
+        toe = p["section"].get("toe_level_m")
+        end = None if toe is None else round(toe + p["section"]["cover_mm"] / 1000, 3)
         piles.append(
             {
                 "element": p["element"],
@@ -74,32 +107,33 @@ def pile_cages(project_name: str, results: dict[str, Any], section: str = "") ->
                 "link_zones": [
                     {
                         "top_m": z.get("top"),
-                        "bottom_m": z.get("bottom"),
+                        "bottom_m": _above_end(z.get("bottom"), end, z.get("top")),
                         "spacing_mm": z.get("spacing_mm"),
                         "label": z.get("link"),
                     }
                     for z in (p.get("shear") or {}).get("zones") or []
                 ],
                 "user_set": bool(p.get("user_set")),
+                **_check(p),
                 "runs": [
                     {
                         "top_m": r["top"],
-                        "bottom_m": r["bottom"],
+                        "bottom_m": r["bottom"] if toe is None else round(max(r["bottom"], toe), 3),
                         "label": r["cage"]["label"],
                         # Inner link rings (same size and pitch as the outer links), one per inner row.
                         "inner_link_hoops_mm": [
-                            round(2 * (ring["radius"] + ring["diameter"] / 2 + link / 2), 1)
+                            round(2 * (ring["radius"] - inward + ring["diameter"] / 2 + link / 2), 1)
                             for ring in r["cage"]["rings"][1:]
                         ],
                         "rows": [
                             {
                                 "count": ring["count"],
                                 "diameter_mm": ring["diameter"],
-                                "radius_mm": ring["radius"],
+                                "radius_mm": ring["radius"] - inward,
                                 "first_bar_angle_deg": 0.0,
                                 "bar_top_m": round(r["top"] + above, 3),
-                                "bar_bottom_m": round(r["bottom"] - lap, 3),
-                                "bar_length_m": length,
+                                "bar_bottom_m": _above_end(round(r["bottom"] - lap, 3), end),
+                                "bar_length_m": _cut_length(length, round(r["bottom"] - lap, 3), end),
                             }
                             for ring, lap, length, above in zip(
                                 r["cage"]["rings"],
@@ -114,6 +148,11 @@ def pile_cages(project_name: str, results: dict[str, Any], section: str = "") ->
                 ],
             }
         )
+        if tube:
+            piles[-1]["tube"] = tube
+        casing = _casing(p) if part == "pile" else None  # an infill's casing is its tube
+        if casing:
+            piles[-1]["casing"] = casing
     out = {
         "format": FORMAT,
         "project": project_name,
@@ -127,7 +166,23 @@ def pile_cages(project_name: str, results: dict[str, Any], section: str = "") ->
     walls = [_dwall(w) for w in results.get("diaphragm_walls", []) if (w.get("design") or {}).get("zones")]
     if walls:  # only when the engineer has a diaphragm wall: other projects' files stay as they were
         out["diaphragm_walls"] = walls
-    _connections(out, results, stored)
+    # The piles the design left out (outside the model's deck and beams: design.edges), for the layout
+    # plan's note, and the end trim (the piles in the end strips stand under the real deck).
+    combi = {w["element"] for w in results.get("combi_walls", [])}
+    out["left_off"] = [
+        {"element": name, "part": "infill" if name in combi else "pile", "x": x, "y": y}
+        for name, what in (results.get("outside") or {}).items()
+        for x, y in (what or {}).get("piles") or []
+    ]
+    out["end_trim_m"] = (results.get("end_trim") or {}).get("trim_m") or 0.0
+    # Each deck and beam's top of concrete as the Clashes tab places the plates (the drawings' levels).
+    out["plate_level"] = rule.plate_level
+    for e, depth in [(b, b.get("depth_mm")) for b in out["beams"]] + [
+        (d, d.get("thickness_mm")) for d in out["slabs"]
+    ]:
+        if e.get("level_m") is not None:
+            e["top_m"] = round(beam_top(rule, e["element"], float(e["level_m"]), float(depth or 0.0)), 3)
+    _connections(out, results, stored, rule)
     return out
 
 
@@ -190,23 +245,172 @@ def _dwall(w: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _connections(out: dict[str, Any], results: dict[str, Any], stored: dict[tuple, list]) -> None:
+def _tube(w: dict[str, Any], results: dict[str, Any]) -> dict[str, Any]:
+    """A combi wall's king pile for the drawings: the tube as rolled (diameter, wall, grade), its toe,
+    the corrosion zones from the top down (name, levels, losses outside and inside), the infill bottom,
+    the king pile spacing and the sheet piles between the king piles. None where the results lack it."""
+    t = w.get("tube") or {}
+    sec = t.get("section") or {}
+    sheet = _tube_sheet_levels(t)
+    toe, toe_from = None, ""
+    bands = [p["z"] for p in t.get("profile") or [] if isinstance(p, dict) and p.get("z") is not None]
+    if sheet:  # the office sheet's segments run down to the lowest tube result: the toe, exactly
+        toe, toe_from = sheet[-1][2], "results"
+    elif bands:  # the check's profile, in 0.5 m bands
+        toe, toe_from = min(bands), "results (to 0.5 m)"
+    shares = {s.get("bottom"): s.get("zone") or "" for s in w.get("steel_shares") or []}
+    zones = []
+    for z in t.get("zones") or []:
+        top, bottom = z.get("top"), z.get("bottom")
+        hi = math.inf if top is None else top
+        lo = -math.inf if bottom is None else bottom
+        # Named as the office sheet's column for a length inside the zone, or the filled zone's share.
+        name = next((n for n, a, b in sheet if n and a <= hi + 1e-6 and b >= lo - 1e-6), "")
+        zones.append(
+            {
+                "name": name or shares.get(bottom, ""),
+                "top_m": top,
+                "bottom_m": bottom,
+                "outside_mm": z.get("outside_mm"),
+                "inside_mm": z.get("inside_mm"),
+            }
+        )
+    return {
+        "diameter_mm": sec.get("diameter_mm"),
+        "thickness_mm": sec.get("thickness_mm"),
+        "grade": sec.get("grade"),
+        "corroded_through": bool(w.get("tube_gone")),
+        "top_level_set": bool(w.get("top_level_set")),
+        "infill_bottom_m": w.get("infill_bottom_level"),
+        "toe_m": toe,
+        "toe_from": toe_from,
+        "zones": zones,
+        "spacing_m": _spacing(w.get("positions") or []),
+        "sheet_piles": _sheet_piles(results),
+    }
+
+
+def _casing(p: dict[str, Any]) -> dict[str, Any] | None:
+    """A pile's permanent steel casing for the drawings: its bottom and top levels (m) and, when it is
+    designed with the pile (``structural``), its wall thickness and grade; None where the results do not
+    give them (a casing that only takes away the crack width check keeps no thickness in the results)."""
+    levels = (p.get("section") or {}).get("casing_m")
+    if not levels or len(levels) != 2:
+        return None
+    sec = ((p.get("casing") or {}).get("tube") or {}).get("section") or {}
+    return {
+        "bottom_m": min(levels),
+        "top_m": max(levels),
+        "thickness_mm": sec.get("thickness_mm"),
+        "grade": sec.get("grade"),
+        "structural": bool(p.get("casing")),
+    }
+
+
+def _tube_sheet_levels(t: dict[str, Any]) -> list[tuple[str, float, float]]:
+    """(name, top, bottom) of each column of the office king pile sheet, from its Levels row ("+2.7 to
+    -0.5"); the names without "(filled)" / "(steel only)", or "" where the column is named by its levels."""
+    sheet = t.get("sheet") or {}
+    names = sheet.get("columns") or []
+    row = next(
+        (r for g in sheet.get("groups") or [] for r in g.get("rows") or [] if r.get("item") == "Levels"), None
+    )
+    if not row or len(row.get("values") or []) != len(names):
+        return []
+    out = []
+    for name, text in zip(names, row["values"], strict=True):
+        m = re.fullmatch(r"\s*([+-]?\d+(?:\.\d+)?)\s+to\s+([+-]?\d+(?:\.\d+)?)\s*", str(text))
+        if not m:
+            return []
+        name = str(name)
+        # A zone the infill bottom cuts is two columns, "<zone> (filled)" and "<zone> (steel only)".
+        base = re.sub(r" \((filled|steel only)\)$", "", name)
+        if base != name and {f"{base} (filled)", f"{base} (steel only)"} <= set(names):
+            name = base
+        out.append(("" if re.match(r"[+-]?\d", name) else name, float(m.group(1)), float(m.group(2))))
+    return out
+
+
+def _spacing(positions: list) -> float | None:
+    """The usual distance between neighbouring king piles (m), None with fewer than two."""
+    gaps = sorted(
+        round(math.dist(a, b), 3)
+        for a, b in zip(positions, positions[1:], strict=False)
+        if math.dist(a, b) > 0
+    )
+    return gaps[len(gaps) // 2] if gaps else None
+
+
+def _sheet_piles(results: dict[str, Any]) -> dict[str, Any] | None:
+    """The sheet piles between the king piles: the designed sheet pile wall that left the king piles out
+    of its results (the first designed one if none says so), its section and levels."""
+    walls = [s for s in results.get("sheet_pile_walls") or [] if (s.get("design") or {}).get("section")]
+    if not walls:
+        return None
+    s = next((x for x in walls if x["design"].get("left_out_king_piles")), walls[0])
+    d = s["design"]
+    return {
+        "element": s.get("element"),
+        "section": d.get("section"),
+        "width_mm": (d.get("properties") or {}).get("width"),
+        "top_m": d.get("top"),
+        "toe_m": d.get("toe"),
+    }
+
+
+def _connections(out: dict[str, Any], results: dict[str, Any], stored: dict[tuple, list], rule: Any) -> None:
     """Each pile position's connection (``positions[i].connection``) and the positions grouped by it
     (``connections``): the slab or beam over the head, L or straight, and per row of the top run the
-    real bar top, L leg and bar length ("L="). Kept with the design; worked out here (default Clashes
-    settings) for a design made before it was."""
+    real bar top, L leg and bar length ("L="). Kept with the design; worked out here (with the section's
+    Clashes settings, ``rule``) for a design made before it was, or where the kept ones name another
+    element or other levels over a head than the settings and the model give now (kept before a change)."""
     from ..clashes import connection_groups, pile_connections  # imports this module
-    from ..project import ClashSettings
 
-    if not all(stored.get((p["element"], p["part"])) for p in out["piles"]):
-        found = pile_connections(ClashSettings(), out, results)
-        stored = {k: stored.get(k) or v for k, v in found.items()}
+    found = pile_connections(rule, out, results)
+
+    def over(c: dict | None) -> tuple | None:
+        return c and (c.get("host"), c.get("host_top_m"), c.get("host_soffit_m"))
+
+    def pick(old: list | None, new: list | None) -> list | None:
+        """Per position the kept connection where it agrees with the one worked out now, or where none is
+        worked out (its deck or beam is not in these results: a pick of elements), else the new one."""
+        if not old:
+            return new
+        new = list(new or [])
+        new += [None] * (len(old) - len(new))
+        return [o if n is None or over(o) == over(n) else n for o, n in zip(old, new, strict=False)]
+
+    stored = {k: pick(stored.get(k), found.get(k)) for k in set(stored) | set(found)}
     for p in out["piles"]:
         conns = stored.get((p["element"], p["part"])) or []
+        # The real lengths from this file's top run (a run down to the toe stops the cover short of it).
+        top = p["runs"][0]["rows"] if p["runs"] else []
+        conns = [_lengths_from(c, top) for c in conns]
         for pos, c in zip(p["positions"], conns, strict=False):
             if c is not None:  # nothing over the head: no key
                 pos["connection"] = c
         p["connections"] = connection_groups(conns)
+
+
+def _lengths_from(c: dict[str, Any] | None, rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """A connection with each row's bar length ("L=") from the top run's ``rows``, less what a straight
+    bar stops short of its anchorage (as ``clashes.pile_connections`` works it out)."""
+    if c is None or [(r["count"], r["diameter_mm"]) for r in c.get("rows") or []] != [
+        (r["count"], r["diameter_mm"]) for r in rows
+    ]:
+        return c
+    return {
+        **c,
+        "rows": [
+            {
+                **cr,
+                "bar_length_m": cr.get("bar_length_m")
+                if r.get("bar_length_m") is None
+                else round(r["bar_length_m"] - (cr.get("short_m") or 0.0), 2),
+            }
+            for cr, r in zip(c["rows"], rows, strict=True)
+        ],
+    }
 
 
 def _approach(a: dict[str, Any]) -> dict[str, Any]:
@@ -219,6 +423,7 @@ def _approach(a: dict[str, Any]) -> dict[str, Any]:
         "cover_top_mm": a.get("cover_top_mm"),
         "cover_bottom_mm": a.get("cover_bottom_mm"),
         "joint_mm": a.get("joint_mm"),
+        **_check(a),
         "bottom": {k: (a["bending"].get("bottom") or {}).get(k) for k in ("bars", "phi", "spacing_mm")},
         "top": {k: (a["bending"].get("top") or {}).get(k) for k in ("bars", "phi", "spacing_mm")},
         "distribution": {f: (a.get("distribution") or {}).get(f, {}).get("bars") for f in ("bottom", "top")},
@@ -242,6 +447,33 @@ def _approach(a: dict[str, Any]) -> dict[str, Any]:
             "links": (led.get("links") or {}).get("bars"),
             "hanger": (led.get("hanger") or {}).get("bars"),
         },
+    }
+
+
+def _check(d: dict[str, Any] | None, lacking: list[str] | None = None) -> dict[str, Any]:
+    """Whether an element's design passed (``passed``, ``utilisation``) and, where it did not or lacks bars,
+    why in plain words (``failing``: the design's own reasons, else each check that did not pass, else
+    the governing one where the result names it), so the drawings say so on its views."""
+    d = d or {}
+    why = [str(x) for x in d.get("failure") or [] if x]
+    if d.get("passed") is False and not why:
+        for k, v in d.items():
+            if isinstance(v, dict) and v.get("passed") is False:
+                u = v.get("utilisation")
+                notes = [str(n) for n in v.get("notes") or [] if n]
+                why.append(
+                    f"{k.replace('_', ' ')} check not passed"
+                    + (f" (utilisation {u:.2f})" if isinstance(u, (int, float)) else "")
+                    + (f": {notes[0]}" if notes else "")
+                )
+    g = d.get("governing") if isinstance(d.get("governing"), dict) else {}
+    if d.get("passed") is False and not why and g.get("check"):
+        z = g.get("z")
+        why.append(f"governing: {g['check']}" + (f" at {z:+.2f} m" if isinstance(z, (int, float)) else ""))
+    return {
+        "passed": d.get("passed"),
+        "utilisation": d.get("utilisation"),
+        "failing": why + list(lacking or []),
     }
 
 
@@ -269,12 +501,30 @@ def joints_for_drawing(d: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def _frame(d: dict[str, Any]) -> dict[str, Any]:
+    """A corner berth's part (``frame``): what turns the plan's X, Y (m) into the part's own, in which its
+    box, start and end, centre and bars are given: ``rotation_deg`` anticlockwise about ``pivot_m``. None
+    for a straight berth, so its files stay as they were."""
+    part = d.get("part")
+    if (d.get("parts") or 1) < 2 or not isinstance(part, dict):
+        return {}
+    return {
+        "frame": {
+            "part": part.get("name"),
+            "rotation_deg": part.get("rotation_deg") or 0.0,
+            "pivot_m": part.get("pivot") or [0.0, 0.0],
+            "run_m": [part.get("start"), part.get("end")],  # its stretch of the alignment, in the plan
+        }
+    }
+
+
 def _beam(b: dict[str, Any]) -> dict[str, Any]:
     cage = b["cage"]
     link = (b.get("shear") or {}).get("link") or {}
     trans = b.get("transverse") or {}
     return {
         "element": b["element"],
+        **_frame(b),
         "kind": b.get("kind"),
         "along": b.get("along"),
         "start_m": b.get("start_m"),
@@ -287,7 +537,7 @@ def _beam(b: dict[str, Any]) -> dict[str, Any]:
         "user_set": bool(b.get("user_set")),
         "construction_joints": joints_for_drawing(b),
         "label": cage.get("label"),
-        "bars": [{"y_mm": y, "z_mm": z, "diameter_mm": phi} for y, z, phi in cage.get("bars") or []],
+        "bars": _beam_bars(cage),
         "links": {
             "diameter_mm": link.get("phi"),
             "legs": link.get("legs"),
@@ -305,7 +555,26 @@ def _beam(b: dict[str, Any]) -> dict[str, Any]:
             if face in ("top", "bottom") and isinstance(t, dict)
         },
         "rooms": [_room(rm) for rm in b.get("rooms") or [] if rm.get("section")],
+        **_check(b, [] if link else ["no links in the design results, none drawn"]),
     }
+
+
+def _beam_bars(cage: dict[str, Any]) -> list[dict[str, Any]]:
+    """The cage's longitudinal bars (y across, z up from the beam's centre, mm), each with its face ("top",
+    "bottom" or "side") as the design lists them (beams.cage_bars: the top rows, the bottom rows, then the
+    two side columns), so the drawings count an additional layer with its face, not by where it sits. No
+    face where the cage's counts do not account for its bars that way (the drawings then go by z)."""
+    bars = [{"y_mm": y, "z_mm": z, "diameter_mm": phi} for y, z, phi in cage.get("bars") or []]
+    n_top = int((cage.get("top") or {}).get("count") or 0)
+    n_bottom = int((cage.get("bottom") or {}).get("count") or 0)
+    n_side = 2 * int((cage.get("side") or {}).get("count") or 0)
+    faces = ["top"] * n_top + ["bottom"] * n_bottom + ["side"] * n_side
+    if len(faces) != len(bars) or any(
+        (f == "top" and b["z_mm"] <= 0) or (f == "bottom" and b["z_mm"] >= 0)
+        for f, b in zip(faces, bars, strict=True)
+    ):
+        return bars
+    return [{**b, "face": f} for f, b in zip(faces, bars, strict=True)]
 
 
 def _room(rm: dict[str, Any]) -> dict[str, Any]:
@@ -378,11 +647,13 @@ def _slab(d: dict[str, Any]) -> dict[str, Any]:
         )
     return {
         "element": d["element"],
+        **_frame(d),
         "thickness_mm": d.get("thickness_mm"),
         "level_m": d.get("level_m"),
         "box_m": d.get("box"),
         "voids": _voids(d.get("voids")),
         "construction_joints": joints_for_drawing(d),
+        **_check(d),
         "faces": faces,
         "links": [
             {
@@ -529,6 +800,21 @@ def _voids(v: dict[str, Any] | None) -> dict[str, Any] | None:
         "to_m": v["run"][1],
         "positions_m": v["positions"],
     }
+
+
+def _above_end(level: float | None, end: float | None, top: float | None = None) -> float | None:
+    """A level (m) no lower than the bars' end ``end`` (the toe and its cover); a zone whose ``top`` is not
+    above the end stays as it is."""
+    if level is None or end is None or (top is not None and top <= end):
+        return level
+    return round(max(level, end), 3)
+
+
+def _cut_length(length: float | None, bottom: float, end: float | None) -> float | None:
+    """A bar's length (m) once its bottom (m) is raised to ``end``: to the cm below, so it stays clear."""
+    if length is None or end is None or bottom >= end:
+        return length
+    return math.floor(round((length - (end - bottom)) * 100, 6)) / 100
 
 
 def _single_run(p: dict[str, Any]) -> dict[str, Any]:

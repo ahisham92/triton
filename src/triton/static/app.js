@@ -632,6 +632,7 @@ const DRAWING_PAGES = [
   { title: "Revit families", intro: "The Revit families placed for cut bars, pile sections, links and the slab's additional bars.", keys: ["cut_bar_family", "pile_section_family", "stirrup_family", "additional_bars_x_family", "additional_bars_y_family"] },
   { title: "Layers and styles", intro: "AutoCAD layers and Revit line styles for the concrete outline, zones, text and dimensions.", keys: ["concrete_cad_layer", "concrete_revit_line_style", "zones_cad_layer", "zones_revit_line_style", "text_cad_layer", "revit_text_type", "revit_dimension_type"] },
   { title: "Views and rules", intro: "Drafting view names and scale, and how bars are drawn past their zone and into the slab.", keys: ["revit_view_prefix", "revit_view_scale", "lap_factor", "pile_into_slab"] },
+  { title: "Sheets", intro: "The issue sheets of the PDF and the DXF: size, sheet numbers, the design stage in the stamp and the general notes.", keys: ["sheet_size", "sheet_prefix", "design_stage", "sheet_notes", "sheet_tides"] },
 ];
 
 async function projectFlow(box, p) {
@@ -1036,6 +1037,18 @@ function renderField(obj, key, prop, inner, nullable, path) {
           markDirty();
         })
     );
+    return f;
+  }
+
+  if (key === "sheet_notes") {
+    // The sheets' general notes: one per line.
+    f.classList.add("full");
+    f.innerHTML = `<label>${esc(title)}</label><textarea rows="8" style="width:100%">${esc((value || []).join("\n"))}</textarea>${hint}`;
+    const area = f.querySelector("textarea");
+    area.oninput = () => {
+      obj[key] = area.value.split("\n").map((x) => x.trim()).filter(Boolean);
+      markDirty();
+    };
     return f;
   }
 
@@ -3098,8 +3111,8 @@ async function renderDesignTab(host) {
           <div class="field"><label for="report-detail">Content</label><select id="report-detail"><option value="summary">Summary</option><option value="detailed">Detailed</option></select></div>
           <div class="dl-row"><a class="dl" data-fmt="docx" href="#"><b>Word</b><span>.docx</span></a><a class="dl" data-fmt="pdf" href="#"><b>PDF</b><span>.pdf</span></a><a class="dl" data-fmt="xlsx" href="#"><b>Excel</b><span>.xlsx</span></a></div></div>
         <div class="dl-group" id="drawings" hidden><h4>${dlIcon("draw")}Drawings</h4>
-          <div class="dl-row"><a class="dl" data-draw="dxf" href="#"><b>AutoCAD</b><span>.dxf</span></a><a class="dl" data-draw="crm" href="#"><b>Revit</b><span>.crm</span></a></div>
-          <a class="quiet-link dl-help" href="#" id="drawing-help">How to open the .crm in Revit</a></div>
+          <div class="dl-row"><a class="dl" data-draw="pdf" href="#" title="Every drawing on issue sheets with the title column, a page each: opens on a phone"><b>PDF sheets</b><span>.pdf</span></a><a class="dl" data-draw="dxf" href="#" title="The same sheets in paper mm (1 unit = 1 mm on the sheet)"><b>AutoCAD</b><span>.dxf</span></a><a class="dl" data-draw="crm" href="#"><b>Revit</b><span>.crm</span></a></div>
+          <a class="quiet-link dl-help" href="#" id="drawing-help">How to open the drawings in AutoCAD and Revit</a></div>
         <div class="dl-group" id="adsec-group" hidden><h4>${dlIcon("sets")}AdSec</h4>
           <div class="dl-row"><a class="dl" id="sets" href="${url}/design/governing.xlsx" hidden><b>Governing sets</b><span>.xlsx</span></a><a class="dl" id="ads" href="${url}/design/adsec.zip" hidden><b>AdSec 8.3 files</b><span>.ads (zip)</span></a></div>
           <p class="status dl-note">Pile parts, combi infill, beams and slab strips.</p></div>
@@ -3698,19 +3711,29 @@ function drawingHelp() {
   box = document.createElement("div");
   box.id = "drawing-help-box";
   box.className = "panel";
-  box.innerHTML = `<h2>Reinforcement drawings in AutoCAD and Revit</h2>
+  box.innerHTML = `<h2>Reinforcement drawings: PDF sheets, AutoCAD and Revit</h2>
     <p>Pile sheets (elevation with the cage sections), beam sections, slab plans (bottom M11, bottom M22, top M11, top M22), a slab section at a pile, 1 m slab cuts
-      and shear link zones. Every drawing sits in its frame with a caption under it and a base point (BP) to copy it from.
-      Bars use the office line styles (T32-Reinforcement Section …) and families (pile section, cut bar, link, slab additional
+      and shear link zones. Bars use the office line styles (T32-Reinforcement Section …) and families (pile section, cut bar, link, slab additional
       bars); the names are on the Project tab under <em>Drawing names</em>.</p>
+    <h3>PDF sheets</h3>
+    <p>Download <em>PDF sheets</em>: every drawing on issue sheets as the office issues them (A1, or A0 where that takes less paper or a
+      drawing needs it, or longer; drawings keep their scale), a page each, with the frame and the title column: notes, the section's tidal
+      levels, project, design stage and the month of issue, scale, drawn, designed, checked and approved by (Project tab), sheet title and
+      sheet number: project number, section code, then pile layout 1xx, slab 2xx, piles 4xx, beams 5xx (e.g. N25185-01A-SC-401). A sheet
+      keeps its number when only some elements are picked. It opens on a phone and prints to scale. The notes, the stage, the sheet size,
+      the number prefix and the tidal levels are on the Project tab under <em>Drawing names › Sheets</em>.</p>
     <h3>AutoCAD</h3>
-    <p>Download <em>AutoCAD (DXF)</em> and open it (File › Open, file type DXF). The drawings sit in model space a row per element, 1 unit = 1 mm; the office families are drawn as lines and dots.</p>
+    <p>Download <em>AutoCAD (DXF)</em> and open it (File › Open, file type DXF). It holds the same sheets side by side in model space in
+      paper mm (1 unit = 1 mm on the printed sheet), frame and title column included; the office families are drawn as lines and dots.
+      For the drawings at 1:1 in mm (a row per element, each in its frame with a base point (BP) to copy it from) add
+      <code>?layout=model</code> to the link: <a class="quiet-link" id="drawing-model-dxf" href="#">AutoCAD, 1:1 model layout</a>.</p>
     <h3>Revit</h3>
     <ol>
       <li>Download <em>Revit (.crm drawings file)</em> for the elements ticked.</li>
       <li>Paste <a class="quiet-link" href="${ROOT}/api/revit/triton-draw-bars.txt">the Triton DevKit code</a> into your DevKit code
         runner in Revit and run it (made for Revit 2024). It asks for the .crm file, lists its drawings to tick, and draws
-        them all in one new drafting view (or a drafting view each, or the open view at a point you click).</li>
+        them in new drafting views, one for each scale, so text, dimensions and families come out at their sizes on paper
+        (or a drafting view each, or the open view at a point you click).</li>
       <li>Load the office families first. A family that is not loaded is drawn with lines, and the summary at the end lists
         it, with any parameter it could not set and the parameters the family does have: send that list to Triton.</li>
     </ol>
@@ -3719,6 +3742,14 @@ function drawingHelp() {
     <p class="status">Line styles your project lacks are made by the add-in, and it lists them when it finishes. Where a Revit family type is set
       for a bar size, cut bars are placed as that detail component and bars along the view as the line-based one.</p>`;
   document.getElementById("downloads").after(box);
+  const dxfLink = document.querySelector('#drawings a[data-draw="dxf"]');
+  const model = document.getElementById("drawing-model-dxf");
+  // The 1:1 file of the elements picked now (the export pick's links are set again when it changes).
+  const modelHref = () => dxfLink.href + (dxfLink.href.includes("?") ? "&" : "?") + "layout=model";
+  if (dxfLink && model) {
+    model.href = modelHref();
+    model.onclick = () => (model.href = modelHref());
+  }
 }
 
 // One pick of elements for every download in the export row: All, or only the ticked ones
@@ -3775,6 +3806,9 @@ function wireExportPick(names, steelOnly, anyCages) {
       dr.hidden = !bars;
       dr.querySelectorAll("a[data-draw]").forEach((a) => (a.href = link(`drawings.${a.dataset.draw}`)));
     }
+    // The help's 1:1 DXF link follows the pick too (the help may be open while it changes).
+    const model = document.getElementById("drawing-model-dxf");
+    if (model) model.href = link("drawings.dxf", "layout=model");
   };
   if (detail) detail.onchange = draw;
   draw();

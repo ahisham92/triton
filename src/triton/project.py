@@ -2181,6 +2181,23 @@ def _office_bar_layers() -> list[BarLayer]:
     return [BarLayer(diameter=d) for d in BAR_DIAMETERS]
 
 
+# The general notes on every sheet, as the office's sheets carry them (generic wording: no names).
+SHEET_NOTES = [
+    "THIS DRAWING SHALL BE READ IN CONJUNCTION WITH THE GENERAL NOTES DRAWINGS AND ALL OTHER RELEVANT "
+    "DRAWINGS AND SPECIFICATIONS.",
+    "ALL DIMENSIONS ARE IN MILLIMETRES UNLESS OTHERWISE STATED.",
+    "ALL LEVELS ARE IN METRES REFERRED TO CHART DATUM (CD).",
+    "DO NOT SCALE FROM THIS DRAWING. USE THE FIGURED DIMENSIONS ONLY.",
+    "CONCRETE GRADE, CONCRETE COVER AND LAP LENGTHS ARE AS PER THE DESIGN REPORT UNLESS OTHERWISE STATED.",
+    "THE CONTRACTOR SHALL CHECK ALL DIMENSIONS AND LEVELS ON SITE BEFORE STARTING THE WORK.",
+    "THE CONTRACTOR SHALL NOTIFY THE ENGINEER IMMEDIATELY IN CASE OF ANY CLASH OF ELEMENTS, BARS OR "
+    "EMBEDDED ITEMS AND EXISTING STRUCTURES.",
+    "SHOP DRAWINGS OF THE REINFORCEMENT SHALL CONSIDER THE REINFORCEMENT OF THE CONNECTING BEAMS, SLABS "
+    "AND PILES TO AVOID CLASHING OF BARS, AND SHALL BE SUBMITTED TO THE ENGINEER FOR APPROVAL BEFORE "
+    "FABRICATION.",
+]
+
+
 class DrawingSettings(_Model):
     """Names used by the AutoCAD and Revit drawing exports. They do not change any design."""
 
@@ -2208,11 +2225,15 @@ class DrawingSettings(_Model):
     )
     additional_bars_x_family: str = Field(
         "RFT_ADD_MODIFIED: RFT_ADD_TOP HL",
-        title="Revit family, slab additional bars in X direction",
-        description="On the slab plans, one per zone and bar set (X to the right on the plan).",
+        title="Revit family, slab additional bars horizontal on the plan",
+        description="On the slab plans (the berth left to right, the sea at the bottom), one per strip and "
+        "bar set of the bars horizontal on the plan: the bars in Y direction.",
     )
     additional_bars_y_family: str = Field(
-        "RFT_ADD_MODIFIED: RFT_ADD_TOP VL", title="Revit family, slab additional bars in Y direction"
+        "RFT_ADD_MODIFIED: RFT_ADD_TOP VL",
+        title="Revit family, slab additional bars vertical on the plan",
+        description="On the slab plans, one per strip and bar set of the bars vertical on the plan: the bars "
+        "in X direction (towards the sea).",
     )
     lap_factor: float = Field(
         45.0,
@@ -2243,7 +2264,39 @@ class DrawingSettings(_Model):
     )
     revit_view_prefix: str = Field("Triton", title="Revit drafting view names start with")
     revit_view_scale: int = Field(
-        50, title="Revit drafting view scale", ge=1, description="1:this, for the one drafting view of a run."
+        50,
+        title="Revit drafting view scale",
+        ge=1,
+        description="1:this for a drawing with no scale of its own (Revit draws each drawing in a view at its"
+        " own scale) and for the line patterns of the DXF's model layout.",
+    )
+    # Sheets (the PDF and the DXF's sheet layout): only drawn, never part of a design.
+    sheet_size: Literal["A1", "A0"] = Field(
+        "A1",
+        title="Sheet size",
+        description="A view too big for it goes on an A0 sheet, or on a longer one: views keep their scale.",
+    )
+    sheet_prefix: str = Field(
+        "",
+        title="Sheet numbers start with",
+        description="{number}: the project number, {section}: the section's code (its name without the "
+        "word Section: Section 01a gives 01A), e.g. {number}-0100D-FD-{section}-SC-. Empty: "
+        "{number}-{section}-SC- (N25185-01A-SC-). Then 1xx pile layout, 2xx slab, 4xx piles, 5xx beams, as "
+        "the office numbers them.",
+    )
+    design_stage: str = Field(
+        "FINAL DESIGN", title="Design stage", description="In the stamp box, with the month and year."
+    )
+    sheet_notes: list[str] = Field(
+        default_factory=lambda: list(SHEET_NOTES),
+        title="General notes",
+        description="One per line, numbered on every sheet under Notes.",
+    )
+    sheet_tides: bool = Field(
+        True,
+        title="Tidal levels on the sheets",
+        description="The section's water levels (3D view settings; the Clashes tab checks the front beam "
+        "against them too) as the tidal bar under the notes.",
     )
 
 
@@ -2673,7 +2726,7 @@ class ClashSettings(_Model):
         "anchorage, as into a slab.",
     )
     plate_level: Literal["mid", "top"] = Field(
-        "mid",
+        "top",
         title="Plaxis plates are at the element's",
         description="Mid-depth (Plaxis) or top of concrete.",
     )

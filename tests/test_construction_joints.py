@@ -179,7 +179,9 @@ def test_beam_joints_level_and_stop_end():
         "Front Beam": BeamInput(depth=1500, construction_joints=joints),
         "Pile(1)": PileInput(head_level=2.7),
     }
-    res = run_section(DesignSettings(), Section(elements=els), import_sheets(raw))
+    section = Section(elements=els)
+    section.clashes.plate_level = "mid"
+    res = run_section(DesignSettings(), section, import_sheets(raw))
     (b,) = res["beams"]
     level, stop, outside = b["construction_joints"]
     # Plate at mid-depth: top 2.7 + 0.75, so 2.4 m is 450 mm above the soffit; the links cross it.

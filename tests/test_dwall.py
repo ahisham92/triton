@@ -206,6 +206,11 @@ def test_drawings_and_revit_views():
         )
     assert "bar-16" in out["layers"]
     assert "D-WALL - WALL SECTION" in to_dxf(out)
+    # Every word 2.5 mm on paper or more (the levels, zones, faces and the scale line too).
+    for v in out["views"]:
+        hs = [it["h"] for it in v["items"] if it["type"] == "text"]
+        hs += [f["h"] for it in v["items"] for f in it.get("fallback", []) if f["type"] == "text"]
+        assert min(hs) >= 2.5 * v["scale"] - 1e-6, v["name"]
 
 
 def test_adsec_files_and_governing_sets_per_zone():
@@ -246,6 +251,7 @@ def test_clashes_with_the_beam_over_the_wall():
     drawing = pile_cages("P", res, "S")
     drawing["diaphragm_walls"][0]["top_level_m"] = 1.2  # the beam's soffit
     p = Project()
+    p.sections[0].clashes.plate_level = "mid"  # the beam's bars at the levels below
     ctx = Ctx(p, p.sections[0], p.design, res, p.sections[0].clashes)
     # A bottom bar of the beam right on the back face's bar line (405 mm from the wall's centre line).
     drawing["beams"] = [_beam(extra_y=405.0)]
@@ -311,7 +317,19 @@ def test_a_combi_wall_project_has_no_diaphragm_wall_anywhere():
     assert out["diaphragm_walls"] == []
     cages = pile_cages("P", out, "S")
     assert "diaphragm_walls" not in cages
-    assert set(cages) == {"format", "project", "section", "run_at", "piles", "beams", "slabs", "approach"}
+    assert set(cages) == {
+        "format",
+        "project",
+        "section",
+        "run_at",
+        "piles",
+        "beams",
+        "slabs",
+        "approach",
+        "plate_level",
+        "left_off",
+        "end_trim_m",
+    }
     assert all(v["element"] == "Combi Wall" for v in from_cages(cages, DrawingSettings())["views"])
     assert all(
         "infill" in n

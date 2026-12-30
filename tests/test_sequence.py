@@ -58,7 +58,9 @@ def test_default_order_and_stages():
 
 
 def test_combi_existing_layout_and_clashes():
-    p, s, g, fr = _setup()
+    p, s, g, _ = _setup()
+    s.clashes.plate_level = "mid"  # the levels below take the plates at mid-depth
+    fr = furniture.berth_frame(p, s, g)
     lay = existing.layout(p, s, g, fr)
     # The existing edge is the land side of the new Ø1626 pipes at X 0 (face at X 1, inland -X).
     assert lay["edge_d"] == pytest.approx(1.0 + 0.813)

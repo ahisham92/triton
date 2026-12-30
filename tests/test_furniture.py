@@ -197,6 +197,7 @@ SMALL = dict(
 def test_the_berth_frame_and_arrangement():
     p = project()
     p.furniture.fenders = Fenders(**SMALL)
+    p.sections[0].clashes.plate_level = "mid"  # cope = plate + half the beam's depth
     res = F.design(p, p.sections[0], geometry())
     fr = res["frame"]
     assert fr["along"] == "Y" and fr["inland"] == -1 and fr["face"] == 1 and fr["cope_m"] == 3.5

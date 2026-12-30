@@ -13,7 +13,7 @@ from conftest import pile_sheet
 from test_design import xlsx_bytes
 
 from triton import revit
-from triton.drawings import FORMAT, _grid, from_cages
+from triton.drawings import FORMAT, _grid, from_cages, plan_pt
 from triton.dxf import placements, to_dxf
 from triton.project import BarLayer, DrawingSettings, Project
 
@@ -40,31 +40,37 @@ def test_views_of_every_element():
     d = sample()
     assert d["format"] == FORMAT and d["units"] == "mm"
     names = [v["name"] for v in d["views"]]
-    assert names[0] == "Pile(1) - pile sheet" and "Front Beam - section" in names
+    assert names[:3] == ["Pile layout plan", "Pile(1) - elevation", "Pile(1) - section A"]
+    assert "Front Beam - section" in names
     assert {
         "Deck - bottom plan M11",
         "Deck - bottom plan M22",
         "Deck - top plan M11",
         "Deck - top plan M22",
-        "Deck - mesh cut across X",
-        "Deck - mesh cut across Y",
+        "Deck - slab reinforcement at piles strip",
+        "Deck - slab reinforcement between piles strips",
         "Deck - section at Pile(1)",
         "Deck - shear links",
     } <= set(names)
-    assert [v["name"] for v in sample(element="Front Beam")["views"]] == ["Front Beam - section"]
+    assert [v["name"] for v in sample(element="Front Beam")["views"]] == [
+        "Front Beam - elevation part 1",
+        "Front Beam - elevation part 2",
+        "Front Beam - section",
+    ]
     both = {v["element"] for v in sample(element=["Front Beam", "Deck"])["views"]}
     assert both == {"Front Beam", "Deck"}
 
 
 def test_pile_sheet_sections_have_every_bar_on_its_circle():
     p = SAMPLE["piles"][0]
-    v = view(sample(), "Pile(1) - pile sheet")
-    fams = [i for i in v["items"] if i["type"] == "family"]
+    d = sample()
+    secs = [view(d, f"Pile(1) - section {c}") for c in "ABCD"[: len(p["runs"])]]
+    fams = [i for v in secs for i in v["items"] if i["type"] == "family"]
     assert len(fams) == len(p["runs"])
     assert all(f["family"] == "DET_Round_Col_RFT_Dar: Round Col-RFT" for f in fams)
-    # The sections sit to the right of the elevation, each lower than the one before.
-    assert all(f["at"][0] > p["diameter_mm"] for f in fams)
-    assert [f["at"][1] for f in fams] == sorted((f["at"][1] for f in fams), reverse=True)
+    # Each section its own view at 1:25, centred on its origin, stacked beside the elevation.
+    assert all(v["scale"] == 25 and v["stack"] for v in secs)
+    assert all(f["at"] == [0, 0] for f in fams)
     for fam, run in zip(fams, p["runs"], strict=True):
         params = {x["names"].split("|")[0]: x for x in fam["params"]}
         assert params["DAR_WIDTH"]["mm"] == p["diameter_mm"]
@@ -80,13 +86,15 @@ def test_pile_sheet_sections_have_every_bar_on_its_circle():
         assert radii == sorted({round(r["radius_mm"]) for r in run["rows"][:4]})
     first = {x["names"].split("|")[0]: x for x in fams[0]["params"]}
     assert first["DAR_STIRRUPS RFT"]["text"] == "SPIRAL ø10 PITCH 100"  # the tightest zone over the cage
-    texts = [i["text"] for i in v["items"] if i["type"] == "text"]
-    assert "PILE(1) - SECTION A" in texts and "PILE(1) - ELEVATION" in texts
+    texts = [i["text"] for i in secs[0]["items"] if i["type"] == "text"]
+    assert "PILE(1) - SECTION A" in texts
+    texts = [i["text"] for i in view(d, "Pile(1) - elevation")["items"] if i["type"] == "text"]
+    assert "PILE(1) - ELEVATION" in texts
 
 
 def test_pile_sheet_elevation_bars_at_true_levels():
     p = SAMPLE["piles"][0]
-    v = view(sample(), "Pile(1) - pile sheet")
+    v = view(sample(), "Pile(1) - elevation")
     top = p["runs"][0]["rows"][0]
     k = f"bar-{top['diameter_mm']}"
     lines = [i for i in v["items"] if i["type"] == "line" and i["layer"] == k]
@@ -123,11 +131,12 @@ def test_beam_section_bars():
     # Every drawing: a frame, its caption under it and the base point to copy it from.
     assert v["base"] == [0, b["depth_mm"] / 2]
     texts = [i["text"] for i in v["items"] if i["type"] == "text"]
-    assert "FRONT BEAM - SECTION" in texts and "SCALE: 1 : 20" in texts
+    assert "FRONT BEAM - SECTION A-A" in texts and "SCALE: 1 : 25" in texts
     assert any(t.startswith("BP = base point") for t in texts)
-    assert {"19ø25", "48ø25", "22ø32 (SIDES)", "ø16 @ 175 (5 LEGS)"} <= set(texts)
+    labels = {"19ø25 (TOP)", "48ø25 (BOTTOM, 2 LAYERS)", "2 x 11ø32 (SIDES)", "LINKS ø16 @175 (5 LEGS)"}
+    assert labels <= set(texts)
     frame = [i for i in v["items"] if i["type"] == "rect" and i["layer"] == "zones"][-1]
-    caption = next(i for i in v["items"] if i["type"] == "text" and i["text"] == "FRONT BEAM - SECTION")
+    caption = next(i for i in v["items"] if i["type"] == "text" and i["text"] == "FRONT BEAM - SECTION A-A")
     assert caption["at"][1] < frame["a"][1]
 
 
@@ -138,40 +147,45 @@ def test_grid_positions():
 
 def test_slab_plans_bottom_and_top_with_the_additional_bar_family():
     d = SAMPLE["slabs"][0]
-    face = d["faces"][0]  # bottom, bars along X
+    face = d["faces"][0]  # bottom, bars along X: vertical on the plan
     v = view(sample(), "Deck - bottom plan M11")
     fams = [i for i in v["items"] if i["type"] == "family"]
-    assert {f["family"] for f in fams} <= {
-        "RFT_ADD_MODIFIED: RFT_ADD_TOP HL",
-        "RFT_ADD_MODIFIED: RFT_ADD_TOP VL",
-    }
+    assert {f["family"] for f in fams} == {"RFT_ADD_MODIFIED: RFT_ADD_TOP VL"}
     z = face["zones"][0]
     (extra,) = [b for b in z["layers"][0]["bars"] if b["kind"] != "mesh"]
     zx = [x * 1000 for x in z["x_m"]]
     zy = [y * 1000 for y in z["y_m"]]
-    f = next(i for i in fams if i["at"] == [sum(zx) / 2, sum(zy) / 2] and "HL" in i["family"])
+    f = next(i for i in fams if i["at"] == list(plan_pt(sum(zx) / 2, sum(zy) / 2)))
     p = {x["names"].split("|")[0]: x for x in f["params"]}
     phi = extra["diameter_mm"]
     assert p["Diameter"]["mm"] == phi and p["Spacing"]["mm"] == extra["spacing_mm"]
     assert p["L"]["mm"] == math.ceil((zx[1] - zx[0] + 90 * phi) / 100) * 100
     assert p["Distribution"]["mm"] == pytest.approx(zy[1] - zy[0])
     assert p["Top No."]["n"] == 1 and p["TOP REINF."]["n"] == 0
-    # Drawn with lines: one bar of its length through the zone and its label, as the family shows it.
+    # Drawn with lines: one bar of its length down the sheet (X towards the sea) and its label.
     (bar,) = [i for i in f["fallback"] if i["type"] == "line" and i["layer"] == f"bar-{phi}"]
-    assert bar["b"][0] - bar["a"][0] == pytest.approx(p["L"]["mm"])
-    words = [i["text"] for i in f["fallback"] if i["type"] == "text"]
-    assert words == [f"ø{phi} @{extra['spacing_mm']:.0f}", f"L={p['L']['mm']:.0f} (ADD.)"]
+    assert bar["a"][0] == bar["b"][0] and bar["b"][1] - bar["a"][1] == pytest.approx(p["L"]["mm"])
+    words = [re.sub(r"^[BT][XY]\d{2} ", "", i["text"]) for i in f["fallback"] if i["type"] == "text"]
+    one, two = f"ø{phi} @{extra['spacing_mm']:.0f}", f"L = {p['L']['mm']:.0f} (ADD.)"
+    # Two lines beside its bar or, too long for this 3.8 m bar in 2.5 mm text, one line by a leader.
+    assert sorted(words) in (sorted([one, two]), [f"{one} {two}"])
+    assert re.match(
+        r"^BX\d{2} ø", next(i["text"] for i in f["fallback"] if i["type"] == "text" and "ø" in i["text"])
+    )
     # The mesh is drawn by hand: only in the caption, no mesh lines across the slab.
     x0, x1 = (x * 1000 for x in d["box_m"]["X"])
     assert not [
         i
         for i in flat(v["items"])
-        if i["type"] == "line" and i["layer"].startswith("bar-") and i["a"][0] == x0 and i["b"][0] == x1
+        if i["type"] == "line"
+        and i["layer"].startswith("bar-")
+        and sorted([i["a"][1], i["b"][1]]) == [-x1, -x0]
     ]
     texts = [i["text"] for i in v["items"] if i["type"] == "text"]
-    assert any(t.startswith("Mesh along X") for t in texts)
-    assert not any(t.startswith("Mesh along Y") for t in texts)  # M22 bars: their own plan
-    assert all("VL" not in f["family"] for f in fams)
+    assert any(t.startswith("Mesh in X direction") for t in texts)
+    assert not any(t.startswith("Mesh in Y direction") for t in texts)  # M22 bars: their own plan
+    m22 = [i for i in view(sample(), "Deck - top plan M22")["items"] if i["type"] == "family"]
+    assert {f["family"] for f in m22} == {"RFT_ADD_MODIFIED: RFT_ADD_TOP HL"}  # bars in Y: horizontal
 
 
 def test_slab_section_at_a_pile_cranks_the_bottom_bars():
@@ -209,11 +223,17 @@ def test_every_view_has_its_place_in_one_drawing():
 
 def test_slab_cut_dots_for_bars_through_it():
     d = SAMPLE["slabs"][0]
-    v = view(sample(), "Deck - mesh cut across X")
+    v = view(sample(), "Deck - slab reinforcement between piles strips")
     dots = [i for i in v["items"] if i["type"] == "bar"]
-    x_faces = [f for f in d["faces"] if f["bars_along"] == "X"]
-    assert {b["c"][1] for b in dots} == {f["mesh"]["layers"][0]["above_soffit_mm"] for f in x_faces}
-    assert all(0 <= b["c"][0] <= 1000 for b in dots)
+    y_faces = [f for f in d["faces"] if f["bars_along"] == "Y"]
+    assert {f["mesh"]["layers"][0]["above_soffit_mm"] for f in y_faces} <= {b["c"][1] for b in dots}
+    x0, x1 = (x * 1000 for x in d["box_m"]["X"])
+    assert all(-x1 <= b["c"][0] <= -x0 for b in dots)  # the front beam (sea side) on the left
+    top = next(f for f in y_faces if f["face"] == "top")["zones"][0]
+    (extra,) = [b for b in top["layers"][0]["bars"] if b["kind"] != "mesh"]
+    k = f"bar-{extra['diameter_mm']}"
+    xs = [b["c"][0] for b in dots if b["layer"] == k]
+    assert xs and all(-top["x_m"][1] * 1000 <= x <= -top["x_m"][0] * 1000 for x in xs)
 
 
 def test_layer_names_from_the_project_settings():
@@ -326,7 +346,7 @@ def test_drawing_endpoints(tmp_path, monkeypatch):
     assert r.status_code == 200 and "Berth_1_Section_1-drawings.crm" in r.headers["content-disposition"]
     assert client.get(f"{url}/design/drawings.json").json() == r.json()
     d = r.json()
-    assert d["section"] == "Section 1" and d["views"][-1]["name"] == "Pile(1) - pile sheet"
+    assert d["section"] == "Section 1" and "Pile(1) - elevation" in [v["name"] for v in d["views"]]
     r = client.get(f"{url}/design/drawings.dxf", params={"element": "Pile(1)"})
     assert r.status_code == 200 and "Berth_1_Section_1_Pile_1_.dxf" in r.headers["content-disposition"]
     assert "-REINFORCEMENT_SECTION" in r.text
@@ -400,7 +420,7 @@ def test_pile_sheet_draws_top_bars_from_the_connection():
             "rows": rows,
         }
     ]
-    v = view(from_cages(data, DrawingSettings()), "Pile(1) - pile sheet")
+    v = view(from_cages(data, DrawingSettings()), "Pile(1) - elevation")
     k = f"bar-{rows[0]['diameter_mm']}"
     tops = [
         i for i in v["items"] if i["type"] == "line" and i["layer"] == k and i["b"][1] == pytest.approx(2952)
@@ -432,9 +452,9 @@ def test_slab_strips_only_with_widths_tags_and_no_hooks():
         assert all(
             p[h]["n"] == 0 and p[h]["only"] == "yesno" for h in ("Hook", "Hook2", "Hook_Top", "Hook_Bottom")
         )
-        assert f["expect_mm"][0] == p["L"]["mm"]  # bars along X: the bar's length across the view
-    words = [i["text"] for f in fams for i in f["fallback"] if i["type"] == "text"]
-    assert any(w.endswith("(ADD.) C.S.") for w in words) and any(w.endswith("(ADD.) F.S.") for w in words)
+        assert f["expect_mm"][1] == p["L"]["mm"]  # bars in X direction: vertical on the plan
+    notes = [p["text"] for f in fams for p in f["params"] if p["names"] == "Comments"]
+    assert any(w.endswith(" C.S.") for w in notes) and any(w.endswith(" F.S.") for w in notes)
 
 
 def test_a_size_the_office_families_have_no_switch_for_is_drawn_with_lines():
