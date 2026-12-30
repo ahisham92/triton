@@ -164,7 +164,7 @@ def curtail(
         worst = np.maximum(strength, crack)
         band_util[c] = (strength, crack)
         ok[c] = np.concatenate([[0], np.cumsum(worst > aim + 1e-9)])  # failing bands before each index
-    cages = _prune(cages, ok)
+    cages = _prune(cages, ok, top_cage)
     if max_cages is not None and len(cages) > max_cages:
         cages = _spread(cages, top_cage, max_cages)
 
@@ -212,6 +212,7 @@ def curtail(
         coupled=coupled,
         into_slab=into_slab,
         length_step=length_step,
+        head_cage=top_cage,
         step_ok=step_ok,
         min_bands=reach,
     )
@@ -269,8 +270,9 @@ def _spread(cages: list[Arrangement], top_cage: Arrangement, n: int) -> list[Arr
     return rest + ([top_cage] if top_cage in cages else [])
 
 
-def _prune(cages: list[Arrangement], ok: dict) -> list[Arrangement]:
-    """Drop cages that are heavier than another cage that works everywhere they do."""
+def _prune(cages: list[Arrangement], ok: dict, top_cage: Arrangement) -> list[Arrangement]:
+    """Drop cages that are heavier than another cage that works everywhere they do. The head cage stays: one
+    set by the user can be heavier than the loads need."""
     keep = []
     for c in cages:
         works = ok[c][1:] == ok[c][:-1]
@@ -283,7 +285,7 @@ def _prune(cages: list[Arrangement], ok: dict) -> list[Arrangement]:
             and np.all((ok[d][1:] == ok[d][:-1]) | ~works)
             for d in cages
         )
-        if not dominated:
+        if not dominated or c == top_cage:
             keep.append(c)
     return keep
 
@@ -300,6 +302,7 @@ def _search(
     coupled=frozenset(),
     into_slab=0.0,
     length_step=LENGTH_STEP,
+    head_cage: Arrangement | None = None,
     step_ok=lambda prev, c, p: True,
     min_bands=0,
 ) -> list[Run] | None:
@@ -341,6 +344,8 @@ def _search(
                 if prev is not None and not below[prev][ci]:
                     continue
                 c = cages[ci]
+                if prev is None and head_cage is not None and c != head_cage:
+                    continue
                 if prev is not None and not step_ok(cages[prev], c, p):
                     continue
                 lap = laps[ci]
