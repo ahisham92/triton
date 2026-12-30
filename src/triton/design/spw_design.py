@@ -100,8 +100,9 @@ SWAP = {"M_11": "M_22", "M_22": "M_11", "N_1": "N_2", "N_2": "N_1", "Q_13": "Q_2
 
 def moment_slope(f: pd.DataFrame) -> np.ndarray:
     """|dM_11/dz| at each row, down its line of nodes (same combination and plan position): the shear
-    the vertical bending needs. Rows at the same node and level are averaged first."""
-    out = np.zeros(len(f))
+    the vertical bending needs. Rows at the same node and level are averaged first. A node alone on its
+    line takes the slope of the nearest node that has one (same combination), never zero."""
+    out = np.full(len(f), np.nan)
     key = [f["combination"].astype(str), f["X"].round(2), f["Y"].round(2)]
     for _, g in f.groupby(key, sort=False):
         z = g["Z"].round(3)
@@ -110,7 +111,16 @@ def moment_slope(f: pd.DataFrame) -> np.ndarray:
             continue
         slope = pd.Series(np.abs(np.gradient(line.to_numpy(float), line.index.to_numpy(float))), line.index)
         out[f.index.get_indexer(g.index)] = slope.reindex(z).to_numpy(float)
-    return out
+    lone = np.isnan(out)
+    if lone.any():
+        xyz = f[["X", "Y", "Z"]].to_numpy(float)
+        combo = f["combination"].astype(str).to_numpy()
+        for i in np.flatnonzero(lone):
+            near = ~lone & (combo == combo[i])
+            if near.any():
+                j = np.flatnonzero(near)[int(np.argmin(np.linalg.norm(xyz[near] - xyz[i], axis=1)))]
+                out[i] = out[j]
+    return np.nan_to_num(out)
 
 
 def _frame(
@@ -132,7 +142,8 @@ def _frame(
         if c not in f.columns:
             f[c] = 0.0
     f = f.dropna(subset=["Z", "M_11"])
-    return f.drop_duplicates(subset=[c for c in ("combination", "Node", "X", "Y", "Z") if c in f.columns])
+    # A node shared by neighbouring plates has one result per plate: keep each (only exact repeats go).
+    return f.drop_duplicates()
 
 
 def _ignored(wall: SheetPileInput, combos: pd.Series) -> tuple[np.ndarray, np.ndarray]:
