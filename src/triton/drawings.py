@@ -1124,7 +1124,7 @@ def _piles_under(b: dict[str, Any], piles: list[dict[str, Any]]) -> list[tuple[f
     for p in piles:
         for i, q in enumerate(p.get("positions") or []):
             lat, s = (q["x"], q["y"]) if along == "Y" else (q["y"], q["x"])
-            if abs(lat - c) <= w / 2 + 1e-6 and s0 - 1e-6 <= s <= s1 + 1e-6:
+            if abs(lat - c) < w / 2 - 1e-6 and s0 - 1e-6 <= s <= s1 + 1e-6:  # its centre under the beam
                 out.append(((s - s0) * 1000, p, i))
     return sorted(out, key=lambda t: t[0])
 
@@ -1412,23 +1412,27 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
         return plan_pt(x, y)
 
     left, right, top, bottom = Y0, Y1, -X0, -X1  # the plan's edges on the sheet
-    # The deck: its ends between the beams, its long edges where no beam stands on them; the beams; the walls.
+    # The deck: its edges where no beam stands on them (a beam's outline stands for it there; the ends
+    # run between the beams' inner faces); the beams; the walls.
     along_y = [beam_box(b) for b in beams if b["along"] == "Y"]
     for d in slabs:
         (x0, x1), (y0, y1) = d["box_m"]["X"], d["box_m"]["Y"]
         x0, x1, y0, y1 = x0 * 1000, x1 * 1000, y0 * 1000, y1 * 1000
-        lo, hi = x0, x1
-        for x, is_lo in ((x0, True), (x1, False)):
-            on = [bb for bb in along_y if bb[0] - 500 <= x <= bb[1] + 500]
-            if on:
-                lo, hi = (
-                    (max(lo, max(bb[1] for bb in on)), hi)
-                    if is_lo
-                    else (lo, min(hi, min(bb[0] for bb in on)))
-                )
-            else:
-                v.line("concrete", pt(x, y0), pt(x, y1))
+        for x in (x0, x1):
+            on = sorted((bb[2], bb[3]) for bb in along_y if bb[0] - 500 <= x <= bb[1] + 500)
+            free, at = [], y0
+            for a, b in on:
+                if a > at:
+                    free.append((at, min(a, y1)))
+                at = max(at, b)
+            free.append((at, y1))
+            for a, b in free:
+                if b - a > 1.0:
+                    v.line("concrete", pt(x, a), pt(x, b))
         for y in (y0, y1):
+            ends = [bb for bb in along_y if bb[2] - 500 <= y <= bb[3] + 500]
+            lo = max([x0] + [bb[1] for bb in ends if bb[0] - 500 <= x0 <= bb[1] + 500])
+            hi = min([x1] + [bb[0] for bb in ends if bb[0] - 500 <= x1 <= bb[1] + 500])
             v.line("concrete", pt(lo, y), pt(hi, y))
     for bb in boxes[: len(beams)]:
         v.rect("concrete", pt(bb[0], bb[2]), pt(bb[1], bb[3]))
@@ -1524,9 +1528,13 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
         x0, x1, y0, y1 = beam_box(b)
         if b["along"] == "Y":
             tags.append((-(x0 + x1) / 2, b["element"].upper()))
-        else:  # a beam across the quay: its name up the beam near its land end, beside its centre line
+        else:  # a beam across the quay: its name up its side, between the two pile rows nearest its middle
             words = b["element"].upper()
-            v.text(((y0 + y1) / 2 - 0.3 * s, -x0 - 2 * s - _tw(v, words, 0.9)), words, 0.9, 90)
+            mids = [
+                (r0 + r1) / 2 for r0, r1 in zip(rows[:-1], rows[1:], strict=True) if x0 < (r0 + r1) / 2 < x1
+            ]
+            xm = min(mids, key=lambda x: abs(x - (x0 + x1) / 2)) if mids else (x0 + x1) / 2
+            v.text((y1 + 0.8 * s + h, -xm - _tw(v, words, 0.9) / 2), words, 0.9, 90)
     for d in slabs:
         (x0, x1) = d["box_m"]["X"]
         tags.append((-(x0 + x1) * 500, d["element"].upper()))
