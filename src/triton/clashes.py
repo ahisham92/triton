@@ -304,7 +304,7 @@ def _beam_axes(d: dict) -> tuple[str, str]:
 def _part_xy(d: dict, x: float, y: float) -> tuple[float, float]:
     """A plan point (m) in the element's own axes: a corner berth's part gives its box, ends, centre, zones
     and bars turned (``frame``), as the drawings turn the piles into them."""
-    from .drawings import turn  # (drawings does not import this module)
+    from .drawings import turn  # (drawings imports this module only inside a function)
 
     return turn(d.get("frame"), x, y)
 
@@ -548,6 +548,29 @@ def _beam_top_zone(d: dict) -> float:
     return deep
 
 
+def _bottom_zone(host: Host, x: float, y: float) -> float:
+    """mm from the element's soffit to the top of its bottom bars at a point: the slab's bottom layers there,
+    or the beam's bottom bars and bottom transverse bars."""
+    d = host.data
+    if host.kind == "slab":
+        deep = 0.0
+        for lay in slab_layers_at(d, x, y):
+            if lay["face"] != "bottom":
+                continue
+            for layer in lay["layers"]:
+                big = max((b["diameter_mm"] for b in layer["bars"]), default=0)
+                deep = max(deep, layer["above_soffit_mm"] + big / 2)
+        return deep
+    g = _beam_groups(d)
+    if not g:
+        return 0.0
+    deep = d["depth_mm"] / 2 + max(b["z_mm"] + b["diameter_mm"] / 2 for b in g["bottom"])
+    t = (d.get("transverse") or {}).get("bottom") or {}
+    if t.get("diameter_mm"):
+        deep += int(t.get("layers") or 1) * (t["diameter_mm"] + 25)
+    return deep
+
+
 def _hosts(rule: ClashSettings, drawing: dict, results: dict) -> list[Host]:
     by = {(k, e["element"]): e for k in ("slabs", "beams") for e in results.get(k) or []}
     out = []
@@ -679,7 +702,8 @@ def heads(
             else:
                 h.top_zone = _beam_top_zone(host.data)
                 h.hbars, h.legs = _beam_bars(host, x, y, r_out + 0.3)
-            for end in bar_ends(rule, host, h.top_zone, h.rings):
+            floor = max(host.soffit + _bottom_zone(host, x, y) / 1e3, -math.inf if level is None else level)
+            for end in bar_ends(rule, host, h.top_zone, h.rings, floor):
                 h.z1.append(end["end_m"])
                 h.legs_m.append(end["leg_m"])
                 h.short_m.append(end["short_m"])
@@ -705,18 +729,80 @@ def host_at(hosts: list[Host], x: float, y: float) -> Host | None:
     return host or next((h for h in hosts if h.kind == "slab" and over(h)), None)
 
 
-def bar_ends(rule: ClashSettings, host: Host, top_zone: float, rows: list[dict]) -> list[dict]:
+def row_gap(rows: list[dict]) -> float:
+    """mm, the clear gap between the rows of a cage (the pile design's row gap): the least between
+    neighbouring rows, at least the larger bar and 20 mm."""
+    rs = sorted(rows, key=lambda r: -r["radius_mm"])
+    gaps = [
+        a["radius_mm"] - b["radius_mm"] - (a["diameter_mm"] + b["diameter_mm"]) / 2
+        for a, b in zip(rs, rs[1:], strict=False)
+    ]
+    big = max((r["diameter_mm"] for r in rows), default=0.0)
+    return max(min(gaps, default=0.0), big, 20.0)
+
+
+def leg_drop(a: dict, b: dict, gap: float) -> float:
+    """mm, how far apart in height an inner row's L leg and the leg (or the top) of a row outside it must be:
+    one bar (the larger) and the clear gap."""
+    big = max(a["diameter_mm"], b["diameter_mm"])
+    return big + max(gap, big, 20.0)
+
+
+def _leg_meets(a: dict, b: dict, z: float, top: float, end: float, gap: float) -> bool:
+    """Whether row a's L leg at z (m, up to its anchorage ``top``), turned outwards, meets row b outside it
+    ending at ``end`` (its leg's level, or its top): it reaches b and is not clear of it in height."""
+    if b["radius_mm"] <= a["radius_mm"]:
+        return False
+    if a["radius_mm"] + (top - z) * 1e3 < b["radius_mm"] - (a["diameter_mm"] + b["diameter_mm"]) / 2:
+        return False
+    return abs(z - end) * 1e3 < leg_drop(a, b, gap) - 1e-6
+
+
+def leg_levels(rows: list[dict], bends: list[float], tops: list[float], floor_m: float | None) -> list[float]:
+    """Each row's bend (m) with the L legs of the rows further in set lower, as the office details them:
+    each under the legs (or the tops) of the rows outside it that it would meet, by one bar and the clear
+    gap (``leg_drop``). No leg goes under ``floor_m`` with its half bar and the gap; one that would stays
+    there, still in the way (the drawing flags it). Rows without a radius are left as they are."""
+    if len(rows) < 2 or any(r.get("radius_mm") is None for r in rows):
+        return list(bends)
+    gap = row_gap(rows)
+    out = list(bends)
+    ends: dict[int, float] = {}  # rows placed (from the outside in): where each ends, its leg or its top
+    for k in sorted(range(len(rows)), key=lambda k: -rows[k]["radius_mm"]):
+        z = bends[k]
+        if tops[k] > z + 1e-9:  # an L bar: its leg runs out over the rows outside it
+            for _ in range(len(rows)):
+                hit = [j for j in ends if _leg_meets(rows[k], rows[j], z, tops[k], ends[j], gap)]
+                if not hit:
+                    break
+                z = min(ends[j] - leg_drop(rows[j], rows[k], gap) / 1e3 for j in hit)
+            if floor_m is not None:
+                low = floor_m + (rows[k]["diameter_mm"] / 2 + gap) / 1e3
+                z = max(z, min(low, bends[k]))
+        out[k] = z
+        ends[k] = min(tops[k], z)
+    return out
+
+
+def bar_ends(
+    rule: ClashSettings, host: Host, top_zone: float, rows: list[dict], floor_m: float | None = None
+) -> list[dict]:
     """Where each row of pile bars ends in the element over it.
 
     The bars run up to their anchorage (``bar_top_m``) but no higher than under the element's top
     bars. Into a slab (or a beam with L bars) the rest turns out as an L leg under the top bars; into a
     beam with straight bars (drawing SC-401) they stop there, short of the anchorage by ``short_m``.
+    The L legs of rows further in (by ``radius_mm``) turn out lower, under the legs outside them
+    (``leg_levels``; no lower than ``floor_m``, m: the top of the element's bottom bars or the pile head):
+    each leg is longer by what its bar loses in height, so the anchorage is the same.
     """
     straight = host.kind == "beam" and rule.beam_bars == "straight"
+    bends = [host.top - (top_zone + r["diameter_mm"] / 2) / 1e3 for r in rows]
+    tops = [r["bar_top_m"] if r.get("bar_top_m") is not None else b for r, b in zip(rows, bends, strict=True)]
+    if not straight:
+        bends = leg_levels(rows, bends, tops, floor_m)
     out = []
-    for r in rows:
-        bend = host.top - (top_zone + r["diameter_mm"] / 2) / 1e3
-        top = r["bar_top_m"] if r.get("bar_top_m") is not None else bend
+    for bend, top in zip(bends, tops, strict=True):
         over = round(max(top - bend, 0.0), 3)
         out.append(
             {
@@ -746,11 +832,10 @@ def pile_connections(rule: ClashSettings, drawing: dict, results: dict) -> dict[
             if host is None or not rows or (level is not None and level > host.top):
                 conns.append(None)
                 continue
-            if host.kind == "slab":
-                zone = _slab_top_zone(host.data, *_part_xy(host.data, pos["x"], pos["y"]))
-            else:
-                zone = _beam_top_zone(host.data)
-            ends = bar_ends(rule, host, zone, rows)
+            xy = _part_xy(host.data, pos["x"], pos["y"])
+            zone = _slab_top_zone(host.data, *xy) if host.kind == "slab" else _beam_top_zone(host.data)
+            floor = max(host.soffit + _bottom_zone(host, *xy) / 1e3, -math.inf if level is None else level)
+            ends = bar_ends(rule, host, zone, rows, floor)
             conns.append(
                 {
                     "host": host.element,
@@ -876,6 +961,7 @@ def _pile_parts(results: dict) -> list[tuple[dict, str]]:
 def connection(head: Head) -> dict:
     """How the pile bars end in the element: straight or as an L under the top bars, row by row."""
     rows = []
+    high = max((z for z, leg in zip(head.z1, head.legs_m, strict=False) if leg > 0), default=None)
     for k, r in enumerate(head.rings):
         up = head.z1[k] - head.z0
         leg = head.legs_m[k]
@@ -887,13 +973,15 @@ def connection(head: Head) -> dict:
                 "leg_m": leg,
                 "short_m": head.short_m[k] if k < len(head.short_m) else 0.0,
                 "shape": "L" if leg > 0 else "straight",
+                "lower": leg > 0 and high is not None and head.z1[k] < high - 1e-6,
             }
         )
     shape = "L bars" if any(r["shape"] == "L" for r in rows) else "straight bars"
     text = f"{head.pile} bars into {head.host.element}: " + "; ".join(
         f"row {r['row']} {r['bars']} "
         + (
-            f"up {r['up_m']:.2f} m, then an L leg of {r['leg_m']:.2f} m outwards under the top bars"
+            f"up {r['up_m']:.2f} m, then an L leg of {r['leg_m']:.2f} m outwards "
+            + ("lower, under the legs outside it" if r["lower"] else "under the top bars")
             if r["shape"] == "L"
             else f"straight, {r['up_m']:.2f} m into it, stopping under the top bars"
             + (

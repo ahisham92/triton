@@ -832,16 +832,16 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
         else 0.0
     )
     y_top = y_head - high  # the pile's (the infill's) concrete drawn up to here
-    warn = f"CHECK: {HEAD} {_mm(gap)} BELOW SOFFIT" if gap else ""  # over the host, on the left
+    warns = [f"CHECK: {HEAD} {_mm(gap)} BELOW SOFFIT"] if gap else []  # over the host, on the left
     if high:
-        warn = "CHECK: KING PILE TOP LEVEL NOT SET"
+        warns = _top_level_lines(p["element"], soffit / 1000)
     joints_all = [j for j in p.get("construction_joints") or [] if j.get("level_m") is not None]
     joints = [j for j in joints_all if y_toe - 1 <= j["level_m"] * 1000 <= max(y_head, soffit) + 1]
 
     # A long pile is broken in its longest plain length (no bar end, lap, zone or joint), as the office
     # does, so the drawing stays within 500 mm on paper (an A1 sheet with its title and caption).
     g = 4 * s  # left between the two break lines
-    top_y = cap_top + 1.0 * s + h + (1.4 * h if warn else 0.0) + (1.4 * h if through else 0.0)
+    top_y = cap_top + 1.0 * s + h + 1.4 * h * len(warns) + (1.4 * h if through else 0.0)
     need = (top_y - (y_toe - 4 * s - 2 * h)) - 500 * s
     brk: tuple[float, float] | None = None
     if need > 0:
@@ -1054,10 +1054,10 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
         v.line("dims", (xt, y), (xt + 0.9 * s, y + 1.6 * s))
         for q, words in zip(at, ts, strict=True):
             v.text(q, words)
-    if warn:
-        v.text((min(x_t0 - 1.2 * s, -w), cap_top + 1.0 * s + 1.4 * h), warn)
+    for k, words in enumerate(warns):  # read down, over the host
+        v.text((min(x_t0 - 1.2 * s, -w), cap_top + 1.0 * s + 1.4 * h * (len(warns) - k)), words)
     if through:  # over the host (and the head's warning)
-        y = cap_top + 1.0 * s + 1.4 * h * (2 if warn else 1)
+        y = cap_top + 1.0 * s + 1.4 * h * (len(warns) + 1)
         v.text((min(x_t0 - 1.2 * s, -w), y), "CHECK: L LEGS RUN THROUGH OUTER BARS - SEE NOTE BELOW", 1.0)
     for j in joints:
         y = j["level_m"] * 1000
@@ -1086,17 +1086,16 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
         busy.append((y - h, y + h))
     # The casing named on the left, beside it where nothing else is: "STEEL CASING" over its wall.
     if cas and c_hi > c_lo:
-        t_mm = (cas or {}).get("thickness_mm")
-        words2 = ["STEEL CASING", f"t= {_mm(t_mm)} {cas.get('grade') or ''}".strip() if t_mm else "t: CHECK"]
+        words2 = _casing_label(cas)
         bw = max(wide(t) for t in words2)
         hi_c, lo_c = min(c_hi, soffit, y_head) - 2 * s, max(c_lo, y_toe) + 2 * s
         if hi_c > lo_c:
-            down, up = 1.0 * s, 2.4 * h + 1.0 * s
+            down, up = 1.0 * s, (len(words2) - 1) * 1.4 * h + h + 1.0 * s
             y = Y(free(lo_c, hi_c, down, up))
             busy.append((y - down, y + up))
             x_r = -D / 2 - 2 * s
-            v.text((x_r - bw, y + 1.4 * h), words2[0])
-            v.text((x_r - bw, y), words2[1])
+            for k, words in enumerate(words2):  # read down, the last line on the leader's line
+                v.text((x_r - bw, y + (len(words2) - 1 - k) * 1.4 * h), words)
             v.line("dims", (x_r - bw, y - 0.4 * s), (x_r, y - 0.4 * s))
             v.line("dims", (x_r, y - 0.4 * s), (-D / 2 - t_cas / 2, y - 0.4 * s))
     # The spiral named on the left in each zone, where nothing else is: "SPIRAL ø12" over "PITCH 150".
@@ -1137,12 +1136,16 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
                 pieces = [(Y(y0), Y(y1))]
             n = sum(r["count"] for r in rs)
             length = max(r["bar_length_m"] for r in rs) * 1000
-            legs = max((r.get("leg_m") or 0.0) for r in rs) * 1000
+            # The legs of its rows, outer first (inner rows' longer: turned out lower).
+            legs = sorted(
+                {_mm((r.get("leg_m") or 0.0) * 1000) for r in rs if (r.get("leg_m") or 0) > 0}, key=float
+            )
             short = max((r.get("short_m") or 0.0) for r in rs) * 1000  # under the host's top bars
             count = f"{n}ø{_mm(d)}"
+            many = "S" if len(legs) > 1 else ""
             words = (
                 f"L= {_mm(length)}"
-                + (f" (L-BAR, LEG {_mm(legs)})" if legs else "")
+                + (f" (L-BAR{many}, LEG{many} {'/'.join(legs)})" if legs else "")
                 + (f" ({_mm(short)} SHORT OF ANCHORAGE)" if short >= 0.5 else "")
             )
             half = max(wide(count), wide(words)) / 2
@@ -1171,10 +1174,26 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
     caption = [f"{n} No. ø{_mm(D)} {kind}, cover {_mm(cover)}"]
     if conn:
         # Every pile counted: the group drawn, the others' top bars (their L legs, any shortfall), the rest.
+        # Rows further in turn out lower (clashes.bar_ends): each row's leg and its level said.
+        top_rows = runs[0]["rows"]
+        legged = [(k, r) for k, r in enumerate(top_rows, 1) if (r.get("leg_m") or 0) > 0]
+        # (rows of other sizes bend a few mm apart under the top bars; one set lower is 28 mm down at least)
+        levels = [r["bar_top_m"] for _, r in legged]
+        levels_differ = bool(levels) and max(levels) - min(levels) > 0.02
         caption.append(
             f"Top bars into the {conn['host']}: "
             + ("L bars, legs turned outwards" if conn.get("shape") == "L" else "straight")
             + (f" ({groups[0]['count']} of the {n} {kind})" if groups[0]["count"] < n else "")
+            + (
+                "; the rows further in lower, each under the legs outside it: "
+                + ", ".join(
+                    f"row {k} {r['count']}ø{_mm(r['diameter_mm'])} leg {_mm(r['leg_m'] * 1000)} at "
+                    f"{_f(r['bar_top_m'])}"
+                    for k, r in legged
+                )
+                if levels_differ
+                else ""
+            )
         )
         for g_ in groups[1:]:
             ls = ", ".join(
@@ -1196,9 +1215,10 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
             caption.append(_short_words(conn))
     if high:
         caption.append(
-            f"CHECK: no king pile top level is set, so the infill was designed up to {_f(y_head / 1000)},"
-            f" {_mm(high)} above the {host_name} soffit {_f(soffit / 1000)}: drawn to the soffit, where the"
-            " tube and the spiral stop (set the king pile top level on the element)"
+            f"{_top_level_note(p['element'], soffit / 1000)}. Without it the infill was designed up"
+            f" to {_f(y_head / 1000)}, {_mm(high)} above the {host_name} soffit {_f(soffit / 1000)}: drawn to"
+            " the soffit, where the tube and the spiral stop; the bars run on into the beam for their"
+            " anchorage"
         )
     if gap:
         caption.append(
@@ -1216,8 +1236,9 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
             + "; ".join(
                 f"the L legs of row {a} at {_f(z)} run through the bars of row {b}" for a, b, z in through
             )
-            + " (rings in line, legs turned outwards at one level): stagger the rings, or turn those legs"
-            " inwards or lower, on the shop drawings"
+            + " (rings in line, the legs not one bar and the clear gap under the legs outside them: no room"
+            " in the element over the head): stagger the rings, or turn those legs inwards, on the shop"
+            " drawings"
         )
     if cas:
         caption.append(_casing_words(cas))
@@ -1245,23 +1266,43 @@ def _pile_views(p: dict[str, Any], st: DrawingSettings) -> list[View]:
     return out
 
 
+def _top_level_lines(element: str, soffit_m: float) -> list[str]:
+    """The drawing's note when a combi wall's king pile top level is not set: what to enter, and where."""
+    return ["CHECK: KING PILE TOP LEVEL NOT SET:", f"ENTER {_f(soffit_m)} ON THE {element.upper()} ELEMENT"]
+
+
+def _top_level_note(element: str, soffit_m: float) -> str:
+    """The caption's words for the same: the element's input to set, and to design it again."""
+    return (
+        f'CHECK: the king pile top level is not set: enter {_f(soffit_m)} (the soffit) as the "Top level of'
+        f' the king pile" on the {element} element and design it again'
+    )
+
+
 def _legs_through(rows: list[dict[str, Any]]) -> list[tuple[int, int, float]]:
-    """Where the L legs of a top run, turned outwards, run through the bars of a row outside them: (the
-    inner row, the outer row, both counted from 1 outside, the leg's level m). A leg runs through an outer
-    bar when it is no higher than that bar's top (and its leg) and in line with it, closer than their two
-    radii round the outer ring."""
+    """A guard: where the L legs of a top run, turned outwards, still meet the bars of a row outside them
+    (the inner row, the outer row, both counted from 1 outside, the leg's level m). ``clashes.bar_ends``
+    sets each inner row's legs lower, under the legs outside them, so this finds only legs it could not
+    set clear (a slab too thin) or a bar file made before: a leg in line with an outer row's bars (closer
+    than their two radii round the outer ring), reaching it, and not clear in height of that row's end (its
+    leg, or its top) by one bar and the clear gap between the rows (``clashes.leg_drop``)."""
+    from .clashes import leg_drop, row_gap
+
+    if any(r.get("radius_mm") is None or not r.get("count") for r in rows):
+        return []
+    gap = row_gap(rows)
     out = []
     for j, a in enumerate(rows):
         leg = (a.get("leg_m") or 0.0) * 1000
-        if leg <= 0 or not a.get("count"):
+        if leg <= 0:
             continue
         for i, b in enumerate(rows):
             r_a, r_b = a["radius_mm"], b["radius_mm"]
             touch = (a["diameter_mm"] + b["diameter_mm"]) / 2
-            if i == j or not b.get("count") or r_b <= r_a or r_a + leg < r_b - touch:
+            if i == j or r_b <= r_a or r_a + leg < r_b - touch:
                 continue
-            if a["bar_top_m"] * 1000 > b["bar_top_m"] * 1000 + touch:
-                continue  # over the outer bars' tops and legs
+            if abs(a["bar_top_m"] - b["bar_top_m"]) * 1000 >= leg_drop(a, b, gap) - 1.5:
+                continue  # under (or over) the outer row's leg or top, clear of it
             step, a0 = 360.0 / b["count"], a.get("first_bar_angle_deg") or 0.0
             b0 = b.get("first_bar_angle_deg") or 0.0
             near = min(
@@ -1274,33 +1315,52 @@ def _legs_through(rows: list[dict[str, Any]]) -> list[tuple[int, int, float]]:
     return out
 
 
+def _casing_label(cas: dict[str, Any]) -> list[str]:
+    """A casing's name on the drawings, line by line: "STEEL CASING", its wall and grade, and, for one that
+    only takes away the crack width check (not designed with the pile), what it is for."""
+    t = cas.get("thickness_mm")
+    words = ["STEEL CASING", f"t= {_mm(t)} {cas.get('grade') or ''}".strip() if t else "t: CHECK"]
+    return words + ([] if cas.get("structural") else ["(CRACK WIDTH ONLY)"])
+
+
 def _casing_words(cas: dict[str, Any], short: bool = False) -> str:
-    """A pile's steel casing in words: its levels and wall, or that the design does not give the wall."""
+    """A pile's steel casing in words: its levels, its wall, and what it does (or that the results do not
+    give the wall: made before the design kept it)."""
     t, grade = cas.get("thickness_mm"), cas.get("grade") or ""
     words = f"Permanent steel casing from {_f(cas['bottom_m'])} to {_f(cas['top_m'])}"
-    if t:
-        return words + f", t= {_mm(t)} mm {grade}".rstrip()
+    if not t:
+        if short:
+            return words + ", wall: CHECK"
+        return words + (
+            ": CHECK its wall thickness and grade, not in these design results (made before the design kept"
+            " them: design the pile again)"
+        )
+    words += f", t= {_mm(t)} mm {grade}".rstrip()
+    if cas.get("structural"):
+        return words
     if short:
-        return words + ", wall: CHECK"
-    return (
-        words + ": CHECK its wall thickness and grade, not in the design results (a casing that only "
-        "takes away the crack width check)"
-    )
+        return words + ", for the crack width only"
+    return words + ": no crack width check inside it; it is not counted in the pile's strength"
 
 
 def _casing_section(v: View, cas: dict[str, Any], D: float) -> None:
     """The casing round a pile's section (centred at the origin): its outer face (at least 0.5 mm on paper
-    out) and a leader naming it, under the section on the right."""
+    out) and a label naming it under the section on the right, its line on to the casing."""
     s = v.scale
+    h = TEXT_MM * s
     t = max(float(cas.get("thickness_mm") or 0.0), 0.5 * s)
     R = D / 2
     v.circle("concrete", (0.0, 0.0), R + t)
-    t_mm = cas.get("thickness_mm")
-    words = "STEEL CASING " + (f"t= {_mm(t_mm)} {cas.get('grade') or ''}".strip() if t_mm else "(t: CHECK)")
+    label = _casing_label(cas)
+    lines = [" ".join(label[:2])] + label[2:]  # "STEEL CASING t= 16 S355" over "(CRACK WIDTH ONLY)"
     a = math.radians(-60)
-    v.leader(
-        ((R + t / 2) * math.cos(a), (R + t / 2) * math.sin(a)), (0.6 * R + 2 * s, -R - 4 * s), words, 1.0
-    )
+    tip = ((R + t / 2) * math.cos(a), (R + t / 2) * math.sin(a))
+    x, y = 0.6 * R + 2 * s, -R - 4 * s  # the last line's bottom left
+    width = max(0.8 * h * len(w) for w in lines)
+    for k, words in enumerate(lines):  # read down, the last line on the leader's line
+        v.text((x, y + (len(lines) - 1 - k) * 1.4 * h), words, 1.0)
+    v.line("dims", (x, y - 0.4 * s), (x + width, y - 0.4 * s))
+    v.line("dims", (x, y - 0.4 * s), tip)
 
 
 # --- combi wall king pile ----------------------------------------------------------------------------
@@ -1505,9 +1565,9 @@ def _combi_views(p: dict[str, Any]) -> list[View]:
     short = _short_words(conn) if conn else ""
     warns = [f"CHECK: TOP OF TUBE {_mm(gap)} BELOW SOFFIT"] if gap else []
     warns += ["CHECK: INFILL BARS SHORT OF ANCHORAGE"] if short else []
-    warns += ["CHECK: KING PILE TOP LEVEL NOT SET"] if unset else []
-    for k, words in enumerate(warns):  # over the host's name
-        v.text((-half, yt + 1.0 * s + 0.8 * h + 0.6 * h + k * 1.4 * h), words)
+    warns += _top_level_lines(p["element"], base) if unset else []
+    for k, words in enumerate(warns):  # over the host's name, read down
+        v.text((-half, yt + 1.0 * s + 0.8 * h + 0.6 * h + (len(warns) - 1 - k) * 1.4 * h), words)
     # The tube: both faces of its wall each side, from the soffit to the toe.
     for x in sorted({-R, -Ri, Ri, R}):
         if x:
@@ -1717,9 +1777,9 @@ def _combi_views(p: dict[str, Any]) -> list[View]:
         v.caption.append(short)
     if unset:
         v.caption.append(
-            f"CHECK: no king pile top level is set, so the infill was designed up to {_f(head)},"
-            f" {_mm((head - base) * 1000)} above the {host} soffit {_f(base)}: the tube and the spiral drawn"
-            " to the soffit (set the king pile top level on the element)"
+            f"{_top_level_note(p['element'], base)}. Without it the infill was designed up to"
+            f" {_f(head)}, {_mm((head - base) * 1000)} above the {host} soffit {_f(base)}: the tube and the"
+            " spiral drawn to the soffit"
         )
     if bands:
         v.caption.append(

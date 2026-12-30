@@ -558,6 +558,9 @@ def design_pile(
         geom |= {
             "casing_m": [pile.casing.bottom_level, pile.casing.top_level],
             "no_crack_m": [round(v, 3) for v in casing_band(pile, settings)],
+            # As entered (the project's grade where none is): for the drawings, whatever its role.
+            "casing_thickness_mm": pile.casing.thickness,
+            "casing_grade": pile.casing.steel,
         }
     notes: list[str] = [gone] if gone else []
     if casing_check is not None:
