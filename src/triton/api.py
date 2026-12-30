@@ -1874,7 +1874,7 @@ def pile_cage_export(project_id: str, section_id: str, elements: str | None = No
     results = _detailed(results, "Bars for Revit")
     name = _file_name(project.info.name, section.name + suffix)
     return JSONResponse(
-        pile_cages(project.info.name, results, section=section.name),
+        pile_cages(project.info.name, results, section=section.name, clashes=section.clashes),
         headers={"Content-Disposition": f'attachment; filename="{name}-cages.json"'},
     )
 
@@ -1901,6 +1901,7 @@ def _drawings(
         project.drawings,
         section.name,
         names,
+        clashes=section.clashes,
     )
     furn = _furniture_saved(project_id, section_id) if not suffix else None
     if furn and furn.get("use", True):
@@ -1918,7 +1919,9 @@ def _drawings(
     if suffix:
         # Some elements: on the sheets the whole set has them on, so a sheet number is always one sheet.
         every, _ = standard_mod.detailed_only(whole, _BARS)
-        full = drawings.drawings(project.info.name, every, project.drawings, section.name, None)
+        full = drawings.drawings(
+            project.info.name, every, project.drawings, section.name, None, clashes=section.clashes
+        )
         like = sheets.compose(
             full, project.info, project.drawings, section.name, levels, sheets.kinds_of(every)
         )

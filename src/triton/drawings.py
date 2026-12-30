@@ -1867,6 +1867,45 @@ def _pile_marks(
     return out
 
 
+def without_outside(data: dict[str, Any]) -> dict[str, Any]:
+    """The bar file without the piles that stand under none of its decks and beams (past the model's
+    designed edges: Ahmed, 2026-12-30, "exclude things that are out of edges"), which go to ``left_off``
+    (element, part, x, y) for the layout plan's note. Each pile's count and connection groups follow its
+    kept positions; a pile type with none kept is dropped. Only where the bar file has a deck: with none
+    designed yet every pile would go, so they stay (the layout plan flags those outside the beams)."""
+    if not data.get("slabs"):
+        return data
+    hosts = _hosts(data)
+    if not hosts:
+        return data
+    piles, left = [], list(data.get("left_off") or [])
+    for p in data.get("piles") or []:
+        pos = p.get("positions") or []
+        keep = [i for i, q in enumerate(pos) if any(_inside(h, q["x"], q["y"]) for h in hosts)]
+        kept = set(keep)
+        if len(keep) == len(pos):
+            piles.append(p)
+            continue
+        left += [
+            {"element": p["element"], "part": p.get("part", "pile"), "x": pos[i]["x"], "y": pos[i]["y"]}
+            for i in range(len(pos))
+            if i not in kept
+        ]
+        if not keep:
+            continue
+        new = {old: k for k, old in enumerate(keep)}
+        groups = []
+        for g in p.get("connections") or []:
+            at = [new[i] for i in g.get("positions") or [] if i in new]
+            if at:
+                groups.append({**g, "positions": at, "count": len(at)})
+        piles.append(
+            {**p, "positions": [pos[i] for i in keep], "count": len(keep)}
+            | ({"connections": groups} if "connections" in p else {})
+        )
+    return {**data, "piles": piles, "left_off": left}
+
+
 def with_marks(data: dict[str, Any]) -> dict[str, Any]:
     """The bar file with each pile position's mark on it (``mark``), so a corner part's drawings, which
     take the piles turned into its axes, name them as the layout plan does."""
@@ -1918,11 +1957,13 @@ def _host_top(element: str, piles: list[dict[str, Any]]) -> float | None:
 
 
 def _beam_top(b: dict[str, Any], piles: list[dict[str, Any]]) -> float | None:
-    """The beam's top level (m): from a pile's connection to it, else its plate level plus half its depth
-    (the plate at mid-depth)."""
+    """The beam's top level (m): from a pile's connection to it, else as the export placed it with the
+    section's Clashes settings (``top_m``), else its plate level plus half its depth (an older file)."""
     top = _host_top(b["element"], piles)
     if top is not None:
         return top
+    if b.get("top_m") is not None:
+        return float(b["top_m"])
     if b.get("level_m") is None:
         return None
     return float(b["level_m"]) + (b.get("depth_mm") or 0.0) / 2000
@@ -2829,6 +2870,12 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
         else "SETTING-OUT COORDINATES (m) IN THE MODEL'S AXES (X AND Y AS SHOWN), AS IN THE SETTING-OUT"
         " TABLE. LEVELS IN m."
     ]
+    if data.get("plate_level") in ("top", "mid"):
+        notes.append(
+            "DECK AND BEAM LEVELS WITH THE PLAXIS PLATES AT THEIR "
+            + ("TOP OF CONCRETE" if data["plate_level"] == "top" else "MID-DEPTH")
+            + " (CLASHES TAB SETTING, UNLESS A TOP LEVEL IS GIVEN THERE FOR THE ELEMENT)."
+        )
     if grid_words:
         notes.append(
             "THE GRID OF EACH PART OF THE CORNER IS SQUARE TO THAT PART: " + "; ".join(grid_words) + "."
@@ -2851,6 +2898,18 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
         notes.append(
             "PILES DRAWN DASHED AND MARKED * ARE OUTSIDE THE DECK AND BEAMS OF THIS SECTION (TO BE CHECKED): "
             + ", ".join(out_marks)
+            + "."
+        )
+    left = data.get("left_off") or []
+    if left:
+        by: dict[str, list[str]] = {}
+        for q in left:
+            name = pre.get((q["element"], q["part"])) or q["element"].upper()
+            by.setdefault(name, []).append(f"X {q['x']:+.3f} Y {q['y']:+.3f}")
+        notes.append(
+            "PILES LEFT OFF THESE DRAWINGS: THEY STAND OUTSIDE THE DECK AND BEAMS DESIGNED FOR THIS SECTION"
+            " (PAST THE MODEL'S DESIGNED EDGES), SO THEY ARE NOT DESIGNED WITH THEM. "
+            + "; ".join(f"{k} AT " + ", ".join(v) for k, v in by.items())
             + "."
         )
     chars = max(30, int(max(tab_w, 90 * s) / (CHAR_W * TEXT_MM * 0.9 * s)))
@@ -2885,6 +2944,7 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
     v.caption.append(
         f"{n} piles ({counts}); marks numbered along the berth"
         + (f"; {len(flagged)} outside the deck and beams (dashed, *)" if flagged else "")
+        + (f"; {len(left)} left off, outside the deck and beams designed (see the notes)" if left else "")
     )
     v.caption.append(
         "Setting out (m) in the model's axes, X towards the sea and Y along the berth, as written at the grid"
@@ -2902,6 +2962,8 @@ def _layout_view(data: dict[str, Any], st: DrawingSettings) -> list[View]:
         )
     for d in slabs:
         t = _host_top(d["element"], data.get("piles") or [])
+        if t is None:
+            t = d.get("top_m")
         if t is None and d.get("level_m") is not None:
             t = d["level_m"] + (d.get("thickness_mm") or 0.0) / 2000
         sizes.append(
@@ -4930,12 +4992,14 @@ def drawings(
     settings: DrawingSettings,
     section: str = "",
     element: str | Collection[str] | None = None,
+    clashes: Any = None,
 ) -> dict[str, Any]:
-    """Every drawing of a designed section (or of the elements named), with the names to draw them on."""
+    """Every drawing of a designed section (or of the elements named), with the names to draw them on.
+    ``clashes``: the section's Clashes settings (where the plates sit in the deck and beams)."""
     from .furniture_report import bollard_views
 
     return from_cages(
-        pile_cages(project_name, results, section), settings, element, extra=bollard_views(results)
+        pile_cages(project_name, results, section, clashes), settings, element, extra=bollard_views(results)
     )
 
 
@@ -4947,7 +5011,7 @@ def from_cages(
 ) -> dict[str, Any]:
     """The drawings of the bars in a Revit bar file (``design.export.pile_cages``); ``element``: only
     these elements (one name or several; empty: all). ``extra``: finished views to add (the bollards)."""
-    data = with_marks(data)
+    data = with_marks(without_outside(data))
     views: list[View] = _layout_view(data, settings)
     for p in data["piles"]:
         views += _pile_views(p, settings)

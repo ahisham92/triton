@@ -2715,7 +2715,7 @@ class ClashSettings(_Model):
         "anchorage, as into a slab.",
     )
     plate_level: Literal["mid", "top"] = Field(
-        "mid",
+        "top",
         title="Plaxis plates are at the element's",
         description="Mid-depth (Plaxis) or top of concrete.",
     )

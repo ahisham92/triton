@@ -2543,7 +2543,9 @@ class Clashes:
 
     def __init__(self, project: Project, section: Section, results: dict, drawing: dict | None = None):
         self.ctx = Ctx(project, section, project.design, results, section.clashes)
-        self.drawing = drawing or pile_cages(project.info.name, results, section=section.name)
+        self.drawing = drawing or pile_cages(
+            project.info.name, results, section=section.name, clashes=section.clashes
+        )
         self.heads, self.notes = heads(self.ctx.rule, project.design, self.drawing, results)
         self._memo: dict[tuple, dict] = {}
 

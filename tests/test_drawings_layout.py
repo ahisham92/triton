@@ -8,6 +8,7 @@ import math
 import re
 from pathlib import Path
 
+from triton import drawings
 from triton.drawings import from_cages, plan_pt
 from triton.dxf import to_dxf
 from triton.project import DrawingSettings
@@ -456,22 +457,38 @@ def test_a_pile_head_below_the_soffit_is_drawn_where_it_is_and_noted():
     assert "P2 HEAD +1.00, REAR BEAM SOFFIT +1.90 (900 BELOW)" in plan
 
 
-def test_piles_outside_the_deck_and_beams_are_flagged():
+def test_piles_outside_the_deck_and_beams_are_left_off_with_a_note():
+    # Ahmed, 2026-12-30: what stands past the model's designed edges is left out: it can't steer it.
     data = section()
+    n_p1, n_kp = len(data["piles"][0]["positions"]), len(data["piles"][2]["positions"])
     data["piles"][0]["positions"].append({"x": -7.5, "y": 17.6})  # past the deck's end (16.8)
     data["piles"][2]["positions"].append({"x": 0.0, "y": 16.0 + 2.0})  # past the front beam's end
     vs = views(data)
     v = vs["Pile layout plan"]
     words = [t["text"] for t in texts(v)]
-    dashed = [i for i in v["items"] if i["type"] == "circle" and i["layer"] == "hidden"]
-    assert sorted(tuple(i["c"]) for i in dashed) == sorted(
-        [tuple(plan_pt(-7500, 17600)), tuple(plan_pt(0, 18000))]
-    )
-    assert words.count("P1-08*") == 2 and words.count("KP-10*") == 2  # the mark and its setting-out row
-    assert "8 (1*)" in words and "10 (1*)" in words
-    assert any("ARE OUTSIDE THE DECK AND BEAMS" in w for w in words)
-    assert any("P1-08, KP-10." in w for w in words)
-    assert any("2 outside the deck and beams" in c for c in v["caption"])
+    assert not [i for i in v["items"] if i["type"] == "circle" and i["layer"] == "hidden"]
+    assert not any(w.endswith("*") for w in words)
+    assert f"P1-{n_p1 + 1:02d}" not in words and f"KP-{n_kp + 1:02d}" not in words
+    assert str(n_p1) in words and str(n_kp) in words  # the pile types table counts what is drawn
+    plan = " ".join(" ".join(words).split())  # notes wrapped
+    assert "PILES LEFT OFF THESE DRAWINGS" in plan
+    assert "P1 AT X -7.500 Y +17.600" in plan and "KP AT X +0.000 Y +18.000" in plan
+    assert any("2 left off, outside the deck and beams designed" in c for c in v["caption"])
     front = vs["Front Beam - elevation part 2"]
-    assert any("past the beam's ends, not drawn" in c and "KP-10 (Y +18.00)" in c for c in front["caption"])
-    assert "KP-10" not in [t["text"] for t in texts(front)]
+    assert not any("past the beam's ends" in c and "+18.00" in c for c in front["caption"])
+
+
+def test_without_a_deck_designed_no_pile_is_left_off_and_the_counts_follow_the_kept_piles():
+    data = section()
+    data["piles"][0]["positions"].append({"x": -7.5, "y": 17.6})
+    assert drawings.without_outside({**data, "slabs": []})["piles"] == data["piles"]
+    p = data["piles"][0]
+    p["count"] = len(p["positions"])
+    p["connections"] = [
+        {"host": "Deck", "count": len(p["positions"]), "positions": list(range(len(p["positions"])))}
+    ]
+    out = drawings.without_outside(data)
+    kept = out["piles"][0]
+    assert kept["count"] == len(p["positions"]) - 1 == len(kept["positions"])
+    assert kept["connections"][0]["positions"] == list(range(kept["count"]))
+    assert out["left_off"] == [{"element": p["element"], "part": "pile", "x": -7.5, "y": 17.6}]

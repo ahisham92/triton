@@ -51,7 +51,15 @@ from ..alignment import named_parts
 FORMAT = "triton.pile-cages/1"
 
 
-def pile_cages(project_name: str, results: dict[str, Any], section: str = "") -> dict[str, Any]:
+def pile_cages(
+    project_name: str, results: dict[str, Any], section: str = "", clashes: Any = None
+) -> dict[str, Any]:
+    """The bar file. ``clashes``: the section's Clashes settings (where the Plaxis plates sit in the deck
+    and beams, tops given by element), the defaults without them."""
+    from ..project import ClashSettings
+    from .construction_joints import beam_top
+
+    rule = clashes if clashes is not None else ClashSettings()
     results = named_parts(results)  # a corner berth's parts by their own names
     piles = []
     cages = [(p, "pile") for p in results.get("piles", [])]
@@ -141,7 +149,14 @@ def pile_cages(project_name: str, results: dict[str, Any], section: str = "") ->
     walls = [_dwall(w) for w in results.get("diaphragm_walls", []) if (w.get("design") or {}).get("zones")]
     if walls:  # only when the engineer has a diaphragm wall: other projects' files stay as they were
         out["diaphragm_walls"] = walls
-    _connections(out, results, stored)
+    # Each deck and beam's top of concrete as the Clashes tab places the plates (the drawings' levels).
+    out["plate_level"] = rule.plate_level
+    for e, depth in [(b, b.get("depth_mm")) for b in out["beams"]] + [
+        (d, d.get("thickness_mm")) for d in out["slabs"]
+    ]:
+        if e.get("level_m") is not None:
+            e["top_m"] = round(beam_top(rule, e["element"], float(e["level_m"]), float(depth or 0.0)), 3)
+    _connections(out, results, stored, rule)
     return out
 
 
@@ -300,16 +315,15 @@ def _sheet_piles(results: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def _connections(out: dict[str, Any], results: dict[str, Any], stored: dict[tuple, list]) -> None:
+def _connections(out: dict[str, Any], results: dict[str, Any], stored: dict[tuple, list], rule: Any) -> None:
     """Each pile position's connection (``positions[i].connection``) and the positions grouped by it
     (``connections``): the slab or beam over the head, L or straight, and per row of the top run the
-    real bar top, L leg and bar length ("L="). Kept with the design; worked out here (default Clashes
-    settings) for a design made before it was."""
+    real bar top, L leg and bar length ("L="). Kept with the design; worked out here (with the section's
+    Clashes settings, ``rule``) for a design made before it was."""
     from ..clashes import connection_groups, pile_connections  # imports this module
-    from ..project import ClashSettings
 
     if not all(stored.get((p["element"], p["part"])) for p in out["piles"]):
-        found = pile_connections(ClashSettings(), out, results)
+        found = pile_connections(rule, out, results)
         stored = {k: stored.get(k) or v for k, v in found.items()}
     for p in out["piles"]:
         conns = stored.get((p["element"], p["part"])) or []
