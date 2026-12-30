@@ -24,9 +24,10 @@ spacing, diameter and distribution set and no hooks.
 
 from __future__ import annotations
 
+import bisect
 import math
 import re
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Sequence
 from typing import Any
 
 from .design.export import pile_cages
@@ -3669,6 +3670,7 @@ LABEL = 1.0  # the additional bars' labels on the slab plans (x 2.5 mm on paper)
 NOTE = 1.0  # leaders and notes on the slab sections
 FAMILY_WORDS = 1.0  # the RFT_ADD family's own words (x 2.5 mm; the sheets draw them as labels), kept clear
 CHAR = 0.9  # a character's width over the text's height, laying out the slab drawings' words (with room)
+LEADER_TRIES = 8  # spots tried for a leader's words before one whose leader crosses words is taken
 
 
 def _text_box(it: dict[str, Any], char: float = 0.8) -> tuple[float, float, float, float]:
@@ -3720,6 +3722,10 @@ def _crosses(
     p: tuple[float, float], q: tuple[float, float], boxes: list[tuple[float, float, float, float]]
 ) -> bool:
     """Whether the line from p to q runs through any of the boxes (its ends may touch them)."""
+    x0, x1, y0, y1 = min(p[0], q[0]), max(p[0], q[0]), min(p[1], q[1]), max(p[1], q[1])
+    boxes = [b for b in boxes if b[0] < x1 and x0 < b[2] and b[1] < y1 and y0 < b[3]]
+    if not boxes:
+        return False
     n = max(int(math.dist(p, q) // 20.0), 1)
     pts = [(p[0] + (q[0] - p[0]) * i / n, p[1] + (q[1] - p[1]) * i / n) for i in range(1, n)]
     return any(b[0] < x < b[2] and b[1] < y < b[3] for x, y in pts for b in boxes)
@@ -3732,22 +3738,66 @@ def _clear_spot(
     prefer: tuple[float, float],
     step: float,
     gap: float = 0.0,
+    also: Collection[tuple[tuple[float, float, float, float], list[tuple[float, float, float, float]]]] = (),
 ) -> tuple[float, float] | None:
     """How far to move a thing whose box is ``bb`` so it stays inside ``region``, clear of every box in
-    ``taken`` by ``gap``: the move nearest to ``prefer`` on a grid of ``step``. None: no room."""
+    ``taken`` by ``gap``: the move nearest to ``prefer`` on a grid of ``step``. ``also``: parts of the
+    thing (a box, moved with it) that must be clear of more boxes (theirs). None: no room."""
     nx = int((region[2] - region[0] - (bb[2] - bb[0])) // step) + 1
     ny = int((region[3] - region[1] - (bb[3] - bb[1])) // step) + 1
     if nx <= 0 or ny <= 0:
         return None
-    moves = [
-        (region[0] - bb[0] + i * step, region[1] - bb[1] + j * step) for i in range(nx) for j in range(ny)
-    ]
-    moves.sort(key=lambda m: (m[0] - prefer[0]) ** 2 + (m[1] - prefer[1]) ** 2)
-    for dx, dy in moves:
-        b = (bb[0] + dx, bb[1] + dy, bb[2] + dx, bb[3] + dy)
-        if not any(_hit(b, t, gap) for t in taken):
-            return dx, dy
-    return None
+    e = 1e-6
+    ox, oy = region[0] - bb[0], region[1] - bb[1]  # the first move
+    parts = []
+    for b, boxes in ((bb, taken), *also):
+        # Only the boxes the part can meet anywhere in the region.
+        x0, x1 = b[0] + ox - gap, b[2] + ox + (nx - 1) * step + gap
+        y0, y1 = b[1] + oy - gap, b[3] + oy + (ny - 1) * step + gap
+        parts.append(
+            (b, [t for t in boxes if t[0] < x1 - e and x0 < t[2] - e and t[1] < y1 - e and y0 < t[3] - e])
+        )
+    best: tuple[float, float, float] | None = None
+    jp = (prefer[1] - oy) / step
+    for i in range(nx):
+        dx = ox + i * step
+        # The moves up the grid in this column a box is met by: j from lo to hi (merged).
+        spans = []
+        for b, boxes in parts:
+            for t in boxes:
+                if b[0] + dx < t[2] + gap - e and t[0] < b[2] + dx + gap - e:
+                    lo = math.floor((t[1] - gap + e - b[3] - oy) / step) + 1
+                    hi = math.ceil((t[3] + gap - e - b[1] - oy) / step) - 1
+                    if lo <= hi and hi >= 0 and lo < ny:
+                        spans.append((max(lo, 0), min(hi, ny - 1)))
+        spans.sort()
+        merged: list[list[int]] = []
+        for lo, hi in spans:
+            if merged and lo <= merged[-1][1] + 1:
+                merged[-1][1] = max(merged[-1][1], hi)
+            else:
+                merged.append([lo, hi])
+        starts = [m[0] for m in merged]
+
+        def free(
+            j: int, way: int, merged: list[list[int]] = merged, starts: list[int] = starts
+        ) -> int | None:
+            """The free move nearest j going ``way`` (-1 down, +1 up), None past the grid."""
+            k = bisect.bisect_right(starts, j) - 1
+            if k >= 0 and merged[k][0] <= j <= merged[k][1]:
+                j = merged[k][0] - 1 if way < 0 else merged[k][1] + 1
+            return j if 0 <= j < ny else None
+
+        for j in (free(min(math.floor(jp), ny - 1), -1), free(max(math.ceil(jp), 0), 1)):
+            if j is None:
+                continue
+            m = (dx, oy + j * step)
+            d = (m[0] - prefer[0]) ** 2 + (m[1] - prefer[1]) ** 2
+            if best is None or d < best[0] or (d == best[0] and (i, j) < best[1:]):
+                best = (d, i, j)
+    if best is None:
+        return None
+    return ox + best[1] * step, oy + best[2] * step
 
 
 def _manhole_view(d: dict[str, Any], m: dict[str, Any]) -> View:
@@ -3862,6 +3912,14 @@ def _outline(v: View, pts: list[tuple[float, float]], layer: str = "concrete") -
         v.line(layer, plan_pt(*a), plan_pt(*pts[(i + 1) % len(pts)]))
 
 
+def _off_line(c: Sequence[float], p: Sequence[float], q: Sequence[float]) -> float:
+    """How far the point c is from the line from p to q."""
+    dx, dy = q[0] - p[0], q[1] - p[1]
+    n = dx * dx + dy * dy
+    t = 0.0 if n == 0 else min(max(((c[0] - p[0]) * dx + (c[1] - p[1]) * dy) / n, 0.0), 1.0)
+    return math.hypot(c[0] - p[0] - t * dx, c[1] - p[1] - t * dy)
+
+
 def _segment_boxes(
     a: tuple[float, float] | list[float], b: tuple[float, float] | list[float], e: float
 ) -> list[tuple[float, float, float, float]]:
@@ -3917,13 +3975,17 @@ def _slab_edges(v: View, d: dict[str, Any]) -> None:
             v.text((m[0] - w / 2, y), words, 1.0)
 
 
-def _past_boxes(d: dict[str, Any], step: float = 500.0) -> list[tuple[float, float, float, float]]:
-    """A corner part's plan past its corner's line as boxes on the sheet (rows ``step`` mm deep): where
-    the words and the mesh symbol do not go. Empty for any other slab."""
+def _past_boxes(
+    d: dict[str, Any], step: float = 500.0, reach: float = 0.0
+) -> list[tuple[float, float, float, float]]:
+    """A corner part's plan past its corner's line as boxes on the sheet (rows ``step`` mm deep, on past
+    the slab by ``reach``, over the beams and beside it): where the words and the mesh symbol do not go.
+    Empty for any other slab."""
     planes = _mitre(d)
     if not planes:
         return []
     (x0, x1), (y0, y1) = ([v * 1000 for v in d["box_m"][k]] for k in ("X", "Y"))
+    x0, x1, y0, y1 = x0 - reach, x1 + reach, y0 - reach, y1 + reach
     out = []
     x = x0
     while x < x1 - 1e-6:
@@ -4532,6 +4594,7 @@ def _place_sets(
     avoid_u: Collection[float] = (),
     inside: tuple[float, float, float, float] | None = None,
     clear: Collection[tuple[float, float, float, float]] = (),
+    rather: Collection[tuple[float, float, float, float]] = (),
 ) -> list[tuple[float, float, float, float]]:
     """The additional bars of a plan as the office's RFT_ADD family draws them: per set one bar of its
     length where it runs, the strip's width it is spread over (a black line with ticks at the strip's edges
@@ -4547,9 +4610,19 @@ def _place_sets(
     across them (``avoid_u``). ``vertical``: the bars run up the sheet (in X direction); ``avoid``: grid
     lines along the bars (their place across), kept out of the words; ``inside``: the slab on the sheet,
     where a leader's words would rather go; ``clear``: what else the words keep clear of (the piles, the
-    outlines, a corner part's plan past its corner). A leader's words stay in its own strip (on past the
-    slab's edge if they must), not in another strip's. A set cut at a corner's line (``_cut_at_corner``)
-    is drawn by its middle bar. Returns the boxes the bars, lines and words take."""
+    outlines, a corner part's plan past its corner); ``rather``: what a leader's words keep clear of where
+    they can (a corner part's corner on past the slab).
+
+    A leader's words stay in its own strip, anywhere along it (on the slab, over a spread line there sooner
+    than past the slab's ends; past its ends if they must, past its side for a strip at that side, and past
+    a corner's line only sooner than have their leader cross words), not in another strip's: the office's
+    two lines either side of a shoulder where they fit, else one line on it, a text height clear of other
+    words and off the grid lines along the bars, and a leader from the shoulder to the bar that crosses no
+    words (its own neither) nor pile circles, and where it can runs along no other leader. A strip's
+    leaders keep its bars' lines on past the bars' ends clear (the way the farther leaders come in) where
+    that leaves them room.
+    A set cut at a corner's line (``_cut_at_corner``) is drawn by its middle bar. Returns the boxes the
+    bars, lines and words take."""
     s = v.scale
     h = TEXT_MM * LABEL * s
     g = 0.3 * h  # words off their bar
@@ -4687,14 +4760,17 @@ def _place_sets(
             dists.append(x["dist_u"])
     # What the words keep clear of: the words already on the plan, the bars (but those on the line of its
     # own bar: the words stand beside that line) and the spread lines.
-    taken = [b for b, _ in text_boxes(v.items, char=CHAR)] + list(clear)
+    keep_clear = list(clear)  # (the name is the check's below)
+    taken = [b for b, _ in text_boxes(v.items, char=CHAR)] + keep_clear
     spreads = [thin(x["dist_u"], x["dist_u"], *x["w"]) for x in sets]
     bars = [(x["wbar"], thin(*x["bu"], x["wbar"], x["wbar"])) for x in sets]
     lines = spreads + [b for _, b in bars]
-    if fam:  # beside a family's bar its own words in Revit: kept clear as the bars are
-        lines += [
-            thin(*x["bu"], x["wbar"] - room + 0.3 * h, x["wbar"] + room - 0.3 * h) for x in sets if x["lead"]
-        ]
+    # Beside a family's bar its own words in Revit: no other words there, ever.
+    revit = (
+        [thin(*x["bu"], x["wbar"] - room + 0.3 * h, x["wbar"] + room - 0.3 * h) for x in sets if x["lead"]]
+        if fam
+        else []
+    )
     region = box(v.items)
     region = [region[0] - 30 * s, region[1] - 30 * s, region[2] + 30 * s, region[3] + 30 * s]
 
@@ -4736,60 +4812,180 @@ def _place_sets(
                         break
                 if x["texts"]:
                     break
-    for row in order:
-        for x in row:
-            if x["texts"]:
-                continue
-            # No room by the bar: the words (along the bars, as the labels) where they are clear, near
-            # it, underlined, and a leader to the bar.
-            (u0, u1), (bu0, bu1) = x["u"], x["bu"]
-            tip = at((max(u0, bu0) + min(u1, bu1)) / 2, x["wbar"])
-            single = _add_words(x)[2]
-            tw = CHAR * h * len(single)
-            bb = (-h, 0.0, g, tw) if vertical else (0.0, -g, tw, h)
-            prefer = (tip[0] + 3 * s, tip[1] - tw / 2) if vertical else (tip[0] - tw / 2, tip[1] + 3 * s)
-            move = None
-            # Its own strip across (the words between its spread line's ends), on the slab, then on past
-            # its edges; anywhere only if the strip has no room at all.
-            a0, a1 = x.get("strip_across") or x["across"]  # (a set cut at a corner: its whole strip)
-            w0, w1 = (a0, a1) if vertical else (-a1, -a0)
-            band = (w0, region[1], w1, region[3]) if vertical else (region[0], w0, region[2], w1)
-            slab = inside or region
-            mine = (
-                max(band[0], slab[0]),
-                max(band[1], slab[1]),
-                min(band[2], slab[2]),
-                min(band[3], slab[3]),
-            )
-            for keep, r, within in (
-                (taken + lines, 30 * s, mine),
-                (taken + lines, 60 * s, mine),
-                (taken + lines, 1e9, band),
-                (taken, 1e9, band),
-                (taken + lines, 30 * s, slab),
-                (taken + lines, 30 * s, region),
-                (taken + lines, 60 * s, region),
-                (taken, 30 * s, region),
-                (taken, 1e9, region),
-            ):
+    # The piles, which leaders do not cross; the words a leader's words keep a text height from (the
+    # piles, lines and outlines half of one).
+    rings = [(it["c"], it["r"]) for it in v.items if it["type"] == "circle" and it["layer"] == "concrete"]
+
+    def heads(p: tuple[float, float], q: tuple[float, float]) -> list[tuple[float, float, float, float]]:
+        """The boxes of the pile circles a line from p to q runs through."""
+        return [_circle_box(c, r) for c, r in rings if _off_line(c, p, q) < r]
+
+    said = [b for b, _ in text_boxes(v.items, char=CHAR)] + [
+        _text_box(t, CHAR) for x in sets for t in x["texts"]
+    ]
+
+    def block(x: dict[str, Any], form: str) -> tuple[tuple[float, ...], list[tuple[str, float]], float]:
+        """A leader's words as a block on the sheet from its shoulder's start (0, 0), the shoulder along
+        the bars: "two" the office's two lines, "ø16 @150" one side of it and "L = 4000 (ADD.)" the other
+        (as by a bar), "one" a line on it. Returns its box, its lines (words, their baseline across) and
+        its length along the bars."""
+        one, two, single = _add_words(x)
+        if form == "two":
+            tw = CHAR * h * max(len(one), len(two))
+            lines = [(one, up * g), (two, -up * (g + h))]
+            return ((-g - h, 0.0, g + h, tw) if vertical else (0.0, -g - h, tw, g + h)), lines, tw
+        tw = CHAR * h * len(single)
+        return ((-g - h, 0.0, 0.0, tw) if vertical else (0.0, 0.0, tw, g + h)), [(single, up * g)], tw
+
+    drawn_from = len(spreads) + len(bars)  # in ``lines``: the leaders and shoulders drawn so far
+    rules = [thin(-1e9, 1e9, a, a) for a in avoid]  # the grid lines along the bars, off the words
+
+    def fair(
+        p: tuple[float, float], q: tuple[float, float], own: list[tuple[float, ...]], apart: bool
+    ) -> bool:
+        """Whether a leader from p to q crosses no words (``own``: its label's, as drawn) nor piles, nor
+        runs along a spread line (``apart``: nor along another leader)."""
+        return (
+            not heads(p, q)
+            and not _crosses(p, q, said + own)
+            and all(_length_in(p, q, b) <= 1.5 * h for b in spreads + (lines[drawn_from:] if apart else []))
+        )
+
+    def leader(x: dict[str, Any], via: bool) -> tuple[bool, bool, bool]:
+        """A set with no room by its bar: its words (along the bars, as the labels) where they are clear,
+        near it, on a shoulder, and a leader from the shoulder to the bar that crosses no words. In its own
+        strip the office's two lines (or one line where they do not fit); elsewhere one line. ``via``: keep
+        the lines of its strip's bars on past their ends clear where it can (the other leaders' way to
+        their bars). Returns whether the words are in its strip, the leader crosses no words and the words
+        are this side of a corner's line."""
+        (u0, u1), (bu0, bu1) = x["u"], x["bu"]
+        tip = at((max(u0, bu0) + min(u1, bu1)) / 2, x["wbar"])
+        tips = [at(u, x["wbar"]) for u in _grid(bu0 + 0.5 * h, bu1 - 0.5 * h, 0.5 * h, bu0)] or [tip]
+        # Its own strip across (the words between its spread line's ends), on the slab, then on past
+        # its edges (a strip at the slab's side: past that side too, beside it and in no other strip);
+        # anywhere only if the strip has no room at all.
+        a0, a1 = x.get("strip_across") or x["across"]  # (a set cut at a corner: its whole strip)
+        w0, w1 = (a0, a1) if vertical else (-a1, -a0)
+        slab = inside or region
+        k = 0 if vertical else 1
+        mine = (
+            *((max(w0, slab[0]), slab[1]) if vertical else (slab[0], max(w0, slab[1]))),
+            *((min(w1, slab[2]), slab[3]) if vertical else (slab[2], min(w1, slab[3]))),
+        )
+        band = (w0, region[1], w1, region[3]) if vertical else (region[0], w0, region[2], w1)
+        side0 = region[k] if inside and w0 <= inside[k] - s + 1.0 else w0
+        side1 = region[k + 2] if inside and w1 >= inside[k + 2] + s - 1.0 else w1
+        beside = (side0, region[1], side1, region[3]) if vertical else (region[0], side0, region[2], side1)
+        apart = [(b[0] - 0.5 * h, b[1] - 0.5 * h, b[2] + 0.5 * h, b[3] + 0.5 * h) for b in said]
+        hard = keep_clear + apart + revit
+        fixed = hard + list(rather)
+        way_in = [thin(-1e9, 1e9, y["wbar"], y["wbar"]) for y in sets if y["w"] == x["w"]] if via else []
+        own, elsewhere = ("two", "one"), ("one",)
+        ruled = lines + rules
+        along = lines[len(spreads) :] + rules  # (words may cross a spread line)
+        past = [(fixed + ruled, 1e9, beside, own), (fixed, 1e9, beside, own)] if beside != band else []
+        got = None  # (spot, box, lines, length, leader)
+        mine_strip = clean = False
+        first = None  # in its strip, if no spot there has a clear leader: the first found
+        for keep, r, within, forms in (
+            (fixed + ruled + way_in, 30 * s, mine, own),
+            (fixed + ruled + way_in, 60 * s, mine, own),
+            (fixed + ruled + way_in, 60 * s, band, own),
+            (fixed + along + way_in, 1e9, mine, own),
+            (fixed + ruled + way_in, 1e9, band, own),
+            *([(fixed + ruled, 1e9, band, own)] if via else []),
+            (fixed, 1e9, band, own),
+            *past,
+            *([(hard, 1e9, band, own)] if rather else []),  # (past a corner rather than over words)
+            (taken + revit + ruled, 30 * s, slab, elsewhere),
+            (taken + revit + ruled, 30 * s, region, elsewhere),
+            (taken + revit + ruled, 60 * s, region, elsewhere),
+            (taken + revit, 30 * s, region, elsewhere),
+            (taken + revit, 1e9, region, elsewhere),
+        ):
+            if forms is elsewhere and first is not None:
+                got, mine_strip = first, True  # its own strip, a leader over words, not another strip
+                break
+            strip_pass = forms is own
+            for form in forms:  # the office's two lines where they fit (the shorter), else one
+                bb, words, tw = block(x, form)
                 near = (tip[0] - r - tw, tip[1] - r - tw, tip[0] + r + tw, tip[1] + r + tw)
                 where = (
                     *(max(a, b) for a, b in zip(near[:2], within[:2], strict=True)),
                     *(min(a, b) for a, b in zip(near[2:], within[2:], strict=True)),
                 )
-                move = _clear_spot(bb, keep, where, prefer, 0.5 * s, 0.5 * h)
-                if move is not None:
+                prefer = (tip[0] + 3 * s, tip[1] - tw / 2) if vertical else (tip[0] - tw / 2, tip[1] + 3 * s)
+                tried: list[tuple[float, float, float, float]] = []
+                for _ in range(LEADER_TRIES):  # (spots whose leader would cross words left out)
+                    move = _clear_spot(bb, keep + tried, where, prefer, 0.5 * s, 0.5 * h)
+                    if move is None:
+                        break
+                    ax, ay = move
+                    here = (bb[0] + ax, bb[1] + ay, bb[2] + ax, bb[3] + ay)
+                    sl = tw * CHAR_W / CHAR  # the shoulder as long as the words are in CAD
+                    ends = [(ax, ay), (ax, ay + sl)] if vertical else [(ax, ay), (ax + sl, ay)]
+                    ways = sorted(((p, q) for p in ends for q in tips), key=lambda pq: math.dist(*pq))
+                    drawn = [
+                        _text_box(
+                            {"at": [ax + b, ay] if vertical else [ax, ay + b], "text": t, "h": h, "rot": rot}
+                        )
+                        for t, b in words
+                    ]
+                    way = next((pq for pq in ways if fair(*pq, drawn, True)), None) or next(
+                        (pq for pq in ways if fair(*pq, drawn, False)), None
+                    )
+                    if way is None and first is None:
+                        first = (move, here, words, ends, ways[0])
+                    if way is not None:
+                        got, mine_strip, clean = (move, here, words, ends, way), strip_pass, True
+                        break
+                    # Not here, nor behind the words its leader would cross (seen from the bar).
+                    tried.append(here)
+                    k = 1 if vertical else 0
+                    away = 1.0 if (here[k] + here[k + 2]) / 2 > tip[k] else -1.0
+                    for b in [b for b in said if _crosses(*ways[0], [b])] + heads(*ways[0]):
+                        if vertical:
+                            tried.append((b[0], b[1], b[2], 1e9) if away > 0 else (b[0], -1e9, b[2], b[3]))
+                        else:
+                            tried.append((b[0], b[1], 1e9, b[3]) if away > 0 else (-1e9, b[1], b[2], b[3]))
+                if got:
                     break
-            x["spot"] = move if move is not None else (region[2], tip[1])
-            ax, ay = x["spot"]
-            taken.append((bb[0] + ax, bb[1] + ay, bb[2] + ax, bb[3] + ay))
-            # The underline, along the words on their baseline side, and on to the bar from its nearer end:
-            # the shortest leader that crosses no words.
-            ends = [(ax + g, ay), (ax + g, ay + tw)] if vertical else [(ax, ay - g), (ax + tw, ay - g)]
-            tips = [at(u, x["wbar"]) for u in _grid(bu0 + 0.5 * h, bu1 - 0.5 * h, 0.5 * h, bu0)] or [tip]
-            ways = sorted(((p, q) for p in ends for q in tips), key=lambda pq: math.dist(*pq))
-            p, tip = next((pq for pq in ways if not _crosses(*pq, taken[:-1])), ways[0])
-            x["tip"], x["single"], x["leader"] = tip, single, (ends, p)
+            if got:
+                break
+        if got is None:  # nowhere: past the plan's right
+            bb, words, tw = block(x, "one")
+            ax, ay = region[2], tip[1]
+            sl = tw * CHAR_W / CHAR
+            ends = [(ax, ay), (ax, ay + sl)] if vertical else [(ax, ay), (ax + sl, ay)]
+            got = ((ax, ay), (bb[0] + ax, bb[1] + ay, bb[2] + ax, bb[3] + ay), words, ends, (ends[0], tip))
+        (ax, ay), here, words, ends, (p, x["tip"]) = got
+        here_side = not any(_overlap(here, b) > 0 for b in rather)
+        x["spot"], x["leader"] = (ax, ay), (ends, p)
+        x["leader_words"] = [((ax + b, ay) if vertical else (ax, ay + b), t) for t, b in words]
+        taken.append(here)
+        said.append(here)
+        # Its shoulder and leader: no later words over them.
+        lines.extend(_segment_boxes(*ends, 0.3 * h) + _segment_boxes(p, x["tip"], 0.3 * h))
+        return mine_strip, clean, here_side
+
+    # Strip by strip, its leaders laid out with the ways to the bars kept clear, else without; the better.
+    for row in order:
+        todo = [x for x in row if not x["texts"]]
+        if not todo:
+            continue
+        mark = (len(taken), len(said), len(lines))
+        best: tuple[tuple[int, ...], bool] | None = None
+        for via in (True, False):
+            done = [leader(x, via) for x in todo]
+            score = tuple(sum(not d[i] for d in done) for i in range(3))
+            if best is None or score < best[0]:
+                best = (score, via)
+            if score == (0, 0, 0):
+                break
+            del taken[mark[0] :], said[mark[1] :], lines[mark[2] :]
+        else:
+            for x in todo:
+                leader(x, best[1])
     # Each set drawn as the family draws it (its fallback items), and the family for the first of a group.
     t = 0.6 * s
     for x in sets:
@@ -4808,7 +5004,8 @@ def _place_sets(
             ends, near = x["leader"]
             fb.line("dims", *ends)
             fb.line("dims", near, x["tip"])
-            fb.text(x["spot"], x["single"], LABEL, rot)
+            for p, words in x["leader_words"]:
+                fb.text(p, words, LABEL, rot)
         strip = {"column": " C.S.", "field": " F.S."}.get(x["strip"], "")
         a0, a1 = x["across"]
         count = len(_grid(a0, a1, x["sp"], a0 + x["sp"] / 2))
@@ -4968,11 +5165,15 @@ def _slab_plan(
         [-x for x in gx] if vertical else gy,
         inside,
         clear,
+        _past_boxes(d, reach=20000.0),
     )
     taken += [tuple(box([it])) for it in v.items if it["type"] == "circle"]  # the piles
     e = 0.3 * TEXT_MM * s
-    taken += [(-1e9, -x - e, 1e9, -x + e) for x in gx] + [(y - e, -1e9, y + e, 1e9) for y in gy]  # grid
-    # The mesh's symbol where the plan is clear (beside it if it is not).
+    grid = [(-1e9, -x - e, 1e9, -x + e) for x in gx] + [(y - e, -1e9, y + e, 1e9) for y in gy]
+    # The mesh's symbol on the slab where it is clear, off the grid lines; else its words over one (as
+    # SC-201's are), the circle still off them; else its words over lines too (but clear of words, piles
+    # and outlines), the circle clear of all; beside the plan only if the slab has no room at all.
+    solid = [b for b, _ in text_boxes(v.items, char=CHAR)] + clear
     mesh_text = []
     for f in faces:
         sub = v.sub()
@@ -4984,16 +5185,22 @@ def _slab_plan(
             face,
             along,
         )
+        ring = tuple(box([it for it in sub.items if it["type"] != "text"]))
         bb = tuple(box(sub.items))
         for t, _ in text_boxes(sub.items, char=CHAR):  # its words as wide as the labels take them
             bb = (min(bb[0], t[0]), min(bb[1], t[1]), max(bb[2], t[2]), max(bb[3], t[3]))
         centre = ((inside[0] + inside[2]) / 2, (inside[1] + inside[3]) / 2)
-        move = _clear_spot(bb, taken, inside, centre, 2.5 * s, 1.0 * s)
+        move = _clear_spot(bb, taken + grid, inside, centre, 2.5 * s, 1.0 * s)
+        if move is None:
+            move = _clear_spot(bb, taken, inside, centre, 2.5 * s, 1.0 * s, [(ring, grid)])
+        if move is None:
+            move = _clear_spot(bb, solid, inside, centre, 2.5 * s, 1.0 * s, [(ring, taken + grid)])
         if move is None:
             b = box(v.items)
             move = (b[2] + 8 * s - bb[0], centre[1])
         v.merge(sub, *move)
         taken.append((bb[0] + move[0], bb[1] + move[1], bb[2] + move[0], bb[3] + move[1]))
+        solid.append(taken[-1])
         layers = " + ".join(f"{layer_name(lay['layer'])} {lay['text']}" for lay in f["mesh"]["layers"])
         mesh_text.append(f"Mesh in {along} direction ({m}): {layers}, cover {_mm(f.get('cover_mm') or 0)}")
     _plan_frame(v, (X0, Y0, X1, Y1))
