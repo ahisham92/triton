@@ -9,8 +9,9 @@ sheets in paper mm (1 unit = 1 mm on the printed sheet; origin at the sheet's bo
 * each view keeps its scale (never shrunk): its items divided by the scale, without the frame and base
   point it carries for CAD (``role``), with its title and caption;
 * a view and the views stacked after it (``stack``) stay together on one sheet: each under the one before
-  it, or in a column beside it when it is wider than that one or that one is a tall narrow elevation (a
-  pile's sections beside its elevation), a new column when the column is full;
+  it, or in a column beside it when it is wider than that one or that one is a tall narrow elevation,
+  a new column when the column is full; on the pile sheets the sections always make a column beside
+  their elevation, as on the office's SC-401;
 * views go on the first sheet of their group with room for them, top left first, filling the space left
   beside and under the views already there; then the views of each sheet are spread over its drawing area
   (rows and columns kept) and centred;
@@ -52,6 +53,7 @@ CAD_CHAR = 1.0  # AutoCAD's txt font: a character about as wide as the text is h
 DROP = ("frame", "bp")  # items for CAD only: the frame round a view and its base point
 TALL = 2.5  # a view this many times taller than wide (an elevation) has the views stacked after it beside it
 WIDER = 1.1  # a stacked view this much wider than the one before it goes beside it, not under it
+BESIDE = {"piles"}  # groups whose views stacked after a taller first one make a column beside it (SC-401)
 EPS = 1e-6
 ROW_MM = 40.0  # spots this much lower (at most half the view's height) still read as the same row
 
@@ -268,8 +270,9 @@ class _Sheet:
     The free space is the largest empty rectangles of the drawing area (MaxRects), each view taking its
     rectangle and the gap at its right and under it; the area is a gap wider and lower for that."""
 
-    def __init__(self, size: str, dims: tuple[float, float]) -> None:
+    def __init__(self, size: str, dims: tuple[float, float], beside: bool = False) -> None:
         self.size, (self.width, self.height) = size, dims
+        self.beside = beside  # a block's second view beside its first when that is taller (an elevation)
         self.x0, self.y0, self.x1, self.y1 = area(*dims)
         self.free: list[list[float]] = [[self.x0, self.y0 - GAP, self.x1 + GAP, self.y1]]
         self.placed: list[tuple[int, float, float, float, float]] = []
@@ -353,7 +356,7 @@ class _Sheet:
         ctop, cright = head[1], head[0] + head[2]  # the column: its top and right
         for i, w, h, _ in rest:
             px, ptop, pw, ph = prev
-            if ph >= TALL * pw or w > WIDER * pw:
+            if (self.beside and prev is head and ph > 1.5 * h) or ph >= TALL * pw or w > WIDER * pw:
                 tries = [(px + pw + GAP, ptop, True)]  # a column beside it, level with its top
             else:
                 tries = [(px, ptop - ph - GAP, False)]  # under it
@@ -483,55 +486,58 @@ def _blocks(sizes: list[tuple[float, float, bool]]) -> list[list[Member]]:
     return out
 
 
-def _size_for(members: list[Member], ladder: list[str]) -> tuple[str, tuple[float, float]]:
+def _size_for(members: list[Member], ladder: list[str], beside: bool) -> tuple[str, tuple[float, float]]:
     """The smallest sheet a block fits on; too big for all: a longer (and taller) one."""
     for name in ladder:
-        if _Sheet(name, SIZES[name]).add(members):
+        if _Sheet(name, SIZES[name], beside).add(members):
             return name, SIZES[name]
     tall = max(h for _, _, h, _ in members)
     base = next((SIZES[n] for n in ladder if area(*SIZES[n])[3] - area(*SIZES[n])[1] >= tall - EPS), None)
     height = base[1] if base else math.ceil((tall + BOTTOM + TOP + 2 * PAD) / 10) * 10
     width = (base or SIZES[ladder[-1]])[0]
-    wide = _Sheet("custom", (1e6, height))
+    wide = _Sheet("custom", (1e6, height), beside)
     wide.add(members)
     right = max(x + w for _, x, _, w, _ in wide.placed)
     width = max(width, math.ceil((right + PAD + COLUMN_MM + RIGHT) / 10) * 10)
     return "custom", (float(width), float(height))
 
 
-def _pack(blocks: list[list[Member]], ladder: list[str]) -> list[_Sheet]:
+def _pack(blocks: list[list[Member]], ladder: list[str], beside: bool) -> list[_Sheet]:
     out: list[_Sheet] = []
     for members in blocks:
         if any(sh.add(members) for sh in out):
             continue  # on the first sheet with room for it
-        size, dims = _size_for(members, ladder)
+        size, dims = _size_for(members, ladder, beside)
         if out and size in SIZES and dims[0] * dims[1] > out[-1].width * out[-1].height:
             # A block needing a bigger sheet takes the last one with it, when all of them fit on it.
-            bigger = _Sheet(size, dims)
+            bigger = _Sheet(size, dims, beside)
             if all(bigger.add(m) for m in [*out[-1].members, members]):
                 out[-1] = bigger
                 continue
-        new = _Sheet(size, dims)
+        new = _Sheet(size, dims, beside)
         new.add(members)
         out.append(new)
     return out
 
 
-def pack(sizes: list[tuple[float, float, bool]], ladder: list[str] | None = None) -> list[_Sheet]:
+def pack(
+    sizes: list[tuple[float, float, bool]], ladder: list[str] | None = None, beside: bool = False
+) -> list[_Sheet]:
     """Views (paper width, height, stack) on sheets, spread over each. A view and the views stacked after
     it go together on the first sheet with room for them; a sheet is the smallest in ``ladder`` its views
     fit, and the group goes on sheets of the largest size where that takes less paper (each then the
-    smallest its views fit)."""
+    smallest its views fit). ``beside``: the views stacked after a first one 1.5 times as tall make a
+    column beside it (a pile's sections beside its elevation, whatever their widths)."""
     ladder = ladder or ["A1", "A0"]
     blocks = _blocks(sizes)
-    best = _pack(blocks, ladder)
+    best = _pack(blocks, ladder, beside)
     if len(ladder) > 1:
-        big = _pack(blocks, ladder[-1:])
+        big = _pack(blocks, ladder[-1:], beside)
         if sum(s.width * s.height for s in big) < sum(s.width * s.height for s in best) - EPS:
             best = big
     for k, sh in enumerate(best):  # a sheet whose views fit a smaller size: that size
         for name in ladder[: ladder.index(sh.size)] if sh.size in ladder else []:
-            small = _Sheet(name, SIZES[name])
+            small = _Sheet(name, SIZES[name], beside)
             if all(small.add(m) for m in sh.members):
                 best[k] = small
                 break
@@ -625,7 +631,7 @@ def compose(
     first = prefix(info, settings, section)
     out = []
     for g in order:
-        packed = _sheets(groups[g], views, boxes, ladder)
+        packed = _sheets(groups[g], views, boxes, ladder, g)
         for n, sh in enumerate(packed, 1):
             name = GROUP_TITLES.get(g, g.upper()) + (f" - {n}" if len(packed) > 1 else "")
             out.append(_sheet(sh, views, boxes, f"{first}{numbers[g] + n}", g, _title(section, name), block))
@@ -636,9 +642,11 @@ def _title(section: str | None, name: str) -> list[str]:
     return ["STRUCTURAL", *([section.upper()] if section else []), name]
 
 
-def _sheets(idx: list[int], views: list[dict[str, Any]], boxes: dict[int, list[float]], ladder: list[str]):
+def _sheets(
+    idx: list[int], views: list[dict[str, Any]], boxes: dict[int, list[float]], ladder: list[str], group: str
+) -> list[_Sheet]:
     sizes = [(boxes[i][2] - boxes[i][0], boxes[i][3] - boxes[i][1], bool(views[i].get("stack"))) for i in idx]
-    packed = pack(sizes, ladder)
+    packed = pack(sizes, ladder, group in BESIDE)
     for sh in packed:
         sh.placed = [(idx[k], x, top, w, h) for k, x, top, w, h in sh.placed]
     return packed
@@ -700,7 +708,7 @@ def _like(
             continue
         s = like[k]
         own = [s["size"]] if s["size"] in SIZES else []
-        packed = _sheets(on[k], views, boxes, own + [x for x in ladder if x not in own])
+        packed = _sheets(on[k], views, boxes, own + [x for x in ladder if x not in own], s["group"])
         for j, sh in enumerate(packed):
             number = s["number"] + ("" if not j else chr(64 + j))  # a second sheet (views grown): A, B
             out.append(
@@ -708,7 +716,7 @@ def _like(
             )
     if -1 in on:  # not in the whole set (it never happens): after its last sheet
         last = like[-1]
-        for j, sh in enumerate(_sheets(on[-1], views, boxes, ladder), 1):
+        for j, sh in enumerate(_sheets(on[-1], views, boxes, ladder, last["group"]), 1):
             number = f"{last['number']}X{j}"
             out.append(_sheet(sh, views, boxes, number, last["group"], last["title"], block))
     return out
@@ -899,8 +907,8 @@ def _notes(
     floor: float,
 ) -> list[dict[str, Any]]:
     """The numbered notes from the top of the column, then the tidal bar. Too many for the room: the
-    tidal bar goes first, then the notes get smaller (to 1.6 mm), and what still does not fit is named
-    in a last line, never dropped unsaid."""
+    tidal levels go in a line or two of text instead of the bar, the notes get smaller (to 1.6 mm), and
+    the notes that still do not fit are named in a last line: nothing is left out unsaid."""
     tide_h = _legend_height(legend) + 3.0 if legend else 0.0
 
     def lay(nh: float) -> list[list[str]]:
@@ -909,24 +917,34 @@ def _notes(
     def need(parts: list[list[str]], nh: float) -> float:
         return 10.0 + sum(1.65 * nh * len(p) + 0.7 * nh for p in parts) if parts else 0.0
 
+    def levels_text(nh: float) -> list[str]:
+        lv = sorted(((str(n), float(v)) for n, v in legend), key=lambda t: -t[1])
+        return wrap("TIDAL LEVELS (m CD): " + ", ".join(f"{n} {_level(v)}" for n, v in lv), nh, inner)
+
     room = top - 7.0 - floor
     nh = 2.0
     parts = lay(nh)
-    with_tide = bool(legend)
-    if need(parts, nh) + tide_h > room:
+    short: list[str] = []  # the tidal levels as text, when the bar does not fit
+    if legend and need(parts, nh) + tide_h > room:
+        while nh > 1.6 + EPS and need(parts, nh) + 1.65 * nh * len(levels_text(nh)) + 4.0 > room:
+            nh = round(nh - 0.2, 2)
+            parts = lay(nh)
+        if need(parts, nh) + tide_h > room:
+            short = levels_text(nh)
+    elif need(parts, nh) > room:
         while nh > 1.6 + EPS and need(parts, nh) > room:
             nh = round(nh - 0.2, 2)
             parts = lay(nh)
-        with_tide = bool(legend) and need(parts, nh) + tide_h <= room
+    pitch = 1.65 * nh
+    low = floor + (pitch * len(short) + 4.0 if short else 0.0)  # the notes stay above the levels' text
     ink = _Ink()
     ty = top - 7.0
     if notes:
         ink.heading((x, ty), "Notes:")
         ty -= 7.0
-        pitch = 1.65 * nh
         for k, lines in enumerate(parts, 1):
             after = ty - pitch * len(lines) - 0.7 * nh  # room is kept for a last line after it
-            if (after if k < len(parts) else ty - pitch * (len(lines) - 1)) < floor:
+            if (after if k < len(parts) else ty - pitch * (len(lines) - 1)) < low:
                 ink.text((x + 1.0, ty), f"NOTES {k} TO {len(parts)}: SEE THE GENERAL NOTES DRAWINGS.", nh)
                 ty -= pitch
                 break
@@ -936,7 +954,12 @@ def _notes(
                 ty -= pitch
             ty -= 0.7 * nh
         ty -= 3.0
-    if with_tide:
+    if short:
+        ty -= 1.0
+        for part in short:
+            ink.text((x, ty), part, nh)
+            ty -= pitch
+    elif legend:
         ink.items += _legend(legend, x, cx0, cx1, ty, floor)
     return ink.items
 

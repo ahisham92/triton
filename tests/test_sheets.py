@@ -150,6 +150,19 @@ def test_a_short_pile_keeps_its_sections_beside_its_elevation():
         assert at[k][1] == pytest.approx(at[k - 1][1] - at[k - 1][3] - sheets.GAP)
 
 
+def test_a_piles_sections_go_beside_even_a_short_wide_elevation():
+    # On the pile sheets the sections are beside the elevation whatever their sizes; elsewhere a narrower
+    # stacked view goes under the one before it.
+    sizes = [(80.0, 180.0, False)] + [(70.0, 70.0, True)] * 3
+    (piles,) = sheets.pack(sizes, beside=True)
+    (other,) = sheets.pack(sizes)
+    at = {i: (x, top) for i, x, top, _, _ in piles.placed}
+    assert at[1][0] == pytest.approx(at[0][0] + 80.0 + sheets.GAP) and at[1][1] == pytest.approx(at[0][1])
+    assert at[2][0] == pytest.approx(at[1][0]) and at[3][0] == pytest.approx(at[1][0])
+    under = {i: (x, top) for i, x, top, _, _ in other.placed}
+    assert under[1][0] == pytest.approx(under[0][0]) and under[1][1] < under[0][1] - 180.0
+
+
 def test_a_later_view_fills_the_room_left_on_an_earlier_sheet():
     # Two plans fill the width of an A1 sheet, the next two need sheets of their own; the cuts go in the
     # band under the first plans, not after the last.
@@ -340,7 +353,8 @@ def test_title_column_wraps_and_never_drops_unsaid():
     texts = [i["text"] for i in items if i["type"] == "text"]
     assert "STRUCTURAL" in texts and sum(1 for t in texts if "NORTH CORNER" in t or "APPROACH" in t) >= 1
     assert any(t.startswith("NOTES ") and t.endswith("SEE THE GENERAL NOTES DRAWINGS.") for t in texts)
-    assert "Legend:" not in texts  # the tidal bar gives way to the notes first
+    assert "Legend:" not in texts  # the tidal bar gives way to the notes, its levels in a line of text
+    assert any(t.startswith("TIDAL LEVELS (m CD): MHWS +0.945, MHWN +0.701") for t in texts)
     # The title column's blocks do not run into each other: the notes stay above the project block.
     project = next(i for i in items if i["type"] == "text" and i["text"] == "Project:")
     lowest = min(i["at"][1] for i in items if i["type"] == "text" and i["at"][1] > project["at"][1] + 4)
