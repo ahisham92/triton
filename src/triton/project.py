@@ -920,15 +920,21 @@ class CombiWallInput(_Model):
         description="Office sheets: elastic, class 4 effective properties wherever d/t > 90ε², filled or "
         "not. EN 1993: plastic where filled (EN 1993-5 5.5.4(9)), shell buckling to EN 1993-1-6 where empty.",
     )
-    tube_forces: Literal["largest_together", "with_moment"] = Field(
-        "largest_together",
+    tube_forces: Literal["corresponding", "with_moment"] = Field(
+        "corresponding",
         title="Tube forces per zone",
-        description="Largest together: each zone is checked for its largest N, V and M at once, even "
-        "where they come from different results (safer). Each result: the zone's largest moment with the "
-        "N and V acting with it, as the office pipe sheet (Section 1: N 6,466 kN with M 3,930, while the "
-        "zone's largest compression, 9,433, is used only for column buckling). Every result is also "
-        "checked with its own N, V and M either way.",
+        description="Always corresponding values: each check takes one result's own N, V and M (one king "
+        "pile, level and combination), never each one's largest from different results. Corresponding: the "
+        "zone's sheet shows the result that governs. With moment: it shows the zone's largest moment with "
+        "its own N and V, as the office pipe sheet; every result is still checked.",
     )
+
+    @field_validator("tube_forces", mode="before")
+    @classmethod
+    def _no_largest_together(cls, v: Any) -> Any:
+        # Saved walls: the largest N, V and M together is gone (Ahmed, 2026-12-30: corresponding values).
+        return "corresponding" if v == "largest_together" else v
+
     corrosion_zones: list[CorrosionZone] = Field(
         default_factory=_office_tube_zones,
         title="Corrosion by zone",

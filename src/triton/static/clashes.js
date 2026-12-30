@@ -10,6 +10,7 @@ const COL = {
 };
 import { fieldHtml, statTiles, passMeter, tideDiagram } from "./look.js";
 import { guessKind, kindColor } from "./picker.js";
+import { barsView } from "./view3d.js";
 
 const SOL_ORDER = ["set_out", "rotate", "shift", "rotate_shift", "crank", "cut_trim", "cut"];
 
@@ -301,82 +302,37 @@ export async function renderClashes(host, h) {
       ${lvl(top, `top ${f3(L.sc.host.top_m)}`)}${lvl(0, `soffit ${f3(L.sc.host.soffit_m)}`)}</svg>`;
   }
 
-  // A small 3D view of the head's bars: drag to turn, wheel to zoom.
+  // A small 3D view of the head's bars: drag to turn, wheel or pinch to zoom, tap a bar for its name.
   function mount3d(canvas, L) {
     const segs = [];
-    const add = (a, b, col, w) => segs.push({ a, b, col, w });
+    const add = (a, b, color, size, tip) => segs.push({ a, b, color, size, tip });
+    const barTip = (b) => `Bar in ${b.along} direction${b.kind ? ` (${b.kind})` : ""}: Ø${b.phi}, ${Math.round(b.z)} mm above the soffit${b.bad ? ", clashes" : ""}`;
     const R = L.reach;
     for (const b of L.hbars) {
       if (b.kind === "link leg" || Math.abs(b.at) > R) continue;
       const lo = Math.max(b.lo ?? -R, -R);
       const hi = Math.min(b.hi ?? R, R);
       if (b.gone && !b.picked) continue;
-      if (b.along === "X") add([lo, b.at, b.z], [hi, b.at, b.z], barColor(b, L), b.phi);
-      else add([b.at, lo, b.z], [b.at, hi, b.z], barColor(b, L), b.phi);
+      if (b.along === "X") add([lo, b.at, b.z], [hi, b.at, b.z], barColor(b, L), b.phi, barTip(b));
+      else add([b.at, lo, b.z], [b.at, hi, b.z], barColor(b, L), b.phi, barTip(b));
     }
     for (const t of L.trim) {
-      if (t.along === "X") add([Math.max(t.lo, -R), t.at, t.z], [Math.min(t.hi, R), t.at, t.z], COL.trim, t.phi);
-      else add([t.at, Math.max(t.lo, -R), t.z], [t.at, Math.min(t.hi, R), t.z], COL.trim, t.phi);
+      if (t.along === "X") add([Math.max(t.lo, -R), t.at, t.z], [Math.min(t.hi, R), t.at, t.z], COL.trim, t.phi, `Trimming bar: Ø${t.phi}`);
+      else add([t.at, Math.max(t.lo, -R), t.z], [t.at, Math.min(t.hi, R), t.z], COL.trim, t.phi, `Trimming bar: Ø${t.phi}`);
     }
     const zs = L.hbars.map((b) => b.z);
     const [zlo, zhi] = zs.length ? [Math.min(...zs), Math.max(...zs)] : [60, L.depth - 60];
-    for (const g of L.legs) add([g.u, g.v, zlo], [g.u, g.v, zhi], g.bad ? COL.clash : COL.link, g.phi);
-    for (const g of L.punch) add([g.u, g.v, zlo], [g.u, g.v, zhi], g.bad ? COL.clash : COL.punch, g.phi);
+    for (const g of L.legs) add([g.u, g.v, zlo], [g.u, g.v, zhi], g.bad ? COL.clash : COL.link, g.phi, `Link leg: Ø${g.phi}${g.bad ? ", clashes" : ""}`);
+    for (const g of L.punch) add([g.u, g.v, zlo], [g.u, g.v, zhi], g.bad ? COL.clash : COL.punch, g.phi, `Punching link leg: Ø${g.phi}${g.bad ? ", clashes" : ""}`);
     for (const b of L.pile) {
       if (b.gone && !b.picked) continue;
       const col = b.picked ? COL.pick : b.bad ? COL.clash : COL.pile;
-      add([b.u, b.v, -600], [b.u, b.v, b.top], col, b.phi);
-      if (b.leg > 0) add([b.u, b.v, b.top], [b.u + b.leg * Math.cos(b.a), b.v + b.leg * Math.sin(b.a), b.top], col, b.phi);
+      const say = `Pile bar: Ø${b.phi}${b.bad ? ", clashes" : ""}`;
+      add([b.u, b.v, -600], [b.u, b.v, b.top], col, b.phi, say);
+      if (b.leg > 0) add([b.u, b.v, b.top], [b.u + b.leg * Math.cos(b.a), b.v + b.leg * Math.sin(b.a), b.top], col, b.phi, say);
     }
-    const box = [[-R, -R, 0], [R, -R, 0], [R, R, 0], [-R, R, 0]];
-    const cam = { yaw: -0.7, pitch: 0.55, zoom: 1 };
-    const ctx = canvas.getContext("2d");
-    const project = (p, w, h, k) => {
-      const [x, y, z] = [p[0], p[1], p[2] - L.depth / 2];
-      const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw), cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
-      const X = x * cy - y * sy;
-      const Y = x * sy + y * cy;
-      return [w / 2 + X * k, h / 2 - (z * cp - Y * sp) * k, Y * cp + z * sp];
-    };
-    const paint = () => {
-      const dpr = window.devicePixelRatio || 1;
-      const w = canvas.clientWidth || 500, h = canvas.clientHeight || 420;
-      canvas.width = w * dpr;
-      canvas.height = h * dpr;
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, w, h);
-      const k = (cam.zoom * 0.8 * Math.min(w, h)) / (2 * Math.max(R, L.depth + 600));
-      const soffit = box.map((p) => project(p, w, h, k));
-      ctx.beginPath();
-      soffit.forEach((p, i) => (i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])));
-      ctx.closePath();
-      ctx.fillStyle = COL.concrete;
-      ctx.fill();
-      const drawn = segs.map((s) => ({ s, a: project(s.a, w, h, k), b: project(s.b, w, h, k) }));
-      drawn.sort((p, q) => (p.a[2] + p.b[2]) - (q.a[2] + q.b[2]));
-      ctx.lineCap = "round";
-      for (const d of drawn) {
-        ctx.beginPath();
-        ctx.moveTo(d.a[0], d.a[1]);
-        ctx.lineTo(d.b[0], d.b[1]);
-        ctx.strokeStyle = d.s.col;
-        ctx.lineWidth = Math.max(1.2, d.s.w * k);
-        ctx.stroke();
-      }
-    };
-    let drag = null;
-    canvas.onpointerdown = (e) => { drag = [e.clientX, e.clientY]; canvas.setPointerCapture(e.pointerId); };
-    canvas.onpointermove = (e) => {
-      if (!drag) return;
-      cam.yaw += (e.clientX - drag[0]) * 0.01;
-      cam.pitch = Math.max(-1.5, Math.min(1.5, cam.pitch + (e.clientY - drag[1]) * 0.01));
-      drag = [e.clientX, e.clientY];
-      paint();
-    };
-    canvas.onpointerup = () => (drag = null);
-    canvas.onwheel = (e) => { e.preventDefault(); cam.zoom = Math.max(0.3, Math.min(8, cam.zoom * (e.deltaY < 0 ? 1.15 : 1 / 1.15))); paint(); };
-    paint();
-    new ResizeObserver(paint).observe(canvas);
+    barsView(canvas, segs, Math.max(R, L.depth / 2 + 300), [0, 0, L.depth / 2 - 100],
+      { pts: [[-R, -R, 0], [R, -R, 0], [R, R, 0], [-R, R, 0]], fill: "rgba(150,158,168,0.28)" });
   }
 
   const checksTable = (checks) => !checks?.length ? "" : `<div class="scroll"><table><thead><tr><th>Check</th><th class="num">Utilisation before</th><th class="num">after</th>
@@ -415,7 +371,7 @@ export async function renderClashes(host, h) {
       <div class="cl-views"><figure><figcaption>Plan${st.picking ? ": click bars to take them out" : ""}</figcaption>${planSvg(L)}</figure>
         <figure><figcaption>Section on X through the pile</figcaption>${sectionSvg(L, "X")}</figure>
         <figure><figcaption>Section on Y through the pile</figcaption>${sectionSvg(L, "Y")}</figure>
-        <figure><figcaption>3D (drag to turn, wheel to zoom)</figcaption><canvas class="cl-3d"></canvas></figure></div>
+        <figure><figcaption>3D (drag to turn, wheel or pinch to zoom, tap a bar to read it)</figcaption><canvas class="cl-3d"></canvas></figure></div>
       ${e.what?.length ? `<h3>What clashes</h3><div class="scroll"><table><thead><tr><th>Bars</th><th class="num">Pairs</th><th class="num">Overlapping</th><th class="num">Worst clear gap (mm)</th><th>Levels (m)</th></tr></thead><tbody>
         ${e.what.map((w) => `<tr><td>${esc(w.bars)}</td><td class="num">${w.pairs}</td><td class="num">${w.clash}</td><td class="num">${f1(w.worst_gap_mm)}</td><td>${w.levels_m.map((z) => fmt(z, 3)).join(", ")}</td></tr>`).join("")}</tbody></table></div>` : "<p>No pile bar clashes at this head.</p>"}
     </div>

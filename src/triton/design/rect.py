@@ -28,6 +28,7 @@ it compresses the top (sagging); M_h is positive when it compresses the +u side.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -276,3 +277,27 @@ class RectSection:
 
 def rect_laws(fck: float, gamma_c: float, gamma_s: float, alpha_cc: float, fyk: float, curve: str = "adsec"):
     return ConcreteLaw(fck, gamma_c, alpha_cc), SteelLaw.of(fyk, gamma_s, curve)
+
+
+TORSION_STEPS = 10
+
+
+def torsion_bending(
+    section_at: Callable[[float], RectSection],
+    share: np.ndarray,
+    n: np.ndarray,
+    mv: np.ndarray,
+    mh: np.ndarray,
+) -> tuple[np.ndarray, RectSection]:
+    """(utilisation of every result, the section of the governing one): each result in N and bending with
+    the bars its own torsion leaves, not the largest torsion anywhere. ``share``: the result's torsion steel
+    over the largest; ``section_at(k)``: the section with k times the largest taken out. Shares go up to the
+    next tenth, on the safe side."""
+    step = np.ceil(np.clip(share, 0.0, 1.0) * TORSION_STEPS - 1e-9) / TORSION_STEPS
+    u = np.zeros(len(n))
+    sections = {}
+    for k in np.unique(step):
+        at = step == k
+        sections[k] = section_at(float(k))
+        u[at] = sections[k].utilisation(n[at], mv[at], mh[at])
+    return u, sections[step[int(np.argmax(u))]] if len(u) else section_at(1.0)

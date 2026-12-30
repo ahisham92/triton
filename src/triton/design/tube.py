@@ -371,12 +371,14 @@ def _office(
     column: dict[str, Any],
     gamma_m0: float,
     gamma_m1: float,
-    forces_from: str = "largest_together",
+    forces_from: str = "corresponding",
+    _rows: np.ndarray | None = None,
 ) -> tuple[dict, dict, np.ndarray, np.ndarray, dict | None]:
-    """The office sheet per zone and its checks at every result. The sheet's forces per zone: its
-    largest N, V and M together ("largest_together"), or the result with the largest moment, with its
-    own N and V ("with_moment", as the office pipe sheet); the composite column takes the zone's largest
-    compression either way."""
+    """The office sheet per zone and its checks at every result, always with corresponding values: the
+    N, V and M of one result (one king pile, level and combination), never each one's largest from
+    different results (Ahmed, 2026-12-30). The sheet shows per zone the result that governs the checks
+    ("corresponding"), or the result with the largest moment ("with_moment", as the office pipe sheet);
+    column buckling takes that result's own N too."""
     top, toe = column["top"], column["toe"]
     segs = segments(zones, top, toe, column["filled_from"])
     zi = zone_index(zones, loads["Z"].to_numpy(float))
@@ -392,20 +394,28 @@ def _office(
     zs = loads["Z"].to_numpy(float)
     for j in range(len(segs)):
         k = seg_of == j
-        pick = lambda a, k=k: float(a[k].max()) if k.any() else 0.0  # noqa: E731
-        if forces_from == "with_moment" and k.any():
-            at = np.flatnonzero(k)[int(np.argmax(m[k]))]
-            own = {"N": max(-n[at], 0.0), "N_t": max(n[at], 0.0), "V": float(v[at]), "M": float(m[at])}
-        else:
-            own = {"N": max(pick(-n), 0.0), "N_t": max(pick(n), 0.0), "V": pick(v), "M": pick(m)}
-        forces.append({**own, "N_total": max(pick(-nt), 0.0)})
-        combos.append(str(loads["combination"].to_numpy()[k][np.argmax(m[k])]) if k.any() else "")
-        # Where the zone's largest moment is (which king pile and level), so the sheet's forces can be traced.
-        at = np.flatnonzero(k)[int(np.argmax(m[k]))] if k.any() else None
+        if not k.any():
+            forces.append({"N": 0.0, "N_t": 0.0, "V": 0.0, "M": 0.0, "N_total": 0.0})
+            combos.append("")
+            spots.append({"node": None, "z": None})
+            continue
+        # The zone's result: the one that governs its checks (second pass), else its largest moment.
+        at = int(_rows[j]) if _rows is not None and _rows[j] >= 0 else np.flatnonzero(k)[int(np.argmax(m[k]))]
+        forces.append(
+            {
+                "N": max(-n[at], 0.0),
+                "N_t": max(n[at], 0.0),
+                "V": float(v[at]),
+                "M": float(m[at]),
+                "N_total": max(-nt[at], 0.0),
+            }
+        )
+        combos.append(str(loads["combination"].to_numpy()[at]))
+        # Where that result is (which king pile and level), so the sheet's forces can be traced.
         spots.append(
             {
-                "node": None if at is None or nodes is None or pd.isna(nodes[at]) else int(nodes[at]),
-                "z": None if at is None else round(float(zs[at]), 2),
+                "node": None if nodes is None or pd.isna(nodes[at]) else int(nodes[at]),
+                "z": round(float(zs[at]), 2),
             }
         )
     firm = column.get("firm")
@@ -455,6 +465,14 @@ def _office(
     )
     u_more = stack.max(axis=0)
     why = names[stack.argmax(axis=0)]
+    if forces_from == "corresponding" and _rows is None:
+        # Second pass: each zone's sheet with the result that governs its checks.
+        worst = np.full(len(segs), -1)
+        for j in range(len(segs)):
+            k = np.flatnonzero(seg_of == j)
+            if len(k):
+                worst[j] = k[int(np.argmax(u_more[k]))]
+        return _office(zones, loads, column, gamma_m0, gamma_m1, forces_from, worst)
     j = max(range(len(cols)), key=lambda q: cols[q]["u"]) if cols else None
     governs = None
     if j is not None:
@@ -466,7 +484,7 @@ def _office(
             + (
                 "zone's largest moment with its own N and V, as the office sheet"
                 if forces_from == "with_moment"
-                else "zone's largest N, V and M together"
+                else "the zone's governing result, its own N, V and M"
             )
             + ")",
             "N": c["N"],
@@ -501,10 +519,11 @@ def check_tube(
     gamma_m0: float = GAMMA_M0,
     gamma_m1: float = GAMMA_M1,
     column: dict[str, Any] | None = None,
-    forces: str = "largest_together",
+    forces: str = "corresponding",
 ) -> dict[str, Any]:
     """Section checks per corrosion zone, and column buckling when ``column`` gives its inputs.
-    ``forces``: the office sheet's forces per zone, "largest_together" or "with_moment" (see _office)."""
+    ``forces``: the result the office sheet shows per zone, "corresponding" or "with_moment" (see
+    _office); every check takes one result's own N, V and M."""
     if isinstance(zones, Tube):
         zones = [(math.inf, -math.inf, zones)]
     notes = []
