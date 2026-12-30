@@ -272,15 +272,20 @@ def _search(
     laps = [zeros[i] if is_coupled[i] else _laps(settings, c, c) for i, c in enumerate(cages)]
     head_above = [tuple(max(0.0, round(x - into_slab, 3)) for x in anchorage(settings, c)) for c in cages]
     below = [[_fits_below(c, prev) for c in cages] for prev in cages]  # below[prev][c]
-    # by_p[p] = {cage index or None: (penalty, weight, previous state, run parts)}; the states at a
-    # level, in the order they were found.
-    by_p: dict[int, dict] = {0: {None: (0, 0.0, None, None)}}
+    # by_p[p] = {cage index or None: (penalty, weight, runs so far, previous state, run parts)}; the
+    # states at a level, in the order they were found. Runs decide between equal weights: a coupler
+    # joint adds no steel, so without them a cage could be cut in two, and coupled, for nothing.
+    by_p: dict[int, dict] = {0: {None: (0, 0.0, 0, None, None)}}
+
+    def rank(state: tuple) -> tuple:
+        return state[0], round(state[1], 6), state[2]
+
     frontier = [0]
     seen = {0}
     while frontier:
         p = min(frontier)
         frontier.remove(p)
-        for prev, (pen, w, _, _) in list(by_p.get(p, {}).items()):
+        for prev, (pen, w, count, _, _) in list(by_p.get(p, {}).items()):
             for ci in range(n):
                 if prev is not None and not below[prev][ci]:
                     continue
@@ -330,21 +335,22 @@ def _search(
                     weight = w + sum(m * b for m, b in zip(masses, bars, strict=True))
                     level = by_p.setdefault(e, {})
                     kept = level.get(ci)
-                    if kept is None or (penalty, weight) < kept[:2]:
+                    if kept is None or rank((penalty, weight, count + 1)) < rank(kept):
                         joint = "toe" if at_toe else "coupler" if is_coupled[ci] else pr.splice
-                        level[ci] = (penalty, weight, (p, prev), (top, bottom, ci, run_ext, joint, above))
+                        parts = (top, bottom, ci, run_ext, joint, above)
+                        level[ci] = (penalty, weight, count + 1, (p, prev), parts)
                     if e not in seen and not at_toe:
                         seen.add(e)
                         frontier.append(e)
-    ends = [(v[:2], ci) for ci, v in by_p.get(n_bands, {}).items()]
+    ends = [(rank(v), ci) for ci, v in by_p.get(n_bands, {}).items()]
     if not ends:
         return None
     key = (n_bands, min(ends)[1])
     runs = []
-    while by_p[key[0]][key[1]][3] is not None:
-        top, bottom, ci, run_ext, joint, above = by_p[key[0]][key[1]][3]
+    while by_p[key[0]][key[1]][4] is not None:
+        top, bottom, ci, run_ext, joint, above = by_p[key[0]][key[1]][4]
         runs.append(Run(top, bottom, cages[ci], run_ext, joint, above))
-        key = by_p[key[0]][key[1]][2]
+        key = by_p[key[0]][key[1]][3]
     return runs[::-1]
 
 

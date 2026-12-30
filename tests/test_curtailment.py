@@ -61,6 +61,14 @@ def test_couplers_have_no_laps():
     assert c["couplers"] == sum(r["cage"]["bar_count"] for r in c["runs"][:-1])
 
 
+def test_a_coupler_joint_only_where_the_cage_changes_or_the_bar_is_too_long():
+    # Coupler joints add no steel, so a cage cut in two weighs the same: the uncut one must win.
+    runs = design(splice="coupler")["curtailment"]["runs"]
+    for a, b in zip(runs, runs[1:], strict=False):
+        if a["cage"]["label"] == b["cage"]["label"]:
+            assert a["length_m"] + b["length_m"] + max(a["above_head_m"], default=0) > 12.0
+
+
 def test_no_curtailment_when_switched_off():
     assert design(curtail=False)["curtailment"] is None
 
