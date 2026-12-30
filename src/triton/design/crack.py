@@ -71,6 +71,34 @@ def crack_width(
     }
 
 
+def layers_in_reach(h: float, x: float, layers: list[tuple[float, float]]) -> tuple[float, float]:
+    """(effective depth, bar area) that go with a crack at a face whose bars lie in layers.
+
+    ``layers``: (distance from the face, area) of each, the outer one first. hc,ef = 2.5 (h - d) grows
+    with the centroid of the bars that count, and only bars inside hc,ef count (7.3.2(3), figure 7.1):
+    the outer layer to start with, then each further one the depth reaches."""
+    reach = 0.0
+    a, area = layers[0]
+    for _ in layers:
+        inside = [layers[0], *(q for q in layers[1:] if q[0] <= reach)]
+        area = sum(q[1] for q in inside)
+        a = sum(q[0] * q[1] for q in inside) / area if area > 0 else layers[0][0]
+        reach = min(2.5 * a, (h - x) / 3 if x > 0 else h / 2, h / 2)
+    inside = [layers[0], *(q for q in layers[1:] if q[0] <= reach)]
+    area = sum(q[1] for q in inside)
+    a = sum(q[0] * q[1] for q in inside) / area if area > 0 else layers[0][0]
+    return h - a, area
+
+
+def strain_shape(res: dict) -> float:
+    """k2 (7.13) from an elastic cracked section's face strains: 0.5 in bending, towards 1 as the whole
+    section comes into even tension."""
+    e = sorted((-res["eps_top"], -res["eps_bottom"]))
+    if res["x"] > 0 or e[1] <= 0:
+        return 0.5
+    return (e[1] + max(e[0], 0.0)) / (2 * e[1])
+
+
 def restraint_factor(length: float, height: float) -> float:
     """Edge restraint at the base (ACI 207.2R), from the length between joints and the height (m)."""
     r = length / height

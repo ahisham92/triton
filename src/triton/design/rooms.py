@@ -53,7 +53,7 @@ import pandas as pd
 
 from ..materials import REINFORCEMENT_GRADES, STEEL_DENSITY, concrete
 from ..project import BeamInput, BeamRoom, DesignSettings
-from .crack import crack_width
+from .crack import crack_width, layers_in_reach, strain_shape
 from .rect import Bars, RectSection
 
 GAMMA_G, GAMMA_Q, PSI2 = 1.35, 1.5, 0.6
@@ -681,7 +681,13 @@ def check_shape(ctx: Context, shape: Shape, room: BeamRoom) -> dict:
         "VRd_c_kN": round(float(vrdc_h[int(np.argmax(Vh))]), 1) if len(Vh) else None,
         "utilisation": round(float((Vh / np.maximum(vrdc_h, 1e-9)).max()), 3) if len(Vh) else 0.0,
     }
-    need_h = np.where(Vh > vrdc_h, Vh * 1e3 / (0.9 * d_h * fywd * 2.5), 0.0)  # mm² of leg per mm
+    fcd_h = 0.6 * (1 - conc.fck / 250) * pf.acc_other * conc.fck / pf.gamma_c
+    cot_h = pf.cot_max(n)
+    strut_h = lambda c: hz_t * 0.9 * d_h * fcd_h / (c + 1 / c) / 1e3  # noqa: E731 - VRd,max (6.9)
+    cot_h = np.where(Vh > strut_h(cot_h), 1.0, cot_h)
+    horizontal["VRd_max_kN"] = round(float(strut_h(1.0)), 1)
+    horizontal["crushed"] = bool(len(Vh) and float(Vh.max()) > float(strut_h(1.0)))
+    need_h = np.where(Vh > vrdc_h, Vh * 1e3 / (0.9 * d_h * fywd * cot_h), 0.0)  # mm² of leg per mm
     horizontal["legs_mm2_per_m"] = round(float(need_h.max()) * 1000) if len(need_h) else 0
 
     def weakened(bars: Bars) -> Bars:
@@ -718,49 +724,60 @@ def check_shape(ctx: Context, shape: Shape, room: BeamRoom) -> dict:
         wall_all = Bars.join(kept_top(), wall)
         for _, q in rows.iterrows():
             m = float(q["Mv"])
-            face = "bottom" if m >= 0 else "top"
+            main = "bottom" if m >= 0 else "top"
             res = sec.cracked(float(q["N"]), m, ctx.e_eff)
-            if face == "bottom":
-                sel = sec.bars.v < v0
-                grp = Bars.join(kept_bottom(), bottom_extra)
-                bw, phi = shape.b, ctx.bottom_phi
-                count = max(1, int(round((kept.v < v0).sum() / max(ctx.bottom_layers, 1))))
-                spacing = (shape.b - 2 * clear_edge - phi) / max(count - 1, 1)
-            else:
-                sel = sec.bars.v > 0
-                grp = wall_all
-                bw = shape.wall_sea + shape.wall_land
-                phi = (
-                    int(round(math.sqrt(4 * float(grp.area.max()) / math.pi)))
-                    if len(grp.area)
-                    else ctx.top_phi
+            # The whole depth in tension: the other face cracks too, and may hold fewer bars.
+            faces = [main] if res["x"] > 0 else [main, "top" if main == "bottom" else "bottom"]
+            for face in faces:
+                if face == "bottom":
+                    sel = sec.bars.v < v0
+                    grp = Bars.join(kept_bottom(), bottom_extra)
+                    bw, phi = shape.b, ctx.bottom_phi
+                    count = max(1, int(round((kept.v < v0).sum() / max(ctx.bottom_layers, 1))))
+                    spacing = (shape.b - 2 * clear_edge - phi) / max(count - 1, 1)
+                    deep = shape.h / 2 + grp.v
+                else:
+                    sel = sec.bars.v > 0
+                    grp = wall_all
+                    bw = shape.wall_sea + shape.wall_land
+                    phi = (
+                        int(round(math.sqrt(4 * float(grp.area.max()) / math.pi)))
+                        if len(grp.area)
+                        else ctx.top_phi
+                    )
+                    per_wall = max(1, wall_fit(shape, phi, clear_edge, min_clear))
+                    spacing = (min(w[1] for w in shape.walls()) - 2 * clear_edge - phi) / max(per_wall - 1, 1)
+                    deep = shape.h / 2 - grp.v
+                sig = float(-res["stress"][sel].min()) if sel.any() else 0.0
+                # The group's bars by their distance from the face: only those near it hold its crack.
+                layers = [
+                    (float(at), float(grp.area[np.isclose(deep.round(0), at)].sum()))
+                    for at in np.unique(deep.round(0))
+                ] or [(clear_edge + phi / 2, 0.0)]
+                d, area = layers_in_reach(shape.h, res["x"], layers)
+                c = crack_width(
+                    sig,
+                    h=shape.h,
+                    d=d,
+                    x=res["x"],
+                    b=bw,
+                    area=max(area, 1e-9),
+                    phi=phi,
+                    cover=clear_edge,
+                    spacing=max(spacing, phi),
+                    fctm=conc.fctm,
+                    ecm=conc.ecm,
+                    k2=strain_shape(res),
                 )
-                per_wall = max(1, wall_fit(shape, phi, clear_edge, min_clear))
-                spacing = (min(w[1] for w in shape.walls()) - 2 * clear_edge - phi) / max(per_wall - 1, 1)
-            sig = float(-res["stress"][sel].min()) if sel.any() else 0.0
-            d = shape.h - clear_edge - phi / 2
-            c = crack_width(
-                sig,
-                h=shape.h,
-                d=d,
-                x=res["x"],
-                b=bw,
-                area=float(grp.area.sum()),
-                phi=phi,
-                cover=clear_edge,
-                spacing=max(spacing, phi),
-                fctm=conc.fctm,
-                ecm=conc.ecm,
-            )
-            if face not in out or c["wk"] > out[face]["wk"]:
-                out[face] = {
-                    **c,
-                    "x_mm": round(res["x"]),
-                    "combination": q["combination"],
-                    "s": round(float(q["s"]), 2),
-                    "N_kN": round(float(q["N"]), 1),
-                    "M_kNm": round(m, 1),
-                }
+                if face not in out or c["wk"] > out[face]["wk"]:
+                    out[face] = {
+                        **c,
+                        "x_mm": round(res["x"]),
+                        "combination": q["combination"],
+                        "s": round(float(q["s"]), 2),
+                        "N_kN": round(float(q["N"]), 1),
+                        "M_kNm": round(m, 1),
+                    }
         return out
 
     def kept_top() -> Bars:
@@ -879,6 +896,8 @@ def check_shape(ctx: Context, shape: Shape, room: BeamRoom) -> dict:
     checks += [c["wk"] / c["limit"] for part in ("floor", "walls") for c in frame[part]["cracks"].values()]
     finite = [c for c in checks if c is not None]
     crushed = [k for k, s in shear.items() if s["crushed"]]
+    if horizontal["crushed"]:
+        crushed.append("floor and roof (horizontal shear)")
     if crushed:
         notes.append(
             f"The concrete crushes under shear and torsion in the {', '.join(crushed)}: thicker walls needed."
@@ -888,6 +907,7 @@ def check_shape(ctx: Context, shape: Shape, room: BeamRoom) -> dict:
     passed = (
         bending["passed"]
         and links_ok
+        and not horizontal["crushed"]
         and all(c["passed"] for c in crack_out.values())
         and frame["passed"]
         and status == "ok"

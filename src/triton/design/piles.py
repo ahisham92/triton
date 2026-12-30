@@ -769,6 +769,11 @@ def design_pile(
         failure = [f for f in failure if not f.startswith("It carries the loads")] + [
             f"QP crack width {cracks['wk_mm']:g} mm is over the {pile.crack_width_limit:g} mm limit."
         ]
+    if shear is not None and shear.get("passed") is False:
+        passed = False
+        text = "The links do not carry the shear: larger links, or a larger pile."
+        notes.append(text)
+        failure = [f for f in failure if not f.startswith("It carries the loads")] + [text]
     alternatives = [
         {
             **a.to_dict(),

@@ -139,12 +139,21 @@ def test_tensor_and_vector_turn():
 
 
 def plate(x, y):
-    # Hogging over the piles, sagging between, a twisting moment and shears: every component non-zero.
+    # Hogging over the piles, sagging between, a twisting moment, and the shears that go with them
+    # (Q13 = dM11/dx + dM12/dy, Q23 = dM22/dy + dM12/dx): every component non-zero.
     m = 300.0 * math.cos(math.pi * y / 4) - 150.0 * math.sin(math.pi * x / 8)
-    return [-50.0 + 3 * x, -80.0 + y, 12.0, 30.0 + y, 20.0 - x, m, 0.4 * m + 60.0, 25.0 + 2 * y]
+    q13 = -150.0 * math.pi / 8 * math.cos(math.pi * x / 8) + 2.0
+    q23 = -0.4 * 300.0 * math.pi / 4 * math.sin(math.pi * y / 4)
+    return [-50.0 + 3 * x, -80.0 + y, 12.0, q23, q13, m, 0.4 * m + 60.0, 25.0 + 2 * y]
 
 
-def berth():
+def loose_plate(x, y):
+    # As ``plate`` with shears that do not follow the moments.
+    n1, n2, q12, _, _, m11, m22, m12 = plate(x, y)
+    return [n1, n2, q12, 30.0 + y, 20.0 - x, m11, m22, m12]
+
+
+def berth(plate=plate):
     piles = [(-7.0, y) for y in (-6.0, -2.0, 2.0, 6.0)] + [(-3.5, y) for y in (-6.0, -2.0, 2.0, 6.0)]
     beam = dict(x_range=(-1.0, 1.0), y_range=(-8.0, 8.0), step=0.25)
     deck = dict(x_range=(-9.0, -1.0), y_range=(-8.0, 8.0), step=0.5)
@@ -498,13 +507,17 @@ def test_a_corner_notes_the_axes_it_cannot_confirm_instead_of_warning():
     from triton.axes import infer_axes
     from triton.issues import Severity
 
-    wb = berth()
+    wb = berth(loose_plate)
     _, straight = infer_axes(wb.elements())
     # The synthetic front beam's shears are too plain to read its axes: on a straight berth, a warning.
     assert [(i.severity, i.code) for i in straight] == [(Severity.WARNING, "axes_unclear")]
     found, issues = infer_axes(turn_workbook(wb, -25.0, where=lambda x, y: y >= 0).elements())
-    # At a corner it reads like the deck, so it takes the deck's axes, noted, and nothing is warned about.
-    assert [(i.severity, i.code, i.element) for i in issues] == [(Severity.INFO, "axes_corner", "Front Beam")]
+    # At a corner it reads like the deck, so it takes the deck's axes, noted and not warned about. Which way
+    # they point cannot be read from shears like these, and the inclined part depends on it: a warning.
+    assert [(i.severity, i.code, i.element) for i in issues] == [
+        (Severity.INFO, "axes_corner", "Front Beam"),
+        (Severity.WARNING, "plate_directions_unclear", None),
+    ]
     beam = next(a for a in found if a["element"] == "Front Beam")
     assert beam["clear"] and beam["local"] == next(a for a in found if a["element"] == "Deck")["local"]
 

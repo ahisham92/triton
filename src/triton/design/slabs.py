@@ -68,7 +68,16 @@ from . import ductility
 from . import slab_section as ss
 from . import voids as vd
 from .circular import SteelLaw
-from .crack import K1, K3, K4, KT, autogenous_shrinkage, restraint_crack, restraint_factor
+from .crack import (
+    K1,
+    K3,
+    K4,
+    KT,
+    autogenous_shrinkage,
+    layers_in_reach,
+    restraint_crack,
+    restraint_factor,
+)
 from .governing import crack_terms
 from .tension import slab_tension
 
@@ -1459,10 +1468,11 @@ def _punching(
     settings: DesignSettings,
     rho_at,
     conc,
-    cover: float,
+    loss_at,
     beams: list[dict],
 ) -> list[dict]:
-    """6.4 punching at each pile head, each with the slab thickness at that pile (see ``punching_depth``)."""
+    """6.4 punching at each pile head, each with the slab thickness at that pile (see ``punching_depth``).
+    ``loss_at(x, y, face)``: thickness less effective depth there, the mean of the X and Y bars (6.32)."""
     pf = settings.partial_factors
     fck = conc.fck
     fcd = pf.acc_other * fck / pf.gamma_c
@@ -1480,20 +1490,21 @@ def _punching(
     out = []
     for (pile, x, y), rows in sorted(by_pile.items(), key=lambda kv: (kv[0][0], kv[0][2], kv[0][1])):
         h, h_from = punching_depth(slab, x, y)
-        d = h - cover - 20  # to the mean of the two layers of Ø20
-        k = min(1 + math.sqrt(200 / d), 2.0)
-        v_min = 0.035 * k**1.5 * math.sqrt(fck)
         D = rows[0]["D"]
         u0 = math.pi * D
-        u1 = math.pi * (D + 4 * d)
         worst = None
         for r in rows:
             v = abs(r["N"])
             if v <= 0:
                 continue
+            face = "top" if r["N"] >= 0 else "bottom"  # a pile pushing up: the top is in tension
+            loss = loss_at(x, y, face)
+            d = float(round(h - loss))
+            k = min(1 + math.sqrt(200 / d), 2.0)
+            v_min = 0.035 * k**1.5 * math.sqrt(fck)
+            u1 = math.pi * (D + 4 * d)
             e = r["M"] / v * 1000  # mm
             beta = 1 + 0.6 * math.pi * e / (D + 4 * d)
-            face = "top" if r["N"] >= 0 else "bottom"  # a pile pushing up: the top is in tension
             rho = min(rho_at(x, y, face), 0.02)
             vrdc = max(0.18 / pf.gamma_c * k * (100 * rho * fck) ** (1 / 3), v_min)
             ved = beta * v * 1e3 / (u1 * d)
@@ -1527,9 +1538,12 @@ def _punching(
                     "_beta": beta,
                     "_vrdc": vrdc,
                     "_e": e,
+                    "_d": d,
                 }
         if worst is None:
             continue
+        d = worst["_d"]
+        u1 = math.pi * (D + 4 * d)
         worst["r_u1_mm"] = round(D / 2 + 2 * d)
         needs = worst["vEd_MPa"] > worst["vRd_c_MPa"]
         worst["needs_reinforcement"] = bool(needs)
@@ -1546,11 +1560,17 @@ def _punching(
             u_out = worst["_beta"] * worst["_v"] * 1e3 / (worst["_vrdc"] * d)
             r_out = u_out / math.pi / 2 - D / 2  # from the pile face
             perimeters = max(2, math.ceil((r_out - 1.5 * d) / sr) + 1)
+            # The least steel of 9.4.3(2), 1.5 Asw / (sr st) >= 0.08 sqrt(fck) / fyk, round the outermost
+            # perimeter: the legs of each perimeter share its length.
+            u_last = 2 * math.pi * (D / 2 + 0.5 * d + (perimeters - 1) * sr)
+            fyk = REINFORCEMENT_GRADES[settings.reinforcement.grade]
+            asw_min = 0.08 * math.sqrt(fck) / fyk * sr * u_last / 1.5
             worst |= {
                 "utilisation_with_links": round(
                     max(worst["vEd_face_MPa"] / worst["vRd_max_MPa"], worst["kmax_ratio"]), 3
                 ),
-                "asw_mm2_per_perimeter": round(asw),
+                "asw_mm2_per_perimeter": round(max(asw, asw_min)),
+                "asw_min_mm2_per_perimeter": round(asw_min),
                 "radial_spacing_mm": round(sr),
                 "u_out_mm": round(u_out),
                 "perimeters": perimeters,
@@ -1559,8 +1579,8 @@ def _punching(
                 "link_radii_mm": [round(D / 2 + 0.5 * d + i * sr) for i in range(perimeters)],
             }
         if not worst["passed"]:
-            worst["fix"] = _punching_fix(worst, h, D, cover, fck, fcd, nu, pf)
-        for k_ in ("_v", "_beta", "_vrdc", "_e"):
+            worst["fix"] = _punching_fix(worst, h, D, h - d, fck, fcd, nu, pf)
+        for k_ in ("_v", "_beta", "_vrdc", "_e", "_d"):
             worst.pop(k_)
         out.append(worst)
     return out
@@ -1586,6 +1606,7 @@ _PUNCH_DESIGN = (
     "kmax_ratio",
     "utilisation_with_links",
     "asw_mm2_per_perimeter",
+    "asw_min_mm2_per_perimeter",
     "radial_spacing_mm",
     "u_out_mm",
     "perimeters",
@@ -1644,6 +1665,7 @@ def unify_punching(heads: list[dict], per: str = "type") -> tuple[list[dict], li
             design |= {
                 "perimeters": n,
                 "asw_mm2_per_perimeter": max(q["asw_mm2_per_perimeter"] for q in linked),
+                "asw_min_mm2_per_perimeter": max(q.get("asw_min_mm2_per_perimeter", 0) for q in linked),
                 "utilisation_with_links": max(q.get("utilisation_with_links", 0.0) for q in linked),
                 "utilisation": max(q.get("utilisation_with_links", 0.0) for q in linked),
                 "link_radii_mm": [round(first + i * sr) for i in range(n)],
@@ -1685,7 +1707,7 @@ def unify_punching(heads: list[dict], per: str = "type") -> tuple[list[dict], li
 
 
 def _punching_fix(
-    w: dict, h: float, D: float, cover: float, fck: float, fcd: float, nu: float, pf: PartialFactors
+    w: dict, h: float, D: float, loss: float, fck: float, fcd: float, nu: float, pf: PartialFactors
 ) -> dict:
     """What would make a failing pile head pass: more steel on the tension face (so links can take the
     rest, up to kmax·vRd,c), or a thicker slab at the pile, with and without links. Same V and e."""
@@ -1693,7 +1715,7 @@ def _punching_fix(
     gc, kmax = pf.gamma_c, pf.punch_kmax
 
     def at(hh: float, rr: float) -> tuple[float, float, float]:
-        d = hh - cover - 20
+        d = hh - loss
         k = min(1 + math.sqrt(200 / d), 2.0)
         vrdc = max(0.18 / gc * k * (100 * min(rr, 0.02) * fck) ** (1 / 3), 0.035 * k**1.5 * math.sqrt(fck))
         u1 = math.pi * (D + 4 * d)
@@ -1703,7 +1725,7 @@ def _punching_fix(
         return ved / vrdc, ved / (kmax * vrdc), face
 
     out: dict = {}
-    d = h - cover - 20
+    d = h - loss
     k = min(1 + math.sqrt(200 / d), 2.0)
     need = w["vEd_MPa"] / kmax / (0.18 / gc * k)
     rho_req = need**3 / (100 * fck)
@@ -1860,9 +1882,13 @@ def _punching_bars(punch, punch_types, slab, settings, layers, strip_rows, as_at
 # --- Restraint --------------------------------------------------------------------------------------
 
 
-def slab_restraint(o, face, direction, covers, h, settings, conc, R) -> dict:
+def slab_restraint(o, face, direction, covers, h, settings, conc, R, under=None, layers=None) -> dict:
+    """The restraint crack width of option ``o`` at a face. ``under``: how much deeper the Y bars sit, the
+    X bars' Ø (their own when it is not known yet); ``layers``: the option's (depth from the face, mm²/m)
+    by layer, outermost first, of which only those within hc,ef hold the crack."""
     cr = settings.cracking
-    c = covers[face] + (o[1] if direction == "y" else 0)
+    c = covers[face] + ((o[1] if under is None else under) if direction == "y" else 0)
+    d, area = layers_in_reach(h, 0.0, layers or [(c + o[1] / 2, o[0])])
     return restraint_crack(
         restraint=R * cr.creep_factor,
         t1=cr.early_age_drop,
@@ -1871,22 +1897,14 @@ def slab_restraint(o, face, direction, covers, h, settings, conc, R) -> dict:
         eps_ca=autogenous_shrinkage(conc.fck),
         fctm=conc.fctm,
         ecm=conc.ecm,
-        area=o[0],
+        area=area,
         b=1000,
-        hc=min(2.5 * (c + o[1] / 2), h / 2),
+        hc=min(2.5 * (h - d), h / 2),
         phi=o[1],
         cover=c,
         spacing=o[2],
         member=h,
     )
-
-
-def restraint_floor(options, face, direction, covers, limits, h, slab, settings, conc, R) -> int:
-    """The least option whose restraint crack width meets the face's limit."""
-    for i, o in enumerate(options):
-        if slab_restraint(o, face, direction, covers, h, settings, conc, R)["wk"] <= limits[face] + 1e-9:
-            return i
-    return len(options) - 1
 
 
 # --- Slab design ----------------------------------------------------------------------------------
@@ -2319,7 +2337,7 @@ def design_slab(
         under = y_under(face, f) if direction == "y" else 0
         if len(o) > 4:  # the user's layers: their centroid
             return h - o[4] - under
-        return h - covers[face] - f / 2 - under - (o[3] - 1) * (f + 25) / 2
+        return h - covers[face] - f / 2 - under - (o[3] - 1) * (f + max(25.0, f)) / 2
 
     opt_parts: dict[tuple, tuple] = {}  # option -> (mesh, bar layers), for its layers of bars
 
@@ -2346,6 +2364,14 @@ def design_slab(
             )
             for r in lay
         ]
+
+    def rest_crack(o: tuple, face: str, direction: str) -> dict:
+        """``slab_restraint`` of an option, with its layers of bars where they lie."""
+        mesh, spec = opt_parts.get(o, (o, []))
+        under = y_under(face, o[1]) if direction == "y" else 0.0
+        lay = bar_layers(tuple(mesh[:4]), spec, covers[face], under)
+        rows = [(r["from_face_mm"], r["_area"]) for r in lay]
+        return slab_restraint(o, face, direction, covers, h, settings, conc, R, under, rows)
 
     def other_min(face: str, direction: str, hh: float = h) -> list[tuple[float, float]]:
         """The other face's minimum steel, at its depth from this face's compressed side: at least that
@@ -2566,13 +2592,7 @@ def design_slab(
                 ok &= crack_ok
                 within &= crack_aim
             if design_rest and direction == rest_dir:
-                rest = np.array(
-                    [
-                        slab_restraint(o, face, direction, covers, h, settings, conc, R)["wk"]
-                        <= limits[face] + 1e-9
-                        for o in opts
-                    ]
-                )
+                rest = np.array([rest_crack(o, face, direction)["wk"] <= limits[face] + 1e-9 for o in opts])
             else:
                 rest = np.ones(len(opts), bool)
             ok &= rest[None, :]
@@ -3110,6 +3130,7 @@ def design_slab(
                 "i": cell["i"],
                 "j": cell["j"],
                 "a": prov,
+                "d": np.asarray(d_all, float)[np.asarray(chosen, int)],
                 "used": ratio,  # bending steel needed over provided; cracking can need more
                 "crack": crack_u,
             }
@@ -3136,6 +3157,11 @@ def design_slab(
         for layer, pc in per_cell.items()
     }
 
+    deep_at = {
+        layer: {(int(i), int(j)): float(d) for i, j, d in zip(pc["i"], pc["j"], pc["d"], strict=True)}
+        for layer, pc in per_cell.items()
+    }
+
     # Bars added over pile heads for punching: (x, y, face) -> mm²/m added along x and along y.
     punch_extra: dict[tuple[float, float, str], dict[str, float]] = {}
 
@@ -3144,23 +3170,50 @@ def design_slab(
         lay = layers[f"{face}_{direction}"]
         return prov_at[f"{face}_{direction}"].get((i, j), lay["basic"]["as_mm2_per_m"])
 
+    def d_bars(x: float, y: float, face: str, direction: str) -> float:
+        """Depth to the centroid of the bars of one direction there, in the slab thickness."""
+        i, j = (int(v[0]) for v in _cells(np.array([x]), np.array([y]), x0, y0, size))
+        layer = f"{face}_{direction}"
+        return deep_at[layer].get((i, j), layers[layer]["d_mm"])
+
+    def depth_at(x: float, y: float, face: str) -> float:
+        """The mean effective depth of the X and Y bars of a face there (6.32), from the bars as chosen."""
+        return (d_bars(x, y, face, "x") + d_bars(x, y, face, "y")) / 2
+
     def rho_at(x: float, y: float, face: str) -> float:
         extra = punch_extra.get((round(x, 2), round(y, 2), face), {})
         vals = []
         for direction in ("x", "y"):
             a = as_at(x, y, face, direction) + extra.get(direction, 0.0)
-            vals.append(a / (1000 * layers[f"{face}_{direction}"]["d_mm"]))
+            vals.append(a / (1000 * d_bars(x, y, face, direction)))
         return math.sqrt(vals[0] * vals[1])
 
     # Shear per metre.
     pf = settings.partial_factors
-    dv = (h - max(covers.values()) - 20) / 1000 * (2 if settings.shear_check_distance == "2d" else 1)
+    d_least = min((layers[f"{f}_x"]["d_mm"] + layers[f"{f}_y"]["d_mm"]) / 2 for f in ("bottom", "top"))
+    dv = d_least / 1000 * (2 if settings.shear_check_distance == "2d" else 1)
     # Within 2d of a pile face the punching check (6.4) governs, so one-way shear starts there at the least.
-    sh = uls[outside(uls, max(dv, 2 * (h - max(covers.values()) - 20) / 1000))].reset_index(drop=True)
+    sh = uls[outside(uls, max(dv, 2 * d_least / 1000))].reset_index(drop=True)
     short_links = 0
     shear = {"cells_needing_links": 0, "utilisation": 0.0, "passed": True, "links": []}
     if len(sh):
-        d_s = h - max(covers.values()) - 20
+        # Each result's own slab thickness (stations of a sloped slab) and effective depth: the shallower
+        # face's bars there, X and Y averaged.
+        h_n = np.full(len(sh), float(h))
+        if h_st:
+            h_n = np.array([h_of(k_) for k_ in locate(frame, sh[ax].to_numpy(), sh[cx].to_numpy())["st"]])
+        si, sj = _cells(sh["X"].to_numpy(), sh["Y"].to_numpy(), x0, y0, size)
+        by_cell: dict[tuple[int, int], tuple[float, float]] = {}
+        for i_, j_, x_, y_ in zip(si.tolist(), sj.tolist(), sh["X"], sh["Y"], strict=True):
+            if (i_, j_) not in by_cell:
+                at_ = (float(x_), float(y_))
+                by_cell[i_, j_] = (
+                    min(depth_at(*at_, "bottom"), depth_at(*at_, "top")),
+                    min(rho_at(*at_, "bottom"), rho_at(*at_, "top")),
+                )
+        d_s, rho = np.array([by_cell[c_] for c_ in zip(si.tolist(), sj.tolist(), strict=True)]).T
+        d_s = d_s + h_n - h
+        rho = rho * (d_s - h_n + h) / d_s
         vx, vy = sh["Vx"].to_numpy(), sh["Vy"].to_numpy()
         v = np.hypot(vx, vy)
         # Each shear with the axial force in its own direction (Q13 with N1, Q23 with N2): the axial
@@ -3168,15 +3221,8 @@ def design_slab(
         c2 = np.where(v > 0, (vx / np.where(v > 0, v, 1.0)) ** 2, 1.0)
         ncp = sh["Nx"].to_numpy() * c2 + sh["Ny"].to_numpy() * (1 - c2)
         fcd = pf.acc_other * conc.fck / pf.gamma_c
-        sigma = np.minimum(ncp * 1e3 / (1000 * h), 0.2 * fcd)
-        k = min(1 + math.sqrt(200 / d_s), 2.0)
-        si, sj = _cells(sh["X"].to_numpy(), sh["Y"].to_numpy(), x0, y0, size)
-        rho = np.array(
-            [
-                min(rho_at(float(x), float(y), "bottom"), rho_at(float(x), float(y), "top"))
-                for x, y in zip(sh["X"], sh["Y"], strict=True)
-            ]
-        )
+        sigma = np.minimum(ncp * 1e3 / (1000 * h_n), 0.2 * fcd)
+        k = np.minimum(1 + np.sqrt(200 / d_s), 2.0)
         vrdc = (
             np.maximum(
                 0.18 / pf.gamma_c * k * (100 * np.minimum(rho, 0.02) * conc.fck) ** (1 / 3),
@@ -3215,7 +3261,7 @@ def design_slab(
             pd.DataFrame({"i": si, "j": sj, "need": need, "asw": asw, "void": vm_s}).groupby(["i", "j"]).max()
         )
         cells = cells[cells["need"]].reset_index()
-        s_max = min(0.75 * d_s, 600.0)
+        s_max = min(0.75 * float(d_s.min()), 600.0)
         # Links hook round the bottom mesh bars, so they sit at the mesh spacing (or every second bar):
         # across X at the spacing of the bars along Y, across Y at the spacing of the bars along X.
         sx_mesh = layers["bottom_y"]["basic"]["spacing_mm"]
@@ -3267,10 +3313,10 @@ def design_slab(
                         sx_, sy_ = (sa, sv) if vlay["along"] == "X" else (sv, sa)
                         v_opts.append((a_, phi, sx_, sy_))
             v_opts.sort()
-            if sv > 1.5 * d_s:
+            if sv > 1.5 * float(d_s.min()):
                 notes.append(
                     f"Voids: links at the void spacing ({sv:g} mm) are further apart across the slab than "
-                    f"1.5d ({1.5 * d_s:.0f} mm, EN 1992-1-1 9.3.2(4))."
+                    f"1.5d ({1.5 * float(d_s.min()):.0f} mm, EN 1992-1-1 9.3.2(4))."
                 )
             per = "2 legs per web" if legs == 2 else "1 leg per web"
             v_label = ["no links"] + [f"Ø{o[1]} @ {o[2]:g} × {o[3]:g}, {per}" for o in v_opts[1:]]
@@ -3414,7 +3460,8 @@ def design_slab(
 
     def run_punching() -> tuple[list[dict], list[dict]]:
         return unify_punching(
-            punching(heads, slab_p, settings, rho_at, conc, max(covers.values()), beams), slab.punching_per
+            punching(heads, slab_p, settings, rho_at, conc, lambda x, y, f: h - depth_at(x, y, f), beams),
+            slab.punching_per,
         )
 
     punch, punch_types = run_punching()
@@ -3468,16 +3515,7 @@ def design_slab(
         if direction != rest_dir or slab.restraint_check == "off":
             continue
         b = layers[layer]["basic"]
-        res = slab_restraint(
-            (b["as_mm2_per_m"], b["phi"], b["spacing_mm"], b["layers"]),
-            face,
-            direction,
-            covers,
-            h,
-            settings,
-            conc,
-            R,
-        )
+        res = rest_crack((b["as_mm2_per_m"], b["phi"], b["spacing_mm"], b["layers"]), face, direction)
         res["limit"] = limits[face]
         res["passed"] = res["wk"] <= limits[face] + 1e-9
         rest[layer] = res

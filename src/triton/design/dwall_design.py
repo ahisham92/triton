@@ -77,7 +77,8 @@ def _frame(
             continue
         if top is not None:
             f = f[f["Z"] <= top + 1e-6]
-        f = f.drop_duplicates([c for c in ("Node", "X", "Y", "Z") if c in f.columns])
+        # A node where two plates meet has a value from each: only rows that are the same throughout go.
+        f = f.drop_duplicates()
         col = _columns(f)
         parts.append(
             pd.DataFrame(
@@ -162,7 +163,7 @@ class _Ctx:
         for o in self.v_opts:
             d = _depth(self.h, self.cover, phi_h, o, self.clear)
             need = self.need(uls_m, uls_n, d)
-            least = max(need, self.as_min(d), 0.0005 * 1000 * self.h, floor)
+            least = max(need, self.as_min(d), 0.001 * 1000 * self.h, floor)  # 9.6.2(1), half a face
             if o[0] < least - 1e-6:
                 continue
             wk = self._wk(qp_m, qp_n, o, d, phi_h)
@@ -175,7 +176,13 @@ class _Ctx:
             o = max(self.v_opts, key=lambda x: x[0])
             d = _depth(self.h, self.cover, phi_h, o, self.clear)
             need = self.need(uls_m, uls_n, d)
-            chosen = (o, d, need, max(need, self.as_min(d)), self._wk(qp_m, qp_n, o, d, phi_h))
+            chosen = (
+                o,
+                d,
+                need,
+                max(need, self.as_min(d), 0.001 * 1000 * self.h),
+                self._wk(qp_m, qp_n, o, d, phi_h),
+            )
         o, d, need, least, wk = chosen
         return {
             "bars": label(o),
@@ -193,8 +200,8 @@ class _Ctx:
         }
 
     def _wk(self, m, n, o, d, phi_h) -> float:
-        if not len(m) or float(np.max(m)) <= 0:
-            return 0.0
+        if not len(m) or (float(np.max(m)) <= 0 and float(np.min(n)) >= 0):
+            return 0.0  # never in tension on this face
         c = self.cover + phi_h
         return float(np.max(crack_widths(m, n, o[0], o[1], o[2], self.h, d, c, self.conc, self.e_eff)))
 
@@ -213,15 +220,19 @@ class _Ctx:
             break
         if chosen is None:
             o = max(self.h_opts, key=lambda x: x[0])
-            chosen = (o, 0.0, 0.0, False)
+            d = self.h - self.cover - o[1] / 2
+            need, wk = self.need(uls_m, uls_n, d), self._wk(qp_m, qp_n, o, d, 0.0)
+            chosen = (o, need, wk, False)
         o, need, wk, ok = chosen
         return {
             "bars": label(o),
             "phi": o[1],
             "spacing": o[2],
             "area_mm2_per_m": round(o[0]),
+            "need_mm2_per_m": round(need),  # for M and N; the next one is not less than the minimum
             "required_mm2_per_m": round(max(need, floor)),
             "wk_mm": round(wk, 3),
+            "wk_limit_mm": self.limits[face],
             "found": ok,
         }
 
@@ -353,9 +364,16 @@ def _zone(ctx: _Ctx, uls: pd.DataFrame, qp: pd.DataFrame, phi_h: float) -> dict:
         "shear": shear["util"],
         "crack_front": round(faces["front"]["wk_mm"] / ctx.limits["front"], 3),
         "crack_back": round(faces["back"]["wk_mm"] / ctx.limits["back"], 3),
+        "horizontal": round(
+            max(
+                max(q["need_mm2_per_m"] / q["area_mm2_per_m"], q["wk_mm"] / ctx.limits[face])
+                for face, q in horiz.items()
+            ),
+            3,
+        ),
     }
     uf = min(max(util.values()), 99.0)
-    if not all(f["found"] for f in faces.values()):
+    if not all(f["found"] for f in (*faces.values(), *horiz.values())):
         uf = max(uf, 1.01)
     gi = int(np.argmax(util_m)) if len(util_m) else None
     return {
@@ -609,6 +627,11 @@ def design_diaphragm_wall(
             "No vertical bars on the list carry the moment or keep the crack width at some level: the "
             "heaviest are shown and flagged. A thicker wall, bigger bars or more layers."
         )
+    if any(not z["horizontal"][f]["found"] for z in zones for f in FACES):
+        notes.append(
+            "No horizontal bars on the list carry the horizontal moment and force or keep the crack width "
+            "at some level: the heaviest are shown and flagged. A thicker wall, or bigger or closer bars."
+        )
     crush = [z for z in zones if (z["shear"]["links"] or {}).get("crushes")]
     if crush:
         notes.append(
@@ -680,4 +703,5 @@ CHECK_TITLES = {
     "shear": "Shear",
     "crack_front": "Crack width, front face",
     "crack_back": "Crack width, back face",
+    "horizontal": "Horizontal bars (strength and crack width)",
 }

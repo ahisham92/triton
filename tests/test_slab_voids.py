@@ -76,11 +76,14 @@ def test_deck_with_voids_shear_in_the_webs_and_solid_over_the_piles():
     assert d["steel"]["kg_per_m3"] > solid["steel"]["kg_per_m3"]
     g = d["shear"]["governing"]
     assert g["in_voided_slab"] and g["VRd_max_kN_per_m"] == pytest.approx(
-        solid["shear"]["governing"]["VRd_max_kN_per_m"] * 200 / 700, rel=1e-3
+        solid["shear"]["governing"]["VRd_max_kN_per_m"] * 200 / 700,
+        rel=1e-2,  # the bars there set d
     )
     (p,), (p0,) = d["punching"], solid["punching"]
     # The voids stop short of the pile: punching is the solid slab's.
-    assert p["u1_mm"] == p0["u1_mm"] and p["utilisation"] == p0["utilisation"]
+    # (with the depth to its own bars, which can differ by a size).
+    assert p["u1_mm"] == pytest.approx(p0["u1_mm"], rel=5e-3)
+    assert p["utilisation"] == pytest.approx(p0["utilisation"], abs=0.01)
     assert not v["left_out"] and v["solid_round_piles_m"] == 0.15
     assert any(n.startswith("Voids:") for n in d["notes"])
 
@@ -122,7 +125,8 @@ def test_voids_can_be_left_out_along_the_pile_lines_instead():
     # Stopping short: no void within 150 mm of the 1.2 m pile's face, voids beyond it.
     assert not vd.mask(lay, np.array([-4.0]), np.array([0.6]))[0]
     assert vd.mask(lay, np.array([-6.8]), np.array([3.0]))[0]
-    assert out["punching"][0]["utilisation"] == stop["punching"][0]["utilisation"]
+    # The same solid slab over the pile; the bars there, and with them d, can differ by a size.
+    assert out["punching"][0]["utilisation"] == pytest.approx(stop["punching"][0]["utilisation"], abs=0.01)
 
 
 def test_link_quantities_count_the_voided_and_solid_parts_once():
