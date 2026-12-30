@@ -618,6 +618,7 @@ const PRICE_PAGES = [
   { title: "Rates", intro: "Unit rates for concrete, reinforcement and structural steel, in the project's currency.", keys: ["currency", "currency_default", "concrete_slab", "concrete_beams", "concrete_infill", "rebar", "steel"] },
   { title: "Steel sections", intro: "Sheet piles, tubes and other steel priced by weight or length.", keys: ["steel_elements"] },
   { title: "Bored piles", intro: "Piles priced per linear metre with their reinforcement.", keys: ["piles"] },
+  { title: "Embodied carbon", intro: "Carbon factors for the materials. Fill them in to see tonnes of CO₂e beside the cost; they change no design.", keys: ["carbon"] },
 ];
 const DRAWING_PAGES = [
   { title: "Bars", intro: "The layer, line style and family type each bar diameter is drawn with.", keys: ["bars"] },
@@ -1019,7 +1020,7 @@ function renderField(obj, key, prop, inner, nullable, path) {
     // e.g. the rows allowed in a pile cage
     f.classList.add("full");
     f.innerHTML = `<label>${esc(title)}</label><div class="checks">${inner.items.enum
-      .map((o) => `<label><input type="checkbox" value="${o}" ${value.includes(o) ? "checked" : ""}> ${esc(optionLabel(key, o))}</label>`)
+      .map((o) => `<label><input type="checkbox" value="${o}" ${value.includes(o) ? "checked" : ""}> ${key === "main_bars" ? `Ø${o}` : esc(optionLabel(key, o))}</label>`)
       .join("")}</div>${hint}`;
     f.querySelectorAll("input").forEach(
       (c) =>
@@ -4514,6 +4515,9 @@ function costSummaryHtml(c, cur) {
     { label: "Concrete", value: `${fmt(t.concrete_m3, 0)} m³`, color: "#8c877c", sub: `${fmt(c.per_m.concrete_m3, 2)} m³/m` },
     { label: "Reinforcement", value: `${fmt(t.rebar_t, 1)} t`, color: "#c2477d", sub: `${fmt(c.per_m.rebar_t, 3)} t/m` },
     { label: "Structural steel", value: `${fmt(t.steel_t, 1)} t`, color: "#1e8fc0", sub: `${fmt(c.per_m.steel_t, 3)} t/m` },
+    // Only once a carbon factor is given on the Project tab.
+    ...(c.carbon ? [{ label: "Embodied carbon", value: `${fmt(t.carbon_t, 0)} tCO₂e`, color: "#3f7d4e", tone: c.carbon.missing.length ? "warn" : "",
+      sub: c.carbon.missing.length ? "factors missing" : `${fmt(c.per_m.carbon_t, 2)} t/m` }] : []),
   ])}${split}`;
 }
 
@@ -4636,6 +4640,7 @@ async function renderCostingTab(host) {
         ${line("Concrete (m³/m)", (c) => fmt(c ? c.per_m.concrete_m3 : T.berth_length_m ? T.concrete_m3 / T.berth_length_m : null, 2))}
         ${line("Reinforcement (t/m)", (c) => fmt(c ? c.per_m.rebar_t : T.berth_length_m ? T.rebar_t / T.berth_length_m : null, 3))}
         ${line("Structural steel (t/m)", (c) => fmt(c ? c.per_m.steel_t : T.berth_length_m ? T.steel_t / T.berth_length_m : null, 3))}
+        ${costed.some((c) => c.carbon) ? line("Embodied carbon (tCO₂e/m)", (c) => (c ? (c.carbon ? fmt(c.per_m.carbon_t, 2) : "–") : "")) : ""}
         ${line("Prices complete", (c) => ((c ? c.totals.complete : T.complete) ? "Yes" : "No"))}
         </table></div>${best && costed.length > 1 ? `<p class="status">Lowest cost per metre: ${esc(best.section)}.</p>` : ""}`
       : "";

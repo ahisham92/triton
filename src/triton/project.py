@@ -545,6 +545,18 @@ _PROJECT_GRADE = "Empty: the project grade from Design settings."
 _PROJECT_VALUE = "Empty: the project value from Design settings (Covers and corrosion)."
 
 
+MainBar = Literal[10, 12, 14, 16, 20, 25, 28, 32, 40]
+_TARGET = (
+    "Below 1.0 keeps spare capacity: the main bars are chosen so bending, axial force and crack width "
+    "stay at or below it, e.g. 0.95 for 5% spare. Links and punching are still designed to 1.0, bars "
+    "you set yourself are checked against 1.0, and an element passes at 1.0 as before."
+)
+_MAIN_BARS = (
+    "Tick the sizes this element may use, e.g. only 25 and 32. None ticked: the project's bars "
+    "(Design settings)."
+)
+
+
 class _ConcreteSection(_Model):
     concrete: ConcreteGrade | None = Field(None, title="Concrete grade", description=_PROJECT_GRADE)
     crack_width_limit: float = _mm(
@@ -664,6 +676,19 @@ _JOINTS = (
 
 class PileInput(_ConcreteSection):
     kind: Literal["pile"] = "pile"
+    target_utilisation: float = Field(
+        1.0,
+        title="Design up to a utilisation of",
+        ge=0.5,
+        le=1.0,
+        description=_TARGET,
+    )
+    main_bars: list[MainBar] = Field(
+        default_factory=list,
+        title="Main bar sizes for this element",
+        description=_MAIN_BARS,
+        json_schema_extra={"unit": "mm"},
+    )
     diameter: float = _mm("Pile diameter", 1200.0, gt=0)
     cover: float | None = _mm("Cover to links", None, gt=0, description=_PROJECT_VALUE)
     link_diameter: float = _mm(
@@ -760,6 +785,19 @@ def _office_tube_zones() -> list[CorrosionZone]:
 
 class CombiWallInput(_Model):
     kind: Literal["combi_wall"] = "combi_wall"
+    target_utilisation: float = Field(
+        1.0,
+        title="Design up to a utilisation of",
+        ge=0.5,
+        le=1.0,
+        description=_TARGET,
+    )
+    main_bars: list[MainBar] = Field(
+        default_factory=list,
+        title="Main bar sizes for this element",
+        description=_MAIN_BARS,
+        json_schema_extra={"unit": "mm"},
+    )
     tube_diameter: float = _mm("King pile tube diameter", 1626.0, gt=0)
     tube_thickness: float = _mm("Tube wall thickness", 18.0, gt=0)
     corrosion_loss: float | None = _mm(
@@ -1231,6 +1269,19 @@ class Channel(_Model):
 
 class SlabInput(_ConcreteSection):
     kind: Literal["slab"] = "slab"
+    target_utilisation: float = Field(
+        1.0,
+        title="Design up to a utilisation of",
+        ge=0.5,
+        le=1.0,
+        description=_TARGET,
+    )
+    main_bars: list[MainBar] = Field(
+        default_factory=list,
+        title="Main bar sizes for this element",
+        description=_MAIN_BARS,
+        json_schema_extra={"unit": "mm"},
+    )
     thickness: float = _mm("Slab thickness", 700.0, gt=0)
     positive_moment: Literal["project", "sagging", "hogging"] = Field(
         "project",
@@ -1653,6 +1704,19 @@ class FrontBeamTruss(_Model):
 
 class BeamInput(_ConcreteSection):
     kind: Literal["front_beam", "rear_beam", "transverse_beam"] = "front_beam"
+    target_utilisation: float = Field(
+        1.0,
+        title="Design up to a utilisation of",
+        ge=0.5,
+        le=1.0,
+        description=_TARGET,
+    )
+    main_bars: list[MainBar] = Field(
+        default_factory=list,
+        title="Main bar sizes for this element",
+        description=_MAIN_BARS,
+        json_schema_extra={"unit": "mm"},
+    )
     width: float | None = _mm(
         "Beam width", None, gt=0, description="Empty: the beam's width in the Plaxis model."
     )
@@ -1818,6 +1882,25 @@ def _now() -> str:
 # --- Costing -------------------------------------------------------------------
 
 
+class CarbonFactors(_Model):
+    """Embodied carbon per unit of material, for the Costing tab. They do not change any design."""
+
+    concrete: float | None = Field(
+        None,
+        title="Concrete",
+        ge=0,
+        description="From the supplier's EPD or your office's carbon database, for the concrete mix used.",
+        json_schema_extra={"unit": "kgCO2e/m³"},
+    )
+    rebar: float | None = Field(None, title="Reinforcement", ge=0, json_schema_extra={"unit": "kgCO2e/t"})
+    steel: float | None = Field(
+        None,
+        title="Structural steel (tubes and sheet piles)",
+        ge=0,
+        json_schema_extra={"unit": "kgCO2e/t"},
+    )
+
+
 class SteelPrice(_Model):
     """A priced steel element: a sheet pile section, a tube, a casing and so on."""
 
@@ -1908,6 +1991,7 @@ class Prices(_Model):
     piles: list[PilePrice] = Field(
         default_factory=lambda: [PilePrice()], title="Bored piles, per linear metre with reinforcement"
     )
+    carbon: CarbonFactors = Field(default_factory=CarbonFactors, title="Embodied carbon factors")
 
 
 OFFICE_LINE_STYLE = "T{d}-Reinforcement Section"  # the office's Revit line style for each bar size

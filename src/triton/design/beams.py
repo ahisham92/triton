@@ -1520,7 +1520,7 @@ def design_beam(
         restr = restraint_check(beam, settings, g, cage, conc)
         cracks = None  # the slow check, left to last
         grow = None
-        if u.max() > 1:
+        if u.max() > aim:
             j = int(np.argmax(u))
             rv = sec.m_rd("v", np.array([1 if mv[j] >= 0 else -1]), n[j : j + 1])[0]
             rh = sec.m_rd("h", np.array([1 if mh[j] >= 0 else -1]), n[j : j + 1])[0]
@@ -1534,21 +1534,25 @@ def design_beam(
                 grow = "top"
         if grow is None:
             for face in ("top", "bottom", "side"):
-                if restr["faces"][face]["wk"] > limits[face] + 1e-9:
+                if restr["faces"][face]["wk"] > aim * limits[face] + 1e-9:
                     grow = face
                     break
         need = 0.0
         if grow is None and use_truss:
             tr = truss_for(cage) or {}
-            if (tr.get("utilisation") or 0.0) > 1:
+            if (tr.get("utilisation") or 0.0) > aim:
                 grow = "bottom"
-                need = max(c["As_req_mm2"] for c in tr["cases"])
+                need = max(c["As_req_mm2"] for c in tr["cases"]) / aim
         if grow is None:
             # The likeliest QP rows first (fast), then every QP row, so no row is missed.
             for rows in (qp_m, qp_all):
                 cracks = crack_check(full, g, cage, rows, e_eff, conc)
                 grow = next(
-                    (f for f in ("top", "bottom") if f in cracks and cracks[f]["wk"] > limits[f] + 1e-9),
+                    (
+                        f
+                        for f in ("top", "bottom")
+                        if f in cracks and cracks[f]["wk"] > aim * limits[f] + 1e-9
+                    ),
                     None,
                 )
                 if grow is not None or len(rows) == len(qp_all):
@@ -1631,15 +1635,15 @@ def design_beam(
         """Steel each check needs on each face with the other faces as designed (mm², by bisection
         over the candidates), and the check that sets the face."""
         checks = {
-            "bending": lambda c, f: float(section(c, asl).utilisation(n, mv, mh).max()) <= 1 + 1e-9,
+            "bending": lambda c, f: float(section(c, asl).utilisation(n, mv, mh).max()) <= aim + 1e-9,
             "crack": lambda c, f: (
                 crack_check(section(c), g, c, qp_all, e_eff, conc).get(f, {"wk": 0.0})["wk"]
-                <= limits[f] + 1e-9
+                <= aim * limits[f] + 1e-9
             ),
             "restraint": lambda c, f: (
-                restraint_check(beam, settings, g, c, conc)["faces"][f]["wk"] <= limits[f] + 1e-9
+                restraint_check(beam, settings, g, c, conc)["faces"][f]["wk"] <= aim * limits[f] + 1e-9
             ),
-            "truss": lambda c, f: ((truss_for(c) or {}).get("utilisation") or 0.0) <= 1 + 1e-9,
+            "truss": lambda c, f: ((truss_for(c) or {}).get("utilisation") or 0.0) <= aim + 1e-9,
         }
         names = {
             "minimum": "minimum steel",
@@ -1694,6 +1698,8 @@ def design_beam(
     n = mom["N"].to_numpy(float)
     mv = mom["Mv"].to_numpy(float)
     mh = mom["Mh"].to_numpy(float)
+    # The utilisation to stay within, below 1.0 for spare capacity; the user's bars are checked as they are.
+    aim = beam.target_utilisation if user_cage is None else 1.0
     cage, sec, u, cracks, restr, status = design_cage(0.0)
 
     # Torsion (6.3.2(3)): its longitudinal steel is shared round the perimeter and comes out of the
@@ -1711,6 +1717,18 @@ def design_beam(
     )
     if asl > 0:
         cage, sec, u, cracks, restr, status = design_cage(asl)
+    if aim < 1 and status != "ok":
+        notes.append(
+            f"No bars stay within the utilisation of {aim:g} asked for ({status}): designed to 1.0 instead, "
+            "with no spare capacity kept."
+        )
+        aim = 1.0
+        cage, sec, u, cracks, restr, status = design_cage(asl)
+    elif aim < 1:
+        notes.append(
+            f"Main bars along the beam chosen for a utilisation of at most {aim:g} (bending, crack width, "
+            "restraint and truss tie)."
+        )
     # The same cage from the Plaxis actions alone, to show what the truss adds.
     plaxis_cage = grow_cage(asl, use_truss=False)[0] if beam.truss is not None else cage
     if user_cage is not None:

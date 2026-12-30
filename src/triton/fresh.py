@@ -148,6 +148,10 @@ def fingerprint(project: Project, section: Section, workbook: dict[str, Any] | N
         for z in own.get("corrosion_zones") or []:
             if z.get("land") is None:
                 z.pop("land", None)  # no land side: walls stored before it keep their hash
+        if own.get("target_utilisation") == 1.0:
+            own.pop("target_utilisation")  # the default: designs made before it keep their hash
+        if not own.get("main_bars"):
+            own.pop("main_bars", None)
         if own.get("positive_moment") == "project":
             own.pop("positive_moment")
         if own.get("corner_zone") == "strips":

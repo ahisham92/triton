@@ -997,6 +997,7 @@ def scenarios_view(
                     "concrete_m3_per_m": c.get("per_m", {}).get("concrete_m3"),
                     "rebar_t_per_m": c.get("per_m", {}).get("rebar_t"),
                     "steel_t_per_m": c.get("per_m", {}).get("steel_t"),
+                    "carbon_t_per_m": c.get("per_m", {}).get("carbon_t"),
                     "prices_complete": t.get("complete"),
                     "missing_prices": sorted({m for r in c.get("rows") or [] for m in r["missing"] if m}),
                 }

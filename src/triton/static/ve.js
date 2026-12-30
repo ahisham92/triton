@@ -97,7 +97,7 @@ export async function renderValueEngineering(host, h) {
         return `<tr class="${c === best ? "trial-best-row" : ""}"><td style="white-space:normal;min-width:16em">${esc(c.label)}${tag}</td>
           <td><strong>${money(c.cost_per_m)}</strong></td><td>${saving(c.saving_per_m, c)}</td>
           ${data.berth_length_m ? `<td>${saving(c.saving, c)}</td>` : ""}
-          <td>${fmt(c.concrete_m3_per_m, 2)}</td><td>${fmt(c.rebar_t_per_m, 3)}</td>
+          <td>${fmt(c.concrete_m3_per_m, 2)}</td><td>${fmt(c.rebar_t_per_m, 3)}${c.carbon_t_per_m != null ? `<div class="hint">${fmt(c.carbon_t_per_m, 2)} tCO₂e/m</div>` : ""}</td>
           <td>${c.safe_count} of ${c.safe_count + c.unsafe.length}${c.unsafe.length ? `<div class="hint flag-bad" style="white-space:normal">Not safe: ${esc(c.unsafe.join(", "))}</div>` : ""}</td>
           <td>${c.base ? "" : `<button class="small quiet" data-unqueue="${esc(c.key)}" title="Take this off the list">×</button>`}</td></tr>`;
       })
