@@ -200,6 +200,9 @@ def use_section(section: Section, variant: dict[str, Any], name: str) -> Section
     update: dict[str, Any] = {"elements": {**section.elements, name: vs.elements[name]}}
     if keys := trials.own_keys(vs.slab_strips, name):
         update["slab_strips"] = {**section.slab_strips, **{k: vs.slab_strips[k] for k in keys}}
+    if keys := trials.own_keys(section.drawn, name):  # designed again: the drawing's bars are kept, not used
+        off = {k: section.drawn[k].model_copy(update={"use": False}) for k in keys}
+        update["drawn"] = {**section.drawn, **off}
     return section.model_copy(update=update)
 
 

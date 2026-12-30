@@ -18,6 +18,7 @@ from . import clock
 from .design.sheet_piles import DEFAULT_SECTION as DEFAULT_SHEET_PILE
 from .design.sheet_piles import SECTION_NAMES as SHEET_PILE_SECTIONS
 from .design.sheet_piles import normalise as _normalise_sheet_pile
+from .drawn_inputs import DrawnElement
 from .durability import bs6349_corrosion, bs6349_covers
 from .elements import ElementType, parse_sheet_name
 from .furniture_inputs import QuayFurniture, SectionFurniture
@@ -3132,6 +3133,12 @@ class Section(_Model):
         title="Slab stations and bars set by the user",
         description="By slab: stations and additional bars set on the Design tab; Re-check designs the "
         "slab with them.",
+    )
+    drawn: dict[str, DrawnElement] = Field(
+        default_factory=dict,
+        title="Reinforcement as drawn",
+        description="By element (or a corner berth's part): the bars and links of an issued drawing, "
+        "checked exactly as they are. Triton designs nothing for an element while its entry is in use.",
     )
     displacements: list[Displacement] = Field(
         default_factory=list,

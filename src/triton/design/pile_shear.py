@@ -36,6 +36,7 @@ import pandas as pd
 from ..elements import CombinationType
 from ..materials import REINFORCEMENT_GRADES, STEEL_DENSITY, concrete
 from ..project import DesignSettings, PileInput, pile_cover
+from .drawn import finding, remark
 
 PITCHES = (100.0, 150.0, 200.0)  # mm, the only link pitches used (Ahmed, 2026-09-27)
 LINK_SIZES = (10, 12, 14, 16, 20, 25)
@@ -151,6 +152,26 @@ def _design_shear(
     return out
 
 
+def check_links(
+    pile: PileInput,
+    settings: DesignSettings,
+    loads: pd.DataFrame,
+    zones: list[CageZone],
+    links: list[tuple[float, float, float, float]],
+) -> dict:
+    """The links of an issued drawing, (top, bottom, Ø, spacing) each, checked exactly as drawn: no
+    pitch is rounded or tightened. ``findings`` says which limits of 9.5.3 they break."""
+    out = _design_with(pile, settings, loads, zones, max(q[2] for q in links), links=links)
+    out.pop("crushed", None)
+    out["set_by_you"] = True
+    out["passed"] = (
+        out["utilisation"] is not None
+        and out["utilisation"] <= 1 + 1e-6
+        and not any(f["fails"] for f in out["findings"])
+    )
+    return out
+
+
 def _pitch(s: float) -> float:
     """The largest of PITCHES not over ``s`` (the closest, 100 mm, when none is)."""
     return max((p for p in PITCHES if p <= s + 1e-9), default=PITCHES[0])
@@ -163,9 +184,11 @@ def _design_with(
     zones: list[CageZone],
     link: float,
     pitch: float | None = None,
+    links: list[tuple[float, float, float, float]] | None = None,
 ) -> dict:
     """Links of one size. ``pitch``: the pile's own pitch, used wherever 9.5.3 allows it, whatever the
-    shear needs (the utilisation shows whether it carries it)."""
+    shear needs (the utilisation shows whether it carries it). ``links``: a drawing's own, by level
+    (``check_links``)."""
     D = pile.diameter
     r = D / 2
     ac = math.pi * r * r
@@ -232,7 +255,7 @@ def _design_with(
     s_max = min(20 * phi_l_min, D, 400.0)
     notes = []
     link_min = max(6.0, phi_l_max / 4)
-    if link < link_min - 1e-9:
+    if link < link_min - 1e-9 and links is None:
         notes.append(f"Links Ø{link:g} are below the 9.5.3(1) minimum Ø{link_min:g} for Ø{phi_l_max:g} bars.")
     if crushed.any():
         notes.append(
@@ -251,7 +274,15 @@ def _design_with(
             reduced |= (levels <= zn.bottom) & (levels >= zn.bottom - zn.lap_below)
     spacing = np.empty(n)
     reason = np.empty(n, dtype=object)
-    for j in range(n):
+    size = np.full(n, link)
+    findings = []
+    if links is not None:
+        spacing[:] = np.inf
+        for top, bottom, phi, s in reversed(links):  # where two overlap, the upper one counts
+            m = (levels <= top + 1e-9) & (levels >= bottom - 1e-9)
+            spacing[m], size[m] = s, phi
+        findings = _link_findings(links, levels, spacing, reduced, s_max, link_min, D)
+    for j in range(n if links is None else 0):
         limit = s_max * (0.6 if reduced[j] else 1.0)
         s_req = asw / need_band[j] if need_band[j] > 0 else math.inf
         wanted = min(limit, pitch) if pitch else min(limit, s_req)
@@ -264,20 +295,40 @@ def _design_with(
             reason[j] = "near slab" if levels[j] > head - D / 1000 else "at lap"
         else:
             reason[j] = "minimum"
-    if s_max * 0.6 < PITCHES[0] - 1e-9 and reduced.any():
+    if links is not None:
+        pass
+    elif s_max * 0.6 < PITCHES[0] - 1e-9 and reduced.any():
         notes.append(f"9.5.3 asks for links closer than {PITCHES[0]:g} mm near the slab or at laps.")
     elif s_max < PITCHES[0] - 1e-9:
         notes.append(f"9.5.3 asks for links closer than {PITCHES[0]:g} mm.")
 
-    if settings.piles.links == "unified":
+    if links is None and settings.piles.links == "unified":
         # One spacing over the whole pile: the closest one needed anywhere.
         j = int(np.argmin(spacing))
         spacing[:] = spacing[j]
         reason[:] = reason[j]
-    out_zones = _zones(head, toe, spacing, reason, link)
+    if links is None:
+        out_zones = _zones(head, toe, spacing, reason, link)
+    else:
+        out_zones = [
+            {
+                "top": round(top, 2),
+                "bottom": round(bottom, 2),
+                "link": f"Ø{phi:g} @ {s:g}",
+                "spacing_mm": s,
+                "diameter_mm": phi,
+                "reason": "as drawn",
+            }
+            for top, bottom, phi, s in links
+        ]
+
+    def mass(zz: dict) -> float:  # kg per m of this zone's bar
+        return math.pi * zz.get("diameter_mm", link) ** 2 / 4 / 1e6 * STEEL_DENSITY
+
     hoop_len = math.pi * (D - 2 * pile_cover(pile, settings) - link) / 1000  # m
-    weight = sum((zz["top"] - zz["bottom"]) * 1000 / zz["spacing_mm"] * hoop_len for zz in out_zones)
-    weight *= asw / 1e6 * STEEL_DENSITY
+    weight = sum(
+        (zz["top"] - zz["bottom"]) * 1000 / zz["spacing_mm"] * hoop_len * mass(zz) for zz in out_zones
+    )
     # Inner rings at the same size and pitch as the outer links, over each cage zone's length.
     inner = 0.0
     for zz in out_zones:
@@ -285,13 +336,14 @@ def _design_with(
             overlap = min(zz["top"], cz.top) - max(zz["bottom"], cz.bottom)
             if overlap > 0 and cz.inner_rows:
                 length = sum(math.pi * dia / 1000 for dia in inner_hoops(cz, link))
-                inner += overlap * 1000 / zz["spacing_mm"] * length
-    inner *= asw / 1e6 * STEEL_DENSITY
+                inner += overlap * 1000 / zz["spacing_mm"] * length * mass(zz)
     rings = max((len(cz.inner_rows) for cz in zones), default=0)
-    provided = np.array(
-        [next(zz["spacing_mm"] for zz in out_zones if zz["bottom"] - 1e-9 <= lv) for lv in levels]
-    )
-    vrds = _vrds(legs * asw, provided[band], zlev, fywd, cot)
+    provided = spacing
+    if links is None:
+        provided = np.array(
+            [next(zz["spacing_mm"] for zz in out_zones if zz["bottom"] - 1e-9 <= lv) for lv in levels]
+        )
+    vrds = _vrds(legs * math.pi * size[band] ** 2 / 4, provided[band], zlev, fywd, cot)
     util = v_ed / np.maximum(np.where(v_ed > vrdc, vrds, vrdc), 1e-9)
     util = np.where(crushed, np.inf, np.maximum(util, v_ed / vrd_max(cot)))
     i = int(np.argmax(util))
@@ -319,7 +371,45 @@ def _design_with(
         "inner_rings": rings,
         "profile": _profile(levels, band, v_ed, vrdc),
         "notes": notes,
+        **({} if links is None else {"findings": findings}),
     }
+
+
+def _link_findings(links, levels, spacing, reduced, s_max, link_min, D) -> list[dict]:
+    """Where a drawing's links break 9.5.3, and by how much."""
+    out = []
+    for top, bottom, phi, s in links:
+        where = f"Ø{phi:g} @ {s:g}, {top:+.2f} m to {bottom:+.2f} m"
+        inside = (levels <= top + 1e-9) & (levels >= bottom - 1e-9)
+        if phi < link_min - 1e-9:
+            out.append(finding("Link size", where, phi, link_min, "mm", "9.5.3(1)", least=True))
+        if s > s_max + 1e-9:
+            out.append(finding("Link spacing", where, s, s_max, "mm", "9.5.3(3)"))
+        elif s > 0.6 * s_max + 1e-9 and (inside & reduced).any():
+            at = levels[inside & reduced]
+            why = "near the slab or at a lap"
+            out.append(
+                finding(
+                    "Link spacing",
+                    f"Ø{phi:g} @ {s:g} {why}, within {at.max():+.2f} m to {at.min():+.2f} m",
+                    s,
+                    0.6 * s_max,
+                    "mm",
+                    "9.5.3(4)",
+                )
+            )
+    gap = levels[~np.isfinite(spacing)]
+    if len(gap):
+        out.append(
+            remark(
+                "Links",
+                f"{gap.max() + STEP / 2:+.2f} m to {gap.min() - STEP / 2:+.2f} m",
+                f"no links are drawn over {len(gap) * STEP:.1f} m of the pile",
+                "9.5.3",
+                fails=True,
+            )
+        )
+    return out
 
 
 def _zones(head: float, toe: float, spacing: np.ndarray, reason: np.ndarray, link: float) -> list[dict]:

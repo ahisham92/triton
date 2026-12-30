@@ -152,7 +152,7 @@ def trial_section(section: Section, name: str, size: dict[str, float]) -> Sectio
     """The section with the element at the trial size and without the bars set for its current size."""
     element = with_size(section.elements[name], size)
     update: dict[str, Any] = {"elements": {**section.elements, name: element}}
-    for field in ("user_cages", "beam_cages"):
+    for field in ("user_cages", "beam_cages", "drawn"):
         cages = getattr(section, field)
         if own_keys(cages, name):
             update[field] = {k: v for k, v in cages.items() if k not in own_keys(cages, name)}
@@ -743,7 +743,7 @@ def variant_section(section: Section, variant: dict[str, Any]) -> Section:
 
             strips[name] = (strips.get(name) or SlabStrips()).model_copy(update={"spacing": c["mesh"]})
     return section.model_copy(
-        update={"elements": elements, "user_cages": {}, "beam_cages": {}, "slab_strips": strips}
+        update={"elements": elements, "user_cages": {}, "beam_cages": {}, "slab_strips": strips, "drawn": {}}
     )
 
 

@@ -430,6 +430,7 @@ def _model(p: Project) -> dict:
         s.pop("user_cages", None)  # set on the Design tab, then checked
         s.pop("beam_cages", None)
         s.pop("slab_strips", None)
+        s.pop("drawn", None)  # a drawing's bars entered on the Design tab, then checked
         s.pop("clashes", None)  # the Clashes tab never changes the design
         s.pop("furniture", None)  # designed on its own tab, from the element design
         s.pop("site", None)  # seabed, water and soil as drawn in 3D
@@ -623,6 +624,7 @@ WORKBOOK_OWN = {
     "user_cages",
     "beam_cages",
     "slab_strips",
+    "drawn",
 }
 
 
@@ -3030,6 +3032,28 @@ def issued_check(project_id: str, section_id: str, body: IssuedLoads) -> dict:
         {k: v for k, v in r.items() if k == "combination" or isinstance(v, int | float)} for r in body.rows
     ]
     return {"element": body.element, "rows": issued.check(sheets, rows)}
+
+
+@app.get(SECTION + "/drawn")
+def drawn_entry(project_id: str, section_id: str, key: str, fresh: bool = False) -> dict:
+    """What to show in the form for the bars on a drawing: what was entered for ``key`` (an element, or
+    a part of a corner berth), or with ``fresh`` (or nothing entered) the last design's own bars, so
+    only what differs on the drawing needs typing."""
+    from . import drawn_from
+
+    section = _section(_get(project_id), section_id)
+    name = key.split(" · ")[0]
+    if name not in section.elements:
+        raise HTTPException(404, f"No element {name!r} in this section.")
+    kept = section.drawn.get(key) or section.drawn.get(name)
+    if kept is not None and not fresh:
+        return {"key": key, "from": "saved", "entry": kept.model_dump(mode="json")}
+    entry = drawn_from.entry_from(store().load_results(project_id, section_id) or {}, key)
+    if entry is None:
+        raise HTTPException(404, f"Design {key} once first: the form starts from its bars.")
+    if kept is not None:
+        entry.drawing = kept.drawing
+    return {"key": key, "from": "design", "entry": entry.model_dump(mode="json")}
 
 
 @app.get(SECTION + "/site")
